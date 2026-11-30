@@ -1,4 +1,5 @@
-<img width="1254" height="1254" alt="SWFii Clean Logo" src="https://github.com/user-attachments/assets/ce768cac-6835-49c3-8ab3-ca3ee00467b1" />
+<img width="1536" height="1024" alt="logo transparent" src="https://github.com/user-attachments/assets/441abdbe-4f6a-417d-bfca-a107cae65bf9" />
+
 
 
 
