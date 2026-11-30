@@ -1,0 +1,116 @@
+[package]
+name = "ruffle_core"
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+byteorder = { workspace = true }
+bitstream-io = { workspace = true }
+flate2 = { workspace = true }
+fnv = { workspace = true }
+gc-arena = { workspace = true }
+slotmap = { workspace = true }
+indexmap = { workspace = true }
+tracing = { workspace = true }
+ruffle_common = { path = "common" }
+ruffle_macros = { path = "macros" }
+naga-agal = { path = "../render/naga-agal" }
+ruffle_render = { path = "../render", features = ["tessellator"] }
+ruffle_video = { path = "../video" }
+ruffle_wstr = { path = "../wstr" }
+swf = { path = "../swf" }
+bitflags = { workspace = true }
+smallvec = { workspace = true }
+num-traits = { workspace = true }
+num-derive = { workspace = true }
+quick-xml = { workspace = true }
+url = { workspace = true }
+percent-encoding = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+web-time = "1.1.0"
+encoding_rs = { workspace = true }
+rand = { workspace = true, features = ["std", "sys_rng"] }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
+regress = { workspace = true }
+flash-lso = { git = "https://github.com/ruffle-rs/rust-flash-lso", rev = "61b717248aae853a4f5d8a103eba704268d286c8" }
+lzma-rs = { workspace = true, optional = true }
+# WiiFlash Mission #5: audio stack restored exactly as upstream 7a5f3a15 declares it.
+nellymoser-rs = { git = "https://github.com/ruffle-rs/nellymoser", rev = "073eb48d907201f46dea0c8feb4e8d9a1d92208c", optional = true }
+dasp = { version = "0.11.0", features = ["interpolate", "interpolate-linear", "signal"], optional = true }
+symphonia = { version = "0.5.5", default-features = false, optional = true }
+enumset = "1.1.13"
+bytemuck = { workspace = true, features = ["derive"] }
+realfft = "3.5.0"
+hashbrown = { workspace = true }
+scopeguard = "1.2.0"
+# WiiFlash Mission 102: fluent-templates replaced by a fixed en-US table (core/src/i18n.rs); only the language type stays
+unic-langid = { version = "0.9.6", features = ["macros"] }
+flv-rs = { path = "../flv" }
+async-channel = { workspace = true }
+image = { workspace = true, features = ["tiff"] }
+enum-map = { workspace = true }
+ttf-parser = "0.25"
+num-bigint = "0.4"
+unicode-segmentation = "1.13.3"
+id3 = "1.17.0"
+either = "1.16.0"
+chardetng = "0.1.17"
+itertools = "0.14.0"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.futures]
+workspace = true
+
+
+[features]
+wiiflash_borrowed_indices = []
+wiiflash_small_indices = []
+wiiflash_alloc_origins = ["ruffle_common/wiiflash_alloc_origins"]
+wiiflash_profile = []
+wiiflash_push_fast = []
+wiiflash_single_lookup = []
+wiiflash_button_atoms = []
+wiiflash_lazy_clip_paths = []
+# Mission 19 (each separately measurable)
+wiiflash_clip_ref_reuse = []
+wiiflash_handler_filter = []
+wiiflash_fast_shift = ["wiiflash_borrowed_indices"]
+wiiflash_clip_eq = ["wiiflash_clip_ref_reuse"]
+wiiflash_proto_first = []
+wiiflash_fast_dispatch = []
+# Mission 20, PC investigation only
+wiiflash_child_probe = []
+# Mission 20
+wiiflash_child_filter = []
+# WiiFlash Mission 44: one has_property pass less for scope variables that are child clips
+wiiflash_m44_resolve = []
+wiiflash_opcode_profile = ["wiiflash_profile"]
+default = []
+lzma = ["lzma-rs", "swf/lzma"]
+avm_debug = []
+timeline_debug = []
+default_compatibility_rules = []
+default_font = []
+# WiiFlash Mission #7: verify every lazily re-parseable shape against its first parse (PC profiling)
+wiiflash_verify_shapes = []
+# WiiFlash Mission 32 (PC only): also run the original hit-test bounds and matrix code at every
+# shape hit-test node and count disagreements with the faster version.
+wiiflash_verify_hits = []
+# Mission 37, PC only: counts/timers inside AVM1 MovieClip.hitTest
+wiiflash_hit_probe = []
+mp3 = ["symphonia", "symphonia/mp3"]
+aac = ["symphonia", "symphonia/aac"]
+nellymoser = ["nellymoser-rs"]
+audio = ["dasp"]
+serde = ["serde/derive"]
+
+[build-dependencies]
+build_playerglobal = { path = "build_playerglobal" }

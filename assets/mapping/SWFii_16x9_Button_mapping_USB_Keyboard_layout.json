@@ -1,0 +1,184 @@
+{
+  "schema_version": 1,
+  "format": "swfii-layout",
+  "generator": "SWFii Coordinate Editor 1.0.0",
+  "exported_at": "2026-11-19T18:22:24-05:00",
+  "project": "SWFii 16x9 Button mapping USB Keyboard",
+  "canvas": {
+    "width": 854,
+    "height": 480,
+    "aspect_ratio": "16:9",
+    "aspect_ratio_value": 1.779167,
+    "layout_variant": "widescreen_16x9"
+  },
+  "coordinate_system": {
+    "origin": "top-left",
+    "x_axis": "right",
+    "y_axis": "down",
+    "units": "canvas pixels",
+    "normalized": "normalized_x = x / canvas.width, normalized_y = y / canvas.height (widths use canvas.width, heights use canvas.height)"
+  },
+  "background_image": {
+    "file_name": "SWFii_16x9_Button_mapping_USB_Keyboard_layout.png",
+    "x": 0,
+    "y": 0,
+    "width": 854,
+    "height": 480,
+    "scale": 1.0,
+    "source_width": 854,
+    "source_height": 480,
+    "visible": true
+  },
+  "summary": {
+    "element_count": 6,
+    "counts_by_type": {
+      "point": 0,
+      "rectangle": 6,
+      "line": 0,
+      "text": 0,
+      "list": 0,
+      "scrollbar": 0
+    }
+  },
+  "elements": [
+    {
+      "id": "button_back",
+      "type": "rectangle",
+      "x": 170,
+      "y": 408,
+      "width": 168,
+      "height": 48,
+      "right": 338,
+      "bottom": 456,
+      "center_x": 254,
+      "center_y": 432,
+      "normalized": {
+        "x": 0.199063,
+        "y": 0.85,
+        "width": 0.196721,
+        "height": 0.1,
+        "center_x": 0.297424,
+        "center_y": 0.9
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "button_reset",
+      "type": "rectangle",
+      "x": 348,
+      "y": 408,
+      "width": 163,
+      "height": 49,
+      "right": 511,
+      "bottom": 457,
+      "center_x": 429.5,
+      "center_y": 432.5,
+      "normalized": {
+        "x": 0.407494,
+        "y": 0.85,
+        "width": 0.190867,
+        "height": 0.102083,
+        "center_x": 0.502927,
+        "center_y": 0.901042
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "button_save",
+      "type": "rectangle",
+      "x": 520,
+      "y": 407,
+      "width": 163,
+      "height": 50,
+      "right": 683,
+      "bottom": 457,
+      "center_x": 601.5,
+      "center_y": 432,
+      "normalized": {
+        "x": 0.608899,
+        "y": 0.847917,
+        "width": 0.190867,
+        "height": 0.104167,
+        "center_x": 0.704333,
+        "center_y": 0.9
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "keyboard_tabs_region",
+      "type": "rectangle",
+      "x": 137,
+      "y": 100,
+      "width": 580,
+      "height": 32,
+      "right": 717,
+      "bottom": 132,
+      "center_x": 427,
+      "center_y": 116,
+      "normalized": {
+        "x": 0.160422,
+        "y": 0.208333,
+        "width": 0.679157,
+        "height": 0.066667,
+        "center_x": 0.5,
+        "center_y": 0.241667
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "keyboard_keys_region",
+      "type": "rectangle",
+      "x": 137,
+      "y": 140,
+      "width": 580,
+      "height": 180,
+      "right": 717,
+      "bottom": 320,
+      "center_x": 427,
+      "center_y": 230,
+      "normalized": {
+        "x": 0.160422,
+        "y": 0.291667,
+        "width": 0.679157,
+        "height": 0.375,
+        "center_x": 0.5,
+        "center_y": 0.479167
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "keyboard_assignment_region",
+      "type": "rectangle",
+      "x": 137,
+      "y": 328,
+      "width": 580,
+      "height": 45,
+      "right": 717,
+      "bottom": 373,
+      "center_x": 427,
+      "center_y": 350.5,
+      "normalized": {
+        "x": 0.160422,
+        "y": 0.683333,
+        "width": 0.679157,
+        "height": 0.09375,
+        "center_x": 0.5,
+        "center_y": 0.730208
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    }
+  ],
+  "relationships": []
+}

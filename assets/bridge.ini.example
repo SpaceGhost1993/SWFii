@@ -1,0 +1,8 @@
+# WiiFlash Diagnostic Bridge settings. This example does nothing until you save a copy as bridge.ini in this same folder.
+# Full steps: pc-tools/SETUP_GUIDE.txt
+#
+# host is your Windows PC's IPv4 address. The address below is only an example: use the one the receiver prints.
+# The bridge stays off until enabled=1. To turn it off again, set enabled=0.
+host=192.168.1.100
+port=47128
+enabled=0

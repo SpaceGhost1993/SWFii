@@ -1,0 +1,5 @@
+regress 0.10.3 (MIT OR Apache-2.0), modified for SWFii / WiiFlash Mission 118 (2026-11-30):
+- src/bytesearch.rs ByteBitmap::unsafe_find_in_slice: to_le_bytes -> to_ne_bytes for the 4-byte chunk, so index 0 is
+  the earliest byte on big-endian targets too (the PowerPC Wii returned match positions up to 3 bytes off).
+  Little-endian targets compile to the same code as before.
+- src/lib.rs: pub static WIIFLASH_M118_NATIVE_ORDER (default true); false restores the original order (A/B switch).

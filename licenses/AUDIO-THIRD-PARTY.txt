@@ -1,0 +1,32 @@
+WiiFlash Audio (Mission 5) - audio and decompression libraries
+================================================================
+
+This build adds the following libraries at the exact versions listed in
+Ruffle's Cargo.lock at commit 7a5f3a15. All are used unmodified except
+symphonia-core (see "MPL-2.0 source availability" below). Their licence texts
+(MIT, Apache-2.0, MPL-2.0) are reproduced in full in RUFFLE-LICENSE.md
+("Licenses of Third-Party Libraries"), which also lists their copyright
+holders. RUFFLE-LICENSE.md is in this same LICENSES folder.
+
+  symphonia, symphonia-core, symphonia-metadata,
+  symphonia-bundle-mp3, symphonia-codec-aac  0.5.5    MPL-2.0      (c) Philip Deljanov
+  nellymoser-rs  0.1.2 (git 073eb48d)                  MIT          (c) relrelb and contributors
+  dasp + dasp_* 0.11.0 (dasp_window 0.11.1)            MIT OR Apache-2.0  (c) RustAudio Developers
+  rustdct 0.7.1                                        MIT OR Apache-2.0  (c) The RustFFT Developers
+  lazy_static 1.5.1, bitflags 1.3.2                    MIT OR Apache-2.0  (c) The Rust Project Developers
+  lzma-rs 0.3.0 (already used by Ruffle's swf crate)   MIT          (c) Guillaume Endignoux
+
+MPL-2.0 source availability: symphonia-core 0.5.5 is MODIFIED in this build
+(WiiFlash Mission 102: the FFT twiddle tables are built on the heap at first
+use; one file changed, src/dsp/fft.rs). The complete source of the modified
+crate, with its MPL-2.0 licence text and a CHANGES.txt describing the change,
+is in symphonia-core-m102-source.zip in this same LICENSES folder.
+The other Symphonia crates (symphonia, symphonia-metadata,
+symphonia-bundle-mp3, symphonia-codec-aac 0.5.5) are used without
+modification; their source code is available at
+https://github.com/pdeljanov/Symphonia and on crates.io (version 0.5.5). The
+exact source archives used for this build are kept, checksum-verified, in the
+WiiFlash project under toolchains/downloads/audio/crates/.
+
+All sounds in the WiiFlash test games are synthesised by the project's own
+scripts (tools/audiogen.py) and are public domain (CC0).

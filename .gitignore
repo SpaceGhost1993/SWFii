@@ -1,0 +1,36 @@
+# Build outputs (build.py / link.py / package.py / host-build.py)
+/target/
+/target-*/
+/out/
+/logs/
+/build/
+/testswf/
+/tools/dlltool-shim/dlltool.exe
+*.dol
+*.elf
+*.o
+*.a
+*.map
+
+# Generated test fixtures (made by tools/build-*.py and games-src/)
+/games/
+games-src/**/*.abc
+*.swf
+*.sol
+
+# SD-card data that must never be committed (caches, saves, logs, recordings)
+/wiiflash/
+*.media
+restart-log.txt
+load-log.txt
+folders-log.txt
+export*.txt
+
+# Python / editors / OS
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store

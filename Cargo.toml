@@ -1,0 +1,154 @@
+[workspace]
+resolver = "2"
+# SWFii repo layout: the third-party crates (Ruffle has its own workspace) are path dependencies, not members.
+exclude = ["third_party"]
+
+[package]
+name = "wiiflash-memory-player"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+borrowed-indices = ["ruffle_core/wiiflash_borrowed_indices"]
+small-indices = ["ruffle_core/wiiflash_small_indices"]
+gc-origins = ["gc-types", "gc-arena/wiiflash-origins", "ruffle_core/wiiflash_alloc_origins"]
+gc-types = ["gc-arena/wiiflash-types"]
+bitmap-backing = ["wiiflash_gx/bitmap-backing"]
+offscreen-fast = ["wiiflash_gx/offscreen-fast"]
+fast-push = ["ruffle_core/wiiflash_push_fast"]
+single-lookup = ["ruffle_core/wiiflash_single_lookup"]
+button-atoms = ["ruffle_core/wiiflash_button_atoms"]
+lazy-clip-paths = ["ruffle_core/wiiflash_lazy_clip_paths"]
+clip-ref-reuse = ["ruffle_core/wiiflash_clip_ref_reuse"]
+handler-filter = ["ruffle_core/wiiflash_handler_filter"]
+fast-shift = ["ruffle_core/wiiflash_fast_shift"]
+clip-eq = ["ruffle_core/wiiflash_clip_eq"]
+proto-first = ["ruffle_core/wiiflash_proto_first"]
+fast-dispatch = ["ruffle_core/wiiflash_fast_dispatch"]
+child-probe = ["ruffle_core/wiiflash_child_probe"]
+# Mission 106 (O5): the M92-M96 region tests install the region as a GLOBAL allocator hook; they are compiled only with
+# this feature, into their own test binary, and run in their own process (tools/run_tests_m106.py --region).
+region-tests = []
+child-filter = ["ruffle_core/wiiflash_child_filter"]
+# Mission 44: child-clip scope shortcut
+m44-resolve = ["ruffle_core/wiiflash_m44_resolve"]
+cpu-profile = ["ruffle_core/wiiflash_profile"]
+opcode-profile = ["cpu-profile", "ruffle_core/wiiflash_opcode_profile"]
+# PC harness only: per-subsystem allocation attribution (adds a header per block)
+memprof = []
+# PC: check every lazily re-parseable shape against its first parse
+verify-shapes = ["ruffle_core/wiiflash_verify_shapes"]
+# PC (Mission 32): compare the faster shape hit test with the original code at every node
+verify-hits = ["ruffle_core/wiiflash_verify_hits"]
+# PC (Mission 37): hit-test probe counters/timers
+hit-probe = ["ruffle_core/wiiflash_hit_probe"]
+# Mission 43: the original (M42) twips rounding instead of the inline form, for A/B builds
+old-round = ["ruffle_render/wiiflash_old_round"]
+
+[dependencies]
+gc-arena = "=0.7.0"
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+# Upstream Ruffle 7a5f3a15 audio overlay (AVM1 + AVM2 always compiled in;
+# Mission #5 restores the upstream `audio`, `mp3`, `nellymoser`, `aac` features).
+ruffle_core = { path = "third_party/ruffle/core", default-features = false, features = ["default_font", "audio", "mp3", "nellymoser", "aac"] }
+ruffle_render = { path = "third_party/ruffle/render" }
+swf = { path = "third_party/ruffle/swf" }
+wiiflash_gx = { path = "crates/gx_renderer" }  # Mission 6 copy (offscreen rendering); platform/wii/gx_renderer is untouched
+# Same version as Ruffle's own (lockfile); captures Ruffle warnings/AS errors for diagnostics.
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+# Same version Ruffle's swf crate uses (vendored): bounded ZWS (LZMA) decompression.
+lzma-rs = "=0.3.0"
+# Mission #6 navigator (sandboxed local loading): same versions as Ruffle's lockfile.
+url = "=2.5.8"
+percent-encoding = "=2.3.2"
+async-channel = "=2.5.0"
+encoding_rs = "=0.8.44"
+# Mission 88: menu music. The same Symphonia (MPL-2.0) Ruffle already compiles in for SWF MP3 sound (vendored 0.5.5,
+# MP3 = MPEG audio layer III only): its MP3 demuxer and decoder, nothing else.
+symphonia = { version = "=0.5.5", default-features = false, features = ["mp3"] }
+
+# PC verification harness only (src/bin/gfx-host-run.rs writes PNG frames).
+[target.'cfg(not(target_os = "rvl-ios"))'.dependencies]
+png = "=0.18.1"
+# Mission 115: the PC Wii memory model's newlib-style allocator (PC only, src/wiimodel.rs)
+dlmalloc = { package = "dlmalloc-model", path = "crates/dlmalloc-model" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = 1
+codegen-units = 16
+
+[profile.dev]
+panic = "abort"
+
+[[bin]]
+name = "player-fast"
+path = "src/bin/player-host-run.rs"
+
+[[bin]]
+name = "player-reference"
+path = "src/bin/player-host-run.rs"
+
+[[bin]]
+name = "player-stress-fast"
+path = "src/bin/player-stress.rs"
+
+[[bin]]
+name = "player-uninstrumented"
+path = "src/bin/player-host-run.rs"
+
+[[bin]]
+name = "lifecycle-m31"
+path = "src/bin/lifecycle-m31.rs"
+
+[[bin]]
+name = "player-diag-send"
+path = "src/bin/player-diag-send.rs"
+
+[[bin]]
+name = "player-performance"
+path = "src/bin/player-host-run.rs"
+
+[[bin]]
+name = "audio-bench-m39"
+path = "src/bin/audio-bench-m39.rs"
+
+[patch.crates-io]
+gc-arena = { path = "third_party/gc-arena" }
+jpeg-decoder = { path = "third_party/jpeg-decoder" }  # Mission 47: immediate worker only (see tools/make_jpeg_patch_m47.py)
+symphonia-core = { path = "third_party/symphonia-core" }  # Mission 102: FFT twiddle tables on the heap at first use (-512 KiB .data)
+
+[patch."https://github.com/ruffle-rs/regras3"]
+regress = { path = "third_party/regress" }  # Mission 118: big-endian fix in ByteBitmap::unsafe_find_in_slice (regex class search)
+
+[dev-dependencies]
+gc-arena = "=0.7.0"
+
+[[bin]]
+name = "audio-bench-m40"
+path = "src/bin/audio-bench-m40.rs"
+
+[[bin]]
+name = "audio-bench-m41"
+path = "src/bin/audio-bench-m41.rs"
+
+[[bin]]
+name = "twips-check-m43"
+path = "src/bin/twips-check-m43.rs"
+
+[[bin]]
+name = "jpeg-pipeline-m49"
+path = "src/bin/jpeg-pipeline-m49.rs"
+
+[[bin]]
+name = "lifecycle-m49"
+path = "src/bin/lifecycle-m49.rs"
+
+[[bin]]
+name = "lifecycle-m96"
+path = "src/bin/lifecycle-m96.rs"

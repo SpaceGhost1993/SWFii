@@ -1,0 +1,152 @@
+WIIFLASH DIAGNOSTIC BRIDGE: SETUP GUIDE
+
+This lets SWFii send a performance recording and a screenshot from your Wii to your Windows PC, so you can attach them to a bug report
+on GitHub or send them to the developer. No router changes are needed.
+
+You need: the Wii and the PC on the same home network, and Python 3 on the PC (python.org; tick "Add python.exe to PATH" when installing).
+
+
+1. GET THE PC TOOLS
+
+   SWFii must be installed on the SD card as usual (apps\SWFii and the wiiflash folder).
+   The PC tools are wiiflash_receiver.py, mock_wii_sender.py and wfb_to_png.py with this guide. A development build puts them on
+   the SD card in wiiflash\diagnostics\pc-tools; they are also in the tools folder of the SWFii source repository on GitHub.
+   Copy them into one folder on your PC (called the pc-tools folder below). Your games and saves are not changed.
+
+
+2. START THE RECEIVER ON THE PC
+
+   Open the pc-tools folder in File Explorer.
+   Click the address bar, type cmd, press Enter. A black window opens in that folder. Type:
+
+       python wiiflash_receiver.py
+
+   It prints something like this. Your numbers will differ:
+
+       Listening on   192.168.1.20:47128
+       In SD:/wiiflash/diagnostics/bridge.ini write these lines:
+           host=192.168.1.20
+           port=47128
+           enabled=1
+
+   Leave this window open.
+
+
+3. IF THE ADDRESS LOOKS WRONG, FIND YOUR PC'S IPv4 ADDRESS
+
+   In another black window, type:   ipconfig
+   Find the adapter you use for your home network (Wi-Fi or Ethernet) and read the line "IPv4 Address".
+   It usually starts with 192.168. or 10. Do not use one from a VPN or from a virtual adapter.
+   If it differs from what the receiver printed, stop the receiver with Ctrl+C and start it with your address:
+
+       python wiiflash_receiver.py --bind 192.168.1.20
+
+
+4. ALLOW IT THROUGH WINDOWS FIREWALL
+
+   Windows may ask whether Python can communicate on networks. Allow it on Private networks only. Do not allow Public.
+   If it never asks and the Wii cannot connect, see "If it does not connect" below. The receiver never changes firewall settings itself.
+   If Windows calls your home network "Public", change it: Settings > Network & internet > your connection > Private network.
+
+
+5. CREATE bridge.ini ON THE SD CARD
+
+   Put the SD card in the PC and open the folder wiiflash\diagnostics on it.
+   Open bridge.ini.example with Notepad. Change it to the three lines the receiver printed, then choose File > Save As:
+       File name:      bridge.ini
+       Save as type:   All files
+   Check that it is in wiiflash\diagnostics. (bridge.ini.txt also works, if Windows adds .txt.)
+
+   The bridge is off without this file, or with enabled=0.
+   Put the SD card back in the Wii.
+
+
+6. RECORD A TEN-SECOND SESSION
+
+   Keep the receiver running. Start SWFii from the Homebrew Channel and start a game.
+   Press HOME, open Diagnostics, choose Record Performance (10 Seconds), and play normally. A red REC counts down.
+   When it finishes, the top of the screen shows the progress:
+       Saved session_0001. Sending
+       Bridge: starting network      (can take several seconds the first time)
+       Bridge: connecting
+       Bridge: transferring
+       Transfer complete             the PC has checked the whole session
+
+   You can keep playing during the transfer. A short pause when the recording ends is normal, while files are written to the card.
+
+
+7. CONFIRM IT ARRIVED
+
+   The receiver window prints "connected", then "complete and validated", with the folder name. Only then has it arrived.
+
+
+8. CAPTURE A SCREENSHOT
+
+   Press HOME, open Diagnostics and choose Capture Screenshot. The game resumes, its next frame is saved, and it is sent if the bridge is on.
+   To capture a particular moment, open the menu just before it: the frame comes right after you choose the option.
+   This also works with the bridge off. It is then saved only on the SD card, in a raw format (framebuffer.wfb). Section 8a turns that into a picture.
+   Recordings also include one frame, taken right after the recording ends.
+
+
+8a. TURN A SCREENSHOT ON THE SD CARD INTO A PICTURE (NO NETWORK NEEDED)
+
+   Put the SD card in the PC. Open the pc-tools folder in a black window, as in step 2. Type this, with your SD card's drive
+   letter in place of X: (the card's folder is SD:/wiiflash/diagnostics/session_0001):
+
+       python wfb_to_png.py X:\wiiflash\diagnostics\session_0001\framebuffer.wfb -o screenshot.png
+
+   This makes screenshot.png in the pc-tools folder. It changes nothing on the card. It prints the image size.
+   Screenshots should be 640 x 480. (Very old development builds saved only the top 120 lines; the converter warns about that.)
+
+
+9. WHERE THE FILES ARE
+
+   On the PC:       the "sessions" folder next to wiiflash_receiver.py, one folder per session, such as
+                    session_20261107_193000_0a1b2c3d4e5f
+   On the SD card:  wiiflash\diagnostics\session_0001 and so on, kept even when the transfer works.
+                    The usual export N.txt report is still written at the top of the card.
+
+   A folder starting with "incomplete_" is a transfer that did not finish. Ignore it. Your SD card still has that session.
+
+
+10. SEND IT TO THE DEVELOPER
+
+   Zip the session folder (for example sessions\session_20261107_193000_0a1b2c3d4e5f) and attach it to a bug report on GitHub
+   (Issues > New issue > Bug report), or send it to the developer.
+   Say what you saw at that moment. For instance, "the music crackled about 5 seconds in".
+
+
+11. IF IT DOES NOT CONNECT
+
+   You see a red "Failed, on SD:" message with a reason, such as "connect error -116". Nothing is lost and the game keeps working.
+   Write that reason down: it says which step failed. The pause menu shows it again. Try these in order:
+     a. Is the receiver window still open? It must say "Waiting for the Wii".
+     b. Does host= match the address the receiver printed? PC addresses can change after a restart.
+     c. Does the Wii itself connect? Wii Options > Wii Settings > Internet > Connection Test.
+        Note that SWFii uses the connection the Wii has saved, and it needs the Wii to be on the same network as the PC.
+     d. Firewall: Windows Security > Firewall & network protection > Allow an app through firewall.
+        Find Python, and tick Private only.
+     e. Is the PC's network set to Private? See step 4.
+     f. Does your router have "guest network" or "AP isolation" on? That blocks devices from reaching each other. Use the main network.
+     g. Test the PC by itself, using RECEIVER_README.txt, "Try it without a Wii".
+   Each recording makes one attempt and does not retry. Record or capture again after fixing the problem.
+   To send a saved session later: this version cannot resend from the SD card. Copy the session_NNNN folder to the PC by hand.
+
+   If the receiver window says a message "failed its checksum":
+     Please include that whole line in your bug report. It names the message, the file and both checksums. For more detail, stop the receiver and start it again with:
+         python wiiflash_receiver.py --keep-rejected
+     Then repeat the capture. The next failed message is saved as rejected_message.bin in the "incomplete_" folder. It can contain part of your screenshot, and nothing else.
+   "send error -1001" on the Wii means a send failed partway, so SWFii stopped rather than risk damaging the data. Please report it if you see this.
+
+   A message like "bad port" or "not an IPv4 address" on the Wii means bridge.ini has a mistake. The session is still saved on the card.
+
+
+12. TURN IT OFF
+
+   Change enabled=1 to enabled=0 in bridge.ini, or delete bridge.ini. Then WiiFlash does not use the network at all.
+   Close the receiver with Ctrl+C when you are done. Do not leave it running when not in use.
+
+
+NEVER DO THESE
+   Do not set up port forwarding on your router for this.
+   Do not expose the receiver to the internet. It has no password.

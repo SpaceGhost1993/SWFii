@@ -1,0 +1,273 @@
+{
+  "schema_version": 1,
+  "format": "swfii-layout",
+  "generator": "SWFii Coordinate Editor 1.0.0",
+  "exported_at": "2026-11-16T22:54:33-05:00",
+  "project": "swfii_game_browser_4x3_BASE",
+  "canvas": {
+    "width": 640,
+    "height": 480,
+    "aspect_ratio": "4:3",
+    "aspect_ratio_value": 1.333333,
+    "layout_variant": "standard_4x3"
+  },
+  "coordinate_system": {
+    "origin": "top-left",
+    "x_axis": "right",
+    "y_axis": "down",
+    "units": "canvas pixels",
+    "normalized": "normalized_x = x / canvas.width, normalized_y = y / canvas.height (widths use canvas.width, heights use canvas.height)"
+  },
+  "background_image": {
+    "file_name": "swfii_game_browser_4x3_BASE.png",
+    "x": 0,
+    "y": 0,
+    "width": 640,
+    "height": 480,
+    "scale": 1.0,
+    "source_width": 640,
+    "source_height": 480,
+    "visible": true
+  },
+  "summary": {
+    "element_count": 9,
+    "counts_by_type": {
+      "point": 0,
+      "rectangle": 7,
+      "line": 0,
+      "text": 0,
+      "list": 1,
+      "scrollbar": 1
+    }
+  },
+  "elements": [
+    {
+      "id": "GAME_LIST",
+      "type": "list",
+      "x": 28,
+      "y": 119,
+      "width": 297,
+      "height": 240,
+      "right": 325,
+      "bottom": 359,
+      "center_x": 176.5,
+      "center_y": 239,
+      "normalized": {
+        "x": 0.04375,
+        "y": 0.247917,
+        "width": 0.464062,
+        "height": 0.5,
+        "center_x": 0.275781,
+        "center_y": 0.497917,
+        "row_height": 0.055556
+      },
+      "visible_rows": 9,
+      "row_height": 26.67,
+      "row_height_mode": "auto",
+      "scrollbars": [
+        "GAME_SCROLLBAR"
+      ],
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "GAME_SCROLLBAR",
+      "type": "scrollbar",
+      "x": 334,
+      "y": 146,
+      "width": 36,
+      "height": 176,
+      "right": 370,
+      "bottom": 322,
+      "center_x": 352,
+      "center_y": 234,
+      "normalized": {
+        "x": 0.521875,
+        "y": 0.304167,
+        "width": 0.05625,
+        "height": 0.366667,
+        "center_x": 0.55,
+        "center_y": 0.4875
+      },
+      "orientation": "vertical",
+      "linked_to": "GAME_LIST",
+      "min_handle_size": 16,
+      "preview": {
+        "total_items": 200,
+        "visible_items": 9
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "SCROLL_UP_BUTTON",
+      "type": "rectangle",
+      "x": 334,
+      "y": 110,
+      "width": 37,
+      "height": 36,
+      "right": 371,
+      "bottom": 146,
+      "center_x": 352.5,
+      "center_y": 128,
+      "normalized": {
+        "x": 0.521875,
+        "y": 0.229167,
+        "width": 0.057813,
+        "height": 0.075,
+        "center_x": 0.550781,
+        "center_y": 0.266667
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "SCROLL_DOWN_BUTTON",
+      "type": "rectangle",
+      "x": 334,
+      "y": 322,
+      "width": 37,
+      "height": 36,
+      "right": 371,
+      "bottom": 358,
+      "center_x": 352.5,
+      "center_y": 340,
+      "normalized": {
+        "x": 0.521875,
+        "y": 0.670833,
+        "width": 0.057813,
+        "height": 0.075,
+        "center_x": 0.550781,
+        "center_y": 0.708333
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "SETTINGS_BUTTON",
+      "type": "rectangle",
+      "x": 99,
+      "y": 391,
+      "width": 212,
+      "height": 48,
+      "right": 311,
+      "bottom": 439,
+      "center_x": 205,
+      "center_y": 415,
+      "normalized": {
+        "x": 0.154688,
+        "y": 0.814583,
+        "width": 0.33125,
+        "height": 0.1,
+        "center_x": 0.320312,
+        "center_y": 0.864583
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "EXIT_BUTTON",
+      "type": "rectangle",
+      "x": 332,
+      "y": 392,
+      "width": 213,
+      "height": 49,
+      "right": 545,
+      "bottom": 441,
+      "center_x": 438.5,
+      "center_y": 416.5,
+      "normalized": {
+        "x": 0.51875,
+        "y": 0.816667,
+        "width": 0.332813,
+        "height": 0.102083,
+        "center_x": 0.685156,
+        "center_y": 0.867708
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "GAME_PREVIEW",
+      "type": "rectangle",
+      "x": 386,
+      "y": 115,
+      "width": 227,
+      "height": 238,
+      "right": 613,
+      "bottom": 353,
+      "center_x": 499.5,
+      "center_y": 234,
+      "normalized": {
+        "x": 0.603125,
+        "y": 0.239583,
+        "width": 0.354687,
+        "height": 0.495833,
+        "center_x": 0.780469,
+        "center_y": 0.4875
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "GAME_LIST_BORDER",
+      "type": "rectangle",
+      "x": 18,
+      "y": 105,
+      "width": 312,
+      "height": 257,
+      "right": 330,
+      "bottom": 362,
+      "center_x": 174,
+      "center_y": 233.5,
+      "normalized": {
+        "x": 0.028125,
+        "y": 0.21875,
+        "width": 0.4875,
+        "height": 0.535417,
+        "center_x": 0.271875,
+        "center_y": 0.486458
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    },
+    {
+      "id": "GAME_PREVIEW_BORDER",
+      "type": "rectangle",
+      "x": 375,
+      "y": 105,
+      "width": 247,
+      "height": 258,
+      "right": 622,
+      "bottom": 363,
+      "center_x": 498.5,
+      "center_y": 234,
+      "normalized": {
+        "x": 0.585938,
+        "y": 0.21875,
+        "width": 0.385937,
+        "height": 0.5375,
+        "center_x": 0.778906,
+        "center_y": 0.4875
+      },
+      "description": "",
+      "visible": true,
+      "locked": false
+    }
+  ],
+  "relationships": [
+    {
+      "type": "scrollbar_controls_list",
+      "scrollbar": "GAME_SCROLLBAR",
+      "list": "GAME_LIST"
+    }
+  ]
+}

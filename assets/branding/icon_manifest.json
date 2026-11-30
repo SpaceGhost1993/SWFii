@@ -1,0 +1,15 @@
+{
+ "source": "SWFii icon.png",
+ "source_sha256": "ed7f41a9069da2b7b3a8f12357859598421b9f768da5290ba0575c760281514d",
+ "source_size": [
+  128,
+  48
+ ],
+ "derived": "icon.png",
+ "derived_sha256": "ed7f41a9069da2b7b3a8f12357859598421b9f768da5290ba0575c760281514d",
+ "derived_size": [
+  128,
+  48
+ ],
+ "method": "byte-identical copy (master is already 128x48 8-bit RGB/RGBA; no resampling)"
+}

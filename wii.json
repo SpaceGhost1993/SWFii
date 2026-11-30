@@ -1,0 +1,23 @@
+{
+  "arch": "powerpc",
+  "cpu": "750",
+  "data-layout": "E-m:e-p:32:32-Fn32-i64:64-n32",
+  "llvm-target": "powerpc-unknown-eabi",
+  "target-endian": "big",
+  "target-pointer-width": 32,
+  "target-c-int-width": 32,
+  "os": "rvl-ios",
+  "vendor": "nintendo",
+  "env": "newlib",
+  "target-family": ["unix"],
+  "linker": "C:/devkitPro/devkitPPC/bin/powerpc-eabi-gcc.exe",
+  "linker-flavor": "gnu-cc",
+  "pre-link-args": {"gnu-cc": ["-mrvl", "-mcpu=750", "-meabi", "-mhard-float"]},
+  "max-atomic-width": 32,
+  "has-thread-local": false,
+  "dynamic-linking": false,
+  "executables": true,
+  "exe-suffix": ".elf",
+  "panic-strategy": "abort",
+  "relocation-model": "static"
+}

@@ -1,0 +1,22 @@
+Licence texts in tools/licenses/texts/ (not in the devkitPro install; downloaded 2026-11-29, unmodified)
+==========================================================================================================
+These are used by tools/make_wii_lib_notices_m116.py. All other notice texts come from local installs: C:/devkitPro,
+the Rust toolchain (toolchains/rust-local/share/doc/rust), the vendored crates and assets/.
+
+newlib-COPYING.NEWLIB
+  https://raw.githubusercontent.com/devkitPro/newlib/devkitPPC/COPYING.NEWLIB
+  sha256 9a59b4ee3af067045fe0ea78786201c42d54756fe48cbccf44f3dfc398474717
+  (devkitPro's newlib fork, branch devkitPPC. Sourceware's newlib HEAD copy differs slightly; the devkitPro copy
+  matches the C library actually installed.)
+newlib-COPYING.LIBGLOSS
+  https://raw.githubusercontent.com/devkitPro/newlib/devkitPPC/COPYING.LIBGLOSS
+  sha256 f3b7f3e4426b1fa6f60198dae7adfedd94b77b28db2d108adc0253575011e0ff
+libdvm-2.1.0-COPYING   (libfat.a in the devkitPro install is libdvm 2.1.0: ZPL-2.1)
+  https://raw.githubusercontent.com/devkitPro/libdvm/v2.1.0/COPYING
+  sha256 7da59a8c1cf34798793829576e33849a1dc640f8b093baa21ad80c92bef0289e
+fatfs-R0.15a-ff.c-header.txt   (first 20 lines of ff.c = the FatFs licence header, verbatim)
+  https://raw.githubusercontent.com/devkitPro/fatfs-mod/dkp-mods/source/ff.c (commit 6d3e8f89202223bf70e957357dd31405b17d1f95)
+  sha256 ead805ddf746d5ba4476e176565142629e8f33b201271e20d5a3069426930419
+libogc-3.1.0-wiiuse-license_libogc.txt   (GPL-3.0 with the section 18 linking exception, for libogc's wiiuse)
+  https://raw.githubusercontent.com/devkitPro/libogc/v3.1.0/wiiuse/license_libogc.txt (identical on master)
+  sha256 6bbd4837fe3fd232883e27c606cce94f17aa4fd23a9f981c68149e4ec4c7cae1

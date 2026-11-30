@@ -1,0 +1,34 @@
+# WiiFlash Audio settings. Copy to sd:/wiiflash/audio.txt to use.
+# Lines are "key = value"; '#' starts a comment. Unknown lines are reported
+# on the game selector screen and ignored.
+
+# enabled = no  turns the Wii audio output off completely (the player then
+# behaves like the silent Mission 4 build). Default: yes
+enabled = yes
+
+# muted = yes  starts with sound muted; MINUS in the HOME menu toggles it.
+# Default: no
+muted = no
+
+# Order in which the Wii audio hardware takes the two stereo channels.
+#   rl = right sample first (default, believed correct for the Wii)
+#   lr = left sample first
+# Use sound_a_avm1_pcm_adpcm.swf -> STEREO: the low 440 Hz tone must come
+# from the LEFT speaker, then the higher 660 Hz tone from the RIGHT. If they
+# are swapped, press 2 in the HOME menu (applies at once) or change this line.
+channel_order = rl
+# Which sound mixer runs. All four produce the same sound; they differ only in CPU use.
+#   direct   (default, Mission 41) as cached, and repeated sound effects are mixed in one step
+#   cached   Mission 39 block mixer + Mission 40 cache of decoded sound effects
+#   fast     Mission 39 block mixer, no cache
+#   original Mission 37 per-frame mixer, no cache
+# Read when WiiFlash starts and again every time a game is launched (no restart needed).
+# The Performance Recorder report shows "mixer ACTIVE ..." and whether this file was found.
+# mixer = direct
+# Mission 41 experiment (only with mixer = direct): direct_fpu = yes does the number conversions of direct mixing
+# without leaving the Wii's floating-point unit. Same sound; slower on a PC, maybe faster on the Wii. Default no.
+# direct_fpu = no
+# Memory for the cache, in KiB (64 to 8192, default 2048). Read at every game launch.
+# pcm_cache_kib = 2048
+# Decoder/cache timer in the recorder report (default yes).
+# mixer_timing = yes

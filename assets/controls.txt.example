@@ -1,0 +1,16 @@
+# WiiFlash Player control mapping. Copy to sd:/wiiflash/controls.txt (all games)
+# or next to a game as <game>.controls.txt (e.g. sd:/wiiflash/games/mygame.controls.txt).
+# The pointer is always the Flash mouse. HOME (player menu) and 1 (diagnostics)
+# are reserved. Actions: MouseLeft, MouseRight, None, or a key:
+#   Space Enter Escape Tab Backspace Shift Control
+#   ArrowUp ArrowDown ArrowLeft ArrowRight (or Up Down Left Right), A-Z, 0-9
+# Defaults:
+A = MouseLeft
+B = MouseRight
+PLUS = Enter
+MINUS = Escape
+TWO = Space
+UP = ArrowUp
+DOWN = ArrowDown
+LEFT = ArrowLeft
+RIGHT = ArrowRight

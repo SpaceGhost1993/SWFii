@@ -1,0 +1,17 @@
+# Mission 116.1 (H9): the ONE source of every SWFii version string. build.py and host-build.py export these as
+# compile-time environment variables (SWFII_BUILD_ID, SWFII_BANNER, SWFII_TITLE, SWFII_TAG = the short tag on FATAL/OOM lines) for the Rust code, link.py passes
+# SWFII_BANNER to host.c as a -D define and checks the strings are in boot.dol, package.py writes meta.xml's
+# <version> from here, and the release packaging tool checks boot.dol against [release]. Change versions ONLY here.
+# [dev] = the standard build (app folder SWFii-avm1-mNN); [release] = WIIFLASH_VARIANT=tester (app folder SWFii).
+
+[dev]
+build_id = "SWFii v1.18 (Mission 118, 1.18-avm1)"
+title = "SWFii v1.18 - Mission 118 - Ruffle Flash engine, AVM1 + AVM2 + sound"
+meta_version = "1.18 (Mission 118)"
+tag = "M118"
+
+[release]
+build_id = "SWFii beta 1.18"
+title = "SWFii beta 1.18 - Ruffle Flash engine, AVM1 + AVM2 + sound"
+meta_version = "beta 1.18"
+tag = "b1.18"

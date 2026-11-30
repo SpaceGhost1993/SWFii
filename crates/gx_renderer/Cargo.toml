@@ -1,0 +1,19 @@
+[package]
+name = "wiiflash_gx"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "WiiFlash: Ruffle RenderBackend for the Nintendo Wii GX GPU (plus a PC software device that emulates the same GX semantics for testing)."
+
+[dependencies]
+ruffle_render = { path = "../../third_party/ruffle/render", features = ["tessellator"] }
+swf = { path = "../../third_party/ruffle/swf" }
+# Mission 114 (O3): AgalError type of the Context3D trait (already built as a ruffle_render dependency)
+naga-agal = { path = "../../third_party/ruffle/render/naga-agal" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("rvl-ios"))'] }
+
+[features]
+offscreen-fast = []
+bitmap-backing = []
