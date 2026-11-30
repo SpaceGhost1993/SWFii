@@ -1,3 +1,9 @@
+<img width="1254" height="1254" alt="SWFii Clean Logo" src="https://github.com/user-attachments/assets/ce768cac-6835-49c3-8ab3-ca3ee00467b1" />
+
+
+
+
+
 # SWFii
 
 **A Flash (SWF) player for the Nintendo Wii, built on the [Ruffle](https://ruffle.rs) Flash engine.**
