@@ -53,6 +53,8 @@ const NO_OP: u16 = 0xffff;
 impl Drop for State { fn drop(&mut self) { if self.enabled { ACTIVE_THREADS.fetch_sub(1,Relaxed); } } }
 thread_local! { static STATE: RefCell<State> = const { RefCell::new(State {
     enabled: false, depth: 0, children: [0; DEPTH], data: Snapshot::empty(), op_tag: [NO_OP; DEPTH], op_t: [[0; 3]; 256] }) }; }
+/// Mission 155.1 (B2): the calling thread's state made now (it is 7.7 KiB from the plain heap, for the thread's whole life).
+pub fn m1551_prewarm() { STATE.with(|s| { let _ = s.borrow().enabled; }) }
 /// Mission 64: per opcode (samples, exclusive ns, helper ns) of the sampled opcode scopes since `hot_enable`.
 pub fn op_times() -> Vec<(u8, u64, u64, u64)> {
     STATE.with(|s| { let s = s.borrow();
@@ -67,7 +69,10 @@ pub fn enable(on: bool) {
 }
 pub fn snapshot(reset: bool) -> Snapshot { STATE.with(|s| { let mut s=s.borrow_mut();
     let d=s.data; if reset { assert_eq!(s.depth,0); s.data=Snapshot::empty(); } d }) }
-pub struct Scope { start: Option<u64>, cat: usize, level: usize, prev: u8, op: u16 }
+/// Mission 146 (K): `st` = this thread's profiler state, taken by `scope_slow` (so `finish` needs no second thread-local
+/// lookup: `__syscall_tls_get` was 3.7 % of the samples of a Record Performance profile on the Wii). The guard is
+/// dropped on the thread that made it (it is neither Send nor Sync: raw pointer field), whose state outlives it.
+pub struct Scope { start: Option<u64>, cat: usize, level: usize, prev: u8, op: u16, st: *const RefCell<State> }
 /// Mission 105 switches (m105-off.txt = all off = M104): AVM1 changes (m105-avm1-off.txt) and the profiler clock
 /// (m105-timer-off.txt): on the Wii, profile scopes read the PowerPC time base (libogc gettime, 60.75 MHz, converted by
 /// multiply and shift) instead of Instant (clock_gettime: 64-bit software divisions per call, ~10% of a Record
@@ -120,7 +125,7 @@ fn scope_op(cat: usize, op: u16) -> Scope {
     if M115_SCOPE.load(Relaxed) {
         let prev = CURRENT.load(Relaxed);
         CURRENT.store(cat as u8, Relaxed);
-        if !active() { return Scope { start: None, cat, level: 0, prev, op }; }
+        if !active() { return Scope { start: None, cat, level: 0, prev, op, st: std::ptr::null() }; }
         return scope_slow(cat, op, prev);
     }
     scope_op_m114(cat, op)
@@ -128,17 +133,17 @@ fn scope_op(cat: usize, op: u16) -> Scope {
 #[inline(never)]
 fn scope_op_m114(cat: usize, op: u16) -> Scope {
     let prev = CURRENT.swap(cat as u8, Relaxed);
-    if !active() { return Scope { start: None, cat, level: 0, prev, op }; }
+    if !active() { return Scope { start: None, cat, level: 0, prev, op, st: std::ptr::null() }; }
     scope_slow(cat, op, prev)
 }
 #[cold]
 #[inline(never)]
 fn scope_slow(cat: usize, op: u16, prev: u8) -> Scope {
-    let level = STATE.with(|s| { let mut s=s.borrow_mut();
-        if !s.enabled { return None; }
-        if s.depth == DEPTH { s.data.overflow+=1; return None; }
-        let n=s.depth; s.depth+=1; s.children[n]=0; s.op_tag[n]=op; Some(n) });
-    Scope { start: level.map(|_| scope_now_ns()), cat, level: level.unwrap_or(0), prev, op }
+    let (level, st) = STATE.with(|cell| { let st = cell as *const RefCell<State>; let mut s=cell.borrow_mut();
+        if !s.enabled { return (None, st); }
+        if s.depth == DEPTH { s.data.overflow+=1; return (None, st); }
+        let n=s.depth; s.depth+=1; s.children[n]=0; s.op_tag[n]=op; (Some(n), st) });
+    Scope { start: level.map(|_| scope_now_ns()), cat, level: level.unwrap_or(0), prev, op, st }
 }
 impl Drop for Scope {
     #[inline(always)]
@@ -153,7 +158,9 @@ impl Scope {
     #[inline(never)]
     fn finish(&mut self, start: u64) {
         { let elapsed=scope_now_ns().saturating_sub(start);
-            STATE.with(|s| { let mut s=s.borrow_mut(); s.depth-=1;
+            // SAFETY: `st` is this thread's STATE (set by scope_slow on this thread; `start` is Some only then).
+            let cell: &RefCell<State> = unsafe { &*self.st };
+            (|s: &RefCell<State>| { let mut s=s.borrow_mut(); s.depth-=1;
                 debug_assert_eq!(s.depth,self.level);
                 let own=elapsed.saturating_sub(s.children[self.level]);
                 let b=&mut s.data.buckets[self.cat]; b.ns=b.ns.saturating_add(own);
@@ -163,7 +170,7 @@ impl Scope {
                     let parent=s.op_tag[self.level-1];
                     if parent != NO_OP && matches!(self.cat, NATIVE | CALL_SETUP | RESOLVE) {
                         let t=&mut s.op_t[parent as usize & 255]; t[2]=t[2].saturating_add(elapsed); } }
-            });
+            })(cell);
         }
     }
 }
@@ -569,6 +576,15 @@ pub static M118_DRAWS: AtomicU32 = AtomicU32::new(0);
 /// Mission 118 (R2): NewFunction+Pop pairs removed by the AVM2 peephole optimizer (off = m118-deadfunc-off.txt), and
 /// how many pairs were removed (one per method body place, at verification).
 pub static M118_DEADFUNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Mission 125 (E2): fused AVM2 ops (avm2::optimizer::wiiflash_m125_fuse; m125-avm2fuse-off.txt) and the number of
+/// each kind made at verification (local-if-true, local-if-false, local-slot, local-local, set-get local, slot-slot,
+/// pop-if-true, pop-if-false).
+pub static M125_FUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Mission 127 (B4): compare-and-branch fusion on/off (m127-cmpfuse-off.txt; read before any method is verified) and
+/// sequences fused per kind (Equals, StrictEquals, LessThan, LessEquals, GreaterThan, GreaterEquals, null test).
+pub static M127_FUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub static M127_FUSED: [std::sync::atomic::AtomicU32; 7] = [const { std::sync::atomic::AtomicU32::new(0) }; 7];
+pub static M125_FUSED: [std::sync::atomic::AtomicU32; 8] = [const { std::sync::atomic::AtomicU32::new(0) }; 8];
 pub static M118_DEADFUNC_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Mission 118 (PC diagnostics): AVM2 objects created per class (count, slots) while M118_CENSUS is on.
@@ -772,6 +788,59 @@ pub mod m90_methods {
     }
 }
 
+/// Mission 125 (E1, PC only): AVM2 op histogram. WIIFLASH_M125_OPS=1 in the PC harness: counts every executed op by
+/// kind, every adjacent pair (candidates for fused ops) and ops per method. Off: one relaxed load per op (PC only).
+#[cfg(not(target_os = "rvl-ios"))]
+pub mod m125_ops {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    pub static ON: AtomicBool = AtomicBool::new(false);
+    #[derive(Default)]
+    struct St { names: HashMap<u64, String>, ops: HashMap<u64, u64>, pairs: HashMap<(u64, u64), u64>, methods: HashMap<usize, (String, u64, u64)>, total: u64 }
+    thread_local! { static ST: RefCell<St> = RefCell::new(St::default()); }
+    #[inline]
+    pub fn on() -> bool { ON.load(Relaxed) }
+    /// A stable id for an enum variant (its discriminant, hashed).
+    pub fn kind<T>(v: &T) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(v).hash(&mut h);
+        h.finish()
+    }
+    pub fn op(prev: u64, kind: u64, name: impl FnOnce() -> String) {
+        ST.with(|s| { let mut s = s.borrow_mut();
+            if !s.names.contains_key(&kind) { let n = name(); s.names.insert(kind, n); }
+            *s.ops.entry(kind).or_default() += 1;
+            if prev != u64::MAX { *s.pairs.entry((prev, kind)).or_default() += 1; }
+            s.total += 1; });
+    }
+    pub fn method(key: usize, label: impl FnOnce() -> String, ops: u64) {
+        ST.with(|s| { let mut s = s.borrow_mut();
+            let e = s.methods.entry(key).or_insert_with(|| (label(), 0, 0));
+            e.1 += ops; e.2 += 1; });
+    }
+    /// Report (and reset): the top `n` ops, pairs and methods.
+    pub fn report(n: usize) -> String {
+        ST.with(|s| { let mut s = s.borrow_mut();
+            let t = s.total.max(1) as f64;
+            let nm = |k: &u64, s: &St| s.names.get(k).cloned().unwrap_or_else(|| format!("#{k}"));
+            let mut o = format!("m125ops total {}
+", s.total);
+            let mut v: Vec<_> = s.ops.iter().map(|(k, c)| (*c, *k)).collect(); v.sort_by(|a, b| b.cmp(a));
+            for (c, k) in v.iter().take(n) { o += &format!("m125ops op {:6.2}% {:10} {}
+", *c as f64 * 100.0 / t, c, nm(k, &s)); }
+            let mut v: Vec<_> = s.pairs.iter().map(|(k, c)| (*c, *k)).collect(); v.sort_by(|a, b| b.cmp(a));
+            for (c, (a, b)) in v.iter().take(n) { o += &format!("m125ops pair {:6.2}% {:10} {} -> {}
+", *c as f64 * 100.0 / t, c, nm(a, &s), nm(b, &s)); }
+            let mut v: Vec<_> = s.methods.values().cloned().collect(); v.sort_by(|a, b| b.1.cmp(&a.1));
+            for (l, c, calls) in v.iter().take(n) { o += &format!("m125ops method {:6.2}% {:10} ops {:8} calls {}
+", *c as f64 * 100.0 / t, c, calls, l); }
+            *s = St::default();
+            o })
+    }
+}
+
 /// Mission 99: native stack guard for the thread that runs the player. `m99_stack_guard_install(size, reserve)` is
 /// called first thing on that thread (its stack is [sp - size, sp) give or take the few frames above); afterwards
 /// `m99_stack_low()` is true when the current stack pointer is inside the lowest `reserve` bytes of that stack. Other
@@ -823,6 +892,11 @@ fn m99_stack_trip(sp: usize) -> bool {
     if sp < M99_STACK_LO.load(std::sync::atomic::Ordering::Relaxed) {
         return false; // another thread's stack
     }
+    // Mission 121 (B1): an escape request lowers the limit to "always"; the hook runs here (player thread) and never
+    // returns. Without a request (or below the real limit) this is the Mission 99 trip as before.
+    if !crate::wiiflash_m121::on_trip(sp) {
+        return false;
+    }
     M99_STACK_TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
 }
@@ -837,13 +911,26 @@ pub mod m106_gc {
     pub static WORST_US: AtomicU32 = AtomicU32::new(0);
     pub static ALLOCS: AtomicU32 = AtomicU32::new(0);
     static LAST_TOTAL: AtomicU32 = AtomicU32::new(0);
+    /// Mission 124 (E2): cumulative GC microseconds (wrapping; never reset by `take`), GC cycles finished in
+    /// `collect_debt` (the phase went back to Sleep), and cycles finished by the M116 pressure GC (finish_cycle).
+    pub static M124_TOTAL_US: AtomicU32 = AtomicU32::new(0);
+    pub static M124_CYCLES: AtomicU32 = AtomicU32::new(0);
+    pub static M124_FORCED: AtomicU32 = AtomicU32::new(0);
+    /// Mission 124 (E2): cumulative GC-managed allocations (low 32 bits of gc-arena's counter, wrapping).
+    pub static M124_ALLOCS: AtomicU32 = AtomicU32::new(0);
+    /// Mission 124 (K): microseconds in forced full cycles, bounded slices run, microseconds in them.
+    pub static M124_FORCED_US: AtomicU32 = AtomicU32::new(0);
+    pub static M124_SLICES: AtomicU32 = AtomicU32::new(0);
+    pub static M124_SLICE_US: AtomicU32 = AtomicU32::new(0);
     #[inline]
     pub fn note(ns: u64, total_allocs: u64) {
         let us = (ns.min(u32::MAX as u64) as u32).wrapping_add(500) / 1000; // one 32-bit division per update
+        M124_TOTAL_US.fetch_add(us, Relaxed); // Mission 124 (E2): never reset (per-loop differences)
         UPDATES.fetch_add(1, Relaxed);
         US.fetch_add(us, Relaxed);
         WORST_US.fetch_max(us, Relaxed);
         let t = total_allocs as u32;
+        M124_ALLOCS.store(t, Relaxed);
         let last = LAST_TOTAL.swap(t, Relaxed);
         ALLOCS.fetch_add(t.wrapping_sub(last), Relaxed);
     }

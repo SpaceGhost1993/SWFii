@@ -38,7 +38,17 @@ impl Default for WiiFlashLocale {
 impl LocaleBackend for WiiFlashLocale {
     fn get_current_date_time(&self) -> DateTime<Utc> {
         #[cfg(not(target_os="rvl-ios"))]
-        if let Some(time)=self.fixed {return time;}
+        if let Some(time)=self.fixed {
+            // Mission 155 (PC harness): WIIFLASH_BENCH_UTC = the fixed date moves with the bench clock (games whose
+            // animations read Date stood still with a frozen date)
+            static MOVES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *MOVES.get_or_init(|| std::env::var_os("WIIFLASH_BENCH_UTC").is_some()) {
+                if let Some(ms) = ruffle_core::wiiflash_profile::bench_time() {
+                    return time + chrono::Duration::milliseconds(ms as i64);
+                }
+            }
+            return time;
+        }
         Utc::now()
     }
 

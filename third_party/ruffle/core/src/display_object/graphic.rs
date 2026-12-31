@@ -96,6 +96,37 @@ impl<'gc> Graphic<'gc> {
         ))
     }
 
+    /// WiiFlash Mission 148 (E2): a Graphic from the DefineShape header only (`head.shape` empty); `has_records` = the tag
+    /// holds at least one record. The records are read from `tag` when the shape is drawn (shape_cache).
+    pub fn wiiflash_from_swf_tag_head(
+        context: &mut UpdateContext<'gc>,
+        head: swf::Shape,
+        has_records: bool,
+        tag: crate::tag_utils::SwfSlice,
+        version: u8,
+        movie: SwfMovie<'gc>,
+    ) -> Self {
+        let shared = GraphicShared {
+            id: head.id,
+            shape_bounds: head.shape_bounds,
+            edge_bounds: head.edge_bounds,
+            shape: LazyShape::wiiflash_from_tag_head(tag, version),
+            has_records,
+            movie,
+            scaled_handle: RefCell::new(TessellationCache::new()),
+        };
+        Graphic(Gc::new(
+            context.gc(),
+            GraphicData {
+                base: Default::default(),
+                shared: Lock::new(Gc::new(context.gc(), shared)),
+                class: Lock::new(None),
+                avm2_object: Lock::new(None),
+                drawing: OnceCell::new(),
+            },
+        ))
+    }
+
     /// Construct an empty `Graphic`.
     pub fn empty(context: &mut UpdateContext<'gc>) -> Self {
         let shared = GraphicShared {
@@ -182,9 +213,30 @@ impl<'gc> Graphic<'gc> {
                     .library
                     .library_for_movie(shared.movie)
                     .expect("Graphic's movie has a library");
-                let parsed = shared.shape.get();
-                let _s = crate::wiiflash_profile::scope(crate::wiiflash_profile::TESS);
-                context.renderer.wiiflash_regenerate_shape(&handle, (&*parsed).into(), &MovieLibrarySource { library });
+                if ruffle_render::shape_utils::WIIFLASH_M147_SHAPE.load(std::sync::atomic::Ordering::Relaxed) {
+                    // WiiFlash Mission 147 (A3b/A3c): converted fallibly (from the tag when the records are not
+                    // cached); refused = the backend keeps what it has and schedules the next try
+                    let _s = crate::wiiflash_profile::scope(crate::wiiflash_profile::TESS);
+                    let renderer = &mut context.renderer;
+                    // WiiFlash Mission 152 (B4): again at once for a BitmapData.draw (the backend bounds the tries)
+                    for _ in 0..4 {
+                        shared.shape.wiiflash_convert(|r| match r {
+                            Ok(d) => renderer.wiiflash_regenerate_shape(&handle, d, &MovieLibrarySource { library }),
+                            Err(bytes) => renderer.wiiflash_shape_build_refused(&handle, bytes),
+                        });
+                        if !ruffle_render::backend::wiiflash_m152_in_draw() || renderer.wiiflash_shape_resident(&handle) {
+                            break;
+                        }
+                    }
+                    return handle;
+                }
+                let (parsed, ok) = shared.shape.get_m138();
+                // WiiFlash Mission 138 (B): a refused re-parse is not regenerated into the handle (it stays evicted:
+                // nothing drawn this frame, rebuilt at the next draw) instead of becoming an empty resident shape
+                if ok {
+                    let _s = crate::wiiflash_profile::scope(crate::wiiflash_profile::TESS);
+                    context.renderer.wiiflash_regenerate_shape(&handle, (&*parsed).into(), &MovieLibrarySource { library });
+                }
             }
             return handle;
         }
@@ -199,15 +251,41 @@ impl<'gc> Graphic<'gc> {
             .library
             .library_for_movie(shared.movie)
             .expect("Graphic's movie has a library");
-        let parsed = shared.shape.get();
-        let _s=crate::wiiflash_profile::scope(crate::wiiflash_profile::TESS);
-        let new_handle = context.renderer.register_shape_with_scale(
-            (&*parsed).into(),
-            &MovieLibrarySource { library },
-            current_scale,
-        );
+        let new_handle = if ruffle_render::shape_utils::WIIFLASH_M147_SHAPE.load(std::sync::atomic::Ordering::Relaxed) {
+            // WiiFlash Mission 147 (A3b/A3c): converted fallibly (from the tag when the records are not cached); a refused
+            // conversion is registered empty and incomplete (one left-out draw): cached like any handle and rebuilt by the
+            // backend's retry schedule (M134 E1, gated by M147 B1), never a FATAL and never an uncached stand-in that is
+            // converted again at every draw
+            let _s = crate::wiiflash_profile::scope(crate::wiiflash_profile::TESS);
+            let (id, bounds) = (shared.id, shared.shape_bounds.clone());
+            let renderer = &mut context.renderer;
+            shared.shape.wiiflash_convert(|r| match r {
+                Ok(d) => renderer.register_shape_with_scale(d, &MovieLibrarySource { library }, current_scale),
+                Err(bytes) => {
+                    ruffle_render::tessellator::WIIFLASH_M147_PRE_REFUSED.store(bytes.max(1), std::sync::atomic::Ordering::Relaxed);
+                    renderer.register_shape_with_scale(
+                        ruffle_render::shape_utils::DistilledShape::wiiflash_empty(id, bounds),
+                        &MovieLibrarySource { library },
+                        current_scale,
+                    )
+                }
+            })
+        } else {
+            let (parsed, m138_ok) = shared.shape.get_m138();
+            let _s=crate::wiiflash_profile::scope(crate::wiiflash_profile::TESS);
+            let new_handle = context.renderer.register_shape_with_scale(
+                (&*parsed).into(),
+                &MovieLibrarySource { library },
+                current_scale,
+            );
 
-        drop(_s);
+            drop(_s);
+            // WiiFlash Mission 138 (B): an empty stand-in for a refused re-parse is drawn once, never cached
+            if !m138_ok {
+                return new_handle;
+            }
+            new_handle
+        };
         {
             let mut cache = shared.scaled_handle.borrow_mut();
             tracing::debug!(
@@ -217,6 +295,10 @@ impl<'gc> Graphic<'gc> {
                 cache.len()
             );
             cache.insert(current_scale, new_handle.clone());
+        }
+        // WiiFlash Mission 152 (B4): registered incomplete inside a BitmapData.draw: completed now (cache hit above)
+        if ruffle_render::backend::wiiflash_m152_in_draw() && !context.renderer.wiiflash_shape_resident(&new_handle) {
+            return self.get_or_retessellate_handle(context, current_scale);
         }
 
         new_handle

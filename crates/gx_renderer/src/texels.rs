@@ -17,29 +17,68 @@ pub fn tiled_size(w: u32, h: u32) -> usize {
 
 /// Writes RGBA rows (`stride` bytes per row) into `out` in GX RGBA8 tile order.
 pub fn tile_rgba8(rgba: &[u8], w: u32, h: u32, stride: usize, out: &mut [u8]) {
+    // Mission 144 (G5): same bytes as before (tests: m144_g5_tiling_equals_reference), but one checked 64-byte block
+    // per 4 texels and fixed in-block offsets instead of a bounds-checked index per byte (Broadway: per-texel
+    // compares/branches dominated the old loop). Padding texels (x >= w or y >= h) are written 0, 0, 0, 0 as before.
     let bw = w.next_multiple_of(4) / 4;
     let bh = h.next_multiple_of(4) / 4;
     assert!(out.len() >= tiled_size(w, h));
+    let row_bytes = bw as usize * 64;
     for by in 0..bh {
-        for bx in 0..bw {
-            let block = ((by * bw + bx) * 64) as usize;
-            for py in 0..4 {
-                for px in 0..4 {
-                    let (x, y) = (bx * 4 + px, by * 4 + py);
-                    let i = (py * 4 + px) as usize;
-                    let (r, g, b, a) = if x < w && y < h {
-                        let s = y as usize * stride + x as usize * 4;
-                        (rgba[s], rgba[s + 1], rgba[s + 2], rgba[s + 3])
-                    } else {
-                        (0, 0, 0, 0)
-                    };
-                    out[block + i * 2] = a;
-                    out[block + i * 2 + 1] = r;
-                    out[block + 32 + i * 2] = g;
-                    out[block + 32 + i * 2 + 1] = b;
-                }
+        let blocks = &mut out[by as usize * row_bytes..(by as usize + 1) * row_bytes];
+        for py in 0..4u32 {
+            let y = by * 4 + py;
+            if y < h {
+                let s0 = y as usize * stride;
+                m144_tile_row(&rgba[s0..s0 + w as usize * 4], w, py, blocks);
+            } else {
+                m144_zero_row(py, blocks);
             }
         }
+    }
+}
+
+/// Mission 144 (G5): one image row (`src` = w RGBA pixels) into tile row `blocks` at in-block row `py`; the texels of
+/// the last block past `w` are written 0 (exactly what the per-texel loop wrote).
+#[inline]
+fn m144_tile_row(src: &[u8], w: u32, py: u32, blocks: &mut [u8]) {
+    let o = (py & 3) as usize * 8;
+    let mut px = src.chunks_exact(16);
+    let mut bl = blocks.chunks_exact_mut(64);
+    for (p, blk) in (&mut px).zip(&mut bl) { // px first: zip stops without taking an extra block
+        let blk: &mut [u8; 64] = blk.try_into().unwrap();
+        let p: &[u8; 16] = p.try_into().unwrap();
+        for k in 0..4 {
+            blk[o + 2 * k] = p[4 * k + 3];
+            blk[o + 2 * k + 1] = p[4 * k];
+            blk[32 + o + 2 * k] = p[4 * k + 1];
+            blk[32 + o + 2 * k + 1] = p[4 * k + 2];
+        }
+    }
+    let rem = px.remainder();
+    if w % 4 != 0 {
+        let blk: &mut [u8; 64] = bl.next().unwrap().try_into().unwrap();
+        for k in 0..4 {
+            let (a, r, g, b) = match rem.get(4 * k..4 * k + 4) {
+                Some(p) => (p[3], p[0], p[1], p[2]),
+                None => (0, 0, 0, 0),
+            };
+            blk[o + 2 * k] = a;
+            blk[o + 2 * k + 1] = r;
+            blk[32 + o + 2 * k] = g;
+            blk[32 + o + 2 * k + 1] = b;
+        }
+    }
+}
+
+/// Mission 144 (G5): in-block row `py` of every block of a tile row set to 0 (padding rows below the image).
+#[inline]
+fn m144_zero_row(py: u32, blocks: &mut [u8]) {
+    let o = (py & 3) as usize * 8;
+    for blk in blocks.chunks_exact_mut(64) {
+        let blk: &mut [u8; 64] = blk.try_into().unwrap();
+        blk[o..o + 8].fill(0);
+        blk[32 + o..32 + o + 8].fill(0);
     }
 }
 
@@ -51,17 +90,13 @@ pub fn tile_rgba8_band(band: &[u8], w: u32, y0: u32, rows: u32, out: &mut [u8]) 
     let bw = w.next_multiple_of(4) / 4;
     let by = y0 / 4;
     assert!(out.len() >= ((by + 1) * bw * 64) as usize);
+    // Mission 144 (G5): m144_tile_row (one checked block per 4 texels). It also writes 0 to the last block's texels
+    // past w, which are 0 already in the zero-filled texture this function is specified for (same bytes).
+    let row_bytes = bw as usize * 64;
+    let blocks = &mut out[by as usize * row_bytes..(by as usize + 1) * row_bytes];
     for py in 0..rows {
         let src = &band[(py * w * 4) as usize..((py + 1) * w * 4) as usize];
-        for (x, px) in src.chunks_exact(4).enumerate() {
-            let x = x as u32;
-            let block = ((by * bw + x / 4) * 64) as usize;
-            let i = ((py * 4 + x % 4) * 2) as usize;
-            out[block + i] = px[3];
-            out[block + i + 1] = px[0];
-            out[block + 32 + i] = px[1];
-            out[block + 32 + i + 1] = px[2];
-        }
+        m144_tile_row(src, w, py, blocks);
     }
 }
 
@@ -72,24 +107,43 @@ pub fn tile_rgb8(rgb: &[u8], w: u32, h: u32, out: &mut [u8]) {
     let bh = h.next_multiple_of(4) / 4;
     assert!(out.len() >= tiled_size(w, h));
     assert!(rgb.len() >= w as usize * h as usize * 3);
+    // Mission 144 (G5): same bytes, one checked block per 4 texels (see tile_rgba8).
     let stride = w as usize * 3;
+    let row_bytes = bw as usize * 64;
     for by in 0..bh {
-        for bx in 0..bw {
-            let block = ((by * bw + bx) * 64) as usize;
-            for py in 0..4 {
-                for px in 0..4 {
-                    let (x, y) = (bx * 4 + px, by * 4 + py);
-                    let i = (py * 4 + px) as usize;
-                    let (r, g, b, a) = if x < w && y < h {
-                        let s = y as usize * stride + x as usize * 3;
-                        (rgb[s], rgb[s + 1], rgb[s + 2], 255)
-                    } else {
-                        (0, 0, 0, 0)
+        let blocks = &mut out[by as usize * row_bytes..(by as usize + 1) * row_bytes];
+        for py in 0..4u32 {
+            let y = by * 4 + py;
+            if y >= h {
+                m144_zero_row(py, blocks);
+                continue;
+            }
+            let src = &rgb[y as usize * stride..(y as usize + 1) * stride];
+            let o = (py & 3) as usize * 8;
+            let mut px = src.chunks_exact(12);
+            let mut bl = blocks.chunks_exact_mut(64);
+            for (p, blk) in (&mut px).zip(&mut bl) { // px first: zip stops without taking an extra block
+                let blk: &mut [u8; 64] = blk.try_into().unwrap();
+                let p: &[u8; 12] = p.try_into().unwrap();
+                for k in 0..4 {
+                    blk[o + 2 * k] = 255;
+                    blk[o + 2 * k + 1] = p[3 * k];
+                    blk[32 + o + 2 * k] = p[3 * k + 1];
+                    blk[32 + o + 2 * k + 1] = p[3 * k + 2];
+                }
+            }
+            let rem = px.remainder();
+            if w % 4 != 0 {
+                let blk: &mut [u8; 64] = bl.next().unwrap().try_into().unwrap();
+                for k in 0..4 {
+                    let (a, r, g, b) = match rem.get(3 * k..3 * k + 3) {
+                        Some(p) => (255, p[0], p[1], p[2]),
+                        None => (0, 0, 0, 0),
                     };
-                    out[block + i * 2] = a;
-                    out[block + i * 2 + 1] = r;
-                    out[block + 32 + i * 2] = g;
-                    out[block + 32 + i * 2 + 1] = b;
+                    blk[o + 2 * k] = a;
+                    blk[o + 2 * k + 1] = r;
+                    blk[32 + o + 2 * k] = g;
+                    blk[32 + o + 2 * k + 1] = b;
                 }
             }
         }
@@ -397,6 +451,31 @@ pub fn downscale_to_fit(rgba: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
     (out, nw, nh)
 }
 
+/// Mission 141 (B): `TexImage::from_rgba(downscale_to_fit(..))` built straight into the texture, one 4-row band at a
+/// time (`m97_box_row` = the same sums and divisions, so the same bytes): the texture first, then two small fallible
+/// scratch rows; never the nw x nh RGBA copy (2,457,600 B infallible for a 1024x600 result: same size as the beta 1.40
+/// FPA2 FATAL). None = memory refused (nothing kept).
+pub fn m141_downscaled_tex(rgba: &[u8], w: u32, h: u32) -> Option<TexImage> {
+    let (nw, nh, f) = m97_fit(w, h);
+    let mut data = AlignedBuf::new(tiled_size(nw, nh))?;
+    let (mut acc, mut out): (Vec<u32>, Vec<u8>) = (Vec::new(), Vec::new());
+    acc.try_reserve_exact(nw as usize * 4).ok()?;
+    out.try_reserve_exact(nw as usize * 16).ok()?;
+    acc.resize(nw as usize * 4, 0);
+    out.resize(nw as usize * 16, 0);
+    let row_bytes = nw as usize * 4;
+    for oy in 0..nh {
+        let n = (h - oy * f).min(f);
+        let s = (oy * f * w * 4) as usize;
+        let k = (oy % 4) as usize;
+        m97_box_row(&rgba[s..s + (n * w * 4) as usize], w, n, f, nw, &mut acc, &mut out[k * row_bytes..(k + 1) * row_bytes]);
+        if k == 3 || oy + 1 == nh {
+            tile_rgba8_band(&out, nw, oy - oy % 4, k as u32 + 1, data.as_mut_slice());
+        }
+    }
+    Some(TexImage { w: nw, h: nh, data })
+}
+
 /// Mission 97: output size and box factor of `downscale_to_fit` for a w x h image (f = 1: no downscale).
 pub fn m97_fit(w: u32, h: u32) -> (u32, u32, u32) {
     let f = w.max(h).div_ceil(MAX_TEX_DIM).max(1);
@@ -601,6 +680,128 @@ impl GradStops {
     }
 }
 
+/// Mission 156 (I1): on (default) = 128x128 radial gradients over the unit square are baked from a fixed table of the
+/// distances (`RadialGrid`), and the colours of gradients in the RGB space with ascending stops without a search or a
+/// library call per channel; off = M98. Both give the same bytes (test `m156_radial_grid_equals_m98`).
+/// Wii, Super Mario 63 (beta 1.55.2): 414 bakes of 2.5 ms in 140 loops, 7.4 ms of a 71 ms loop.
+pub static M156_GRAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub static M156_GRAD_BAKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `(v * 255.0).round().clamp(0.0, 255.0) as u8` for any v that is not NaN.
+#[inline(always)]
+fn to_byte(v: f32) -> u8 {
+    let x = v * 255.0;
+    if x <= 0.0 {
+        return 0;
+    }
+    if x >= 255.0 {
+        return 255;
+    }
+    let i = x as i32;
+    (i + (x - i as f32 >= 0.5) as i32) as u8
+}
+
+impl GradStops {
+    /// The stops ascend and are interpolated as they are: `walk` may be used.
+    fn plain(&self) -> bool {
+        !self.empty && !self.linear && self.ratios.windows(2).all(|w| w[0] <= w[1])
+    }
+    /// `color(t)` for `plain` stops; `seg` = the stop found for the last t (tried first).
+    #[inline(always)]
+    fn walk(&self, t: f32, seg: &mut usize) -> [u8; 4] {
+        let (r, c) = (&self.ratios, &self.cols);
+        if t <= r[0] {
+            return c[0].map(to_byte);
+        }
+        let mut i = *seg;
+        if !(r[i - 1] < t && t <= r[i]) {
+            i = 1;
+            while i < MAX_GRADIENT_COLORS && t > r[i] {
+                i += 1;
+            }
+            if i == MAX_GRADIENT_COLORS {
+                return c[MAX_GRADIENT_COLORS - 1].map(to_byte);
+            }
+            *seg = i;
+        }
+        let f = (t - r[i - 1]) / (r[i] - r[i - 1]);
+        [0, 1, 2, 3].map(|k| to_byte(c[i - 1][k] + (c[i][k] - c[i - 1][k]) * f))
+    }
+}
+
+/// The distances of the texels of a RADIAL_DIM x RADIAL_DIM texture over the unit square: each different one once, in
+/// ascending order, and for the first quadrant (the others mirror it) which one each texel has. 13 KiB, made at the first
+/// radial bake; refused = the bake of M98 is used.
+struct RadialGrid {
+    t: Vec<f32>,
+    rank: Vec<u16>,
+}
+const HALF: usize = RADIAL_DIM as usize / 2;
+fn radial_grid() -> Option<&'static RadialGrid> {
+    static G: std::sync::OnceLock<RadialGrid> = std::sync::OnceLock::new();
+    if let Some(g) = G.get() {
+        return Some(g);
+    }
+    // u and v are odd multiples of 1/128: the sum of their squares is exact, so equal integers mean equal distances
+    let odd = |x: usize| (RADIAL_DIM as usize - 1 - 2 * x) as u32;
+    let mut sums: Vec<u32> = Vec::new();
+    sums.try_reserve_exact(HALF * (HALF + 1) / 2).ok()?;
+    for y in 0..HALF {
+        sums.extend((0..=y).map(|x| odd(x) * odd(x) + odd(y) * odd(y)));
+    }
+    sums.sort_unstable();
+    sums.dedup();
+    let (mut t, mut rank): (Vec<f32>, Vec<u16>) = (Vec::new(), Vec::new());
+    t.try_reserve_exact(sums.len()).ok()?;
+    rank.try_reserve_exact(HALF * HALF).ok()?;
+    t.resize(sums.len(), 0.0);
+    let n = RADIAL_DIM;
+    for y in 0..HALF {
+        for x in 0..HALF {
+            let k = sums.binary_search(&(odd(x) * odd(x) + odd(y) * odd(y))).ok()?;
+            rank.push(k as u16);
+            // the expressions of the bake
+            let u = (0.0 + (x as f32 + 0.5) / n as f32 * (1.0 - 0.0)) * 2.0 - 1.0;
+            let v = (0.0 + (y as f32 + 0.5) / n as f32 * (1.0 - 0.0)) * 2.0 - 1.0;
+            t[k] = (u * u + v * v).sqrt();
+        }
+    }
+    Some(G.get_or_init(|| RadialGrid { t, rank }))
+}
+
+/// The whole bake of a 128x128 radial gradient over the unit square; None = not possible here (use the general bake).
+fn radial_from_grid(gc: &GradStops, spread: GradientSpread) -> Option<TexImage> {
+    let grid = radial_grid()?;
+    // colours as they stand in the texture: [alpha red, green blue]
+    let mut cols: Vec<[[u8; 2]; 2]> = Vec::new();
+    cols.try_reserve_exact(grid.t.len()).ok()?;
+    let (plain, mut seg) = (gc.plain(), 1);
+    cols.extend(grid.t.iter().map(|&t| {
+        let t = apply_spread(t, spread);
+        let c = if plain { gc.walk(t, &mut seg) } else { gc.color(t) };
+        [[c[3], c[0]], [c[1], c[2]]]
+    }));
+    let mut img = TexImage::zeroed(RADIAL_DIM, RADIAL_DIM)?;
+    crate::backend::m136g::add(crate::backend::m136g::DIRECT, 1);
+    const TILES: usize = RADIAL_DIM as usize / 4;
+    let side = |x: usize| if x < HALF { x } else { RADIAL_DIM as usize - 1 - x };
+    for (b, block) in img.data.as_mut_slice().chunks_exact_mut(64).take(TILES * TILES).enumerate() {
+        let (bx, by) = (b % TILES * 4, b / TILES * 4);
+        let (ar, gb) = block.split_at_mut(32);
+        for y in 0..4 {
+            let row = &grid.rank[side(by + y) * HALF..][..HALF];
+            for x in 0..4 {
+                let c = &cols[row[side(bx + x)] as usize];
+                let i = (y * 4 + x) * 2;
+                ar[i..i + 2].copy_from_slice(&c[0]);
+                gb[i..i + 2].copy_from_slice(&c[1]);
+            }
+        }
+    }
+    M156_GRAD_BAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(img)
+}
+
 /// Mission 97: the colour function a bake uses (stop table once, or M96 per texel).
 enum GradColor<'a> {
     Stops(GradStops),
@@ -678,6 +879,26 @@ fn bake_params(g: &Gradient, domain: [f32; 4]) -> ([f32; 4], u32, bool) {
     (d, dim, use_domain && span > 16.0)
 }
 
+/// Mission 136 (A5): what `bake_gradient_over(g, domain)` would return besides the texels, without baking:
+/// (domain used, texture w, h, wrap_s, wrap_t, approximate). Lets the renderer register a gradient draw whose first bake
+/// was refused (memory) and bake it at draw time instead of dropping the draw from the shape for good.
+pub fn gradient_meta(g: &Gradient, domain: [f32; 4]) -> ([f32; 4], u32, u32, u8, u8, bool) {
+    use crate::device::wrap;
+    let (d, dim, coarse) = bake_params(g, domain);
+    let many = g.records.len() > MAX_GRADIENT_COLORS;
+    match g.gradient_type {
+        GradientType::Linear => {
+            let w = match g.repeat_mode {
+                GradientSpread::Pad => wrap::CLAMP,
+                GradientSpread::Repeat => wrap::REPEAT,
+                GradientSpread::Reflect => wrap::MIRROR,
+            };
+            (d, LINEAR_W, 4, w, wrap::CLAMP, many)
+        }
+        GradientType::Radial | GradientType::Focal => (d, dim, dim, wrap::CLAMP, wrap::CLAMP, many || coarse),
+    }
+}
+
 /// Mission #7: a key that is equal for two (gradient, domain) pairs exactly when
 /// `bake_gradient_over` would produce identical texels for them (every input of
 /// the bake is in the key; the gradient matrix is not an input of the bake).
@@ -703,6 +924,71 @@ pub fn gradient_bake_key(g: &Gradient, domain: [f32; 4]) -> Vec<u8> {
     k
 }
 
+/// Mission 136 (A1, switch m136-gradient-off.txt): on (default) = gradients are baked straight into the final GX RGBA8
+/// texture (tile order, `put_tiled`): no linear RGBA image. Before, a radial/focal bake first built a dim x dim x 4
+/// linear image with an INFALLIBLE `vec![0u8; ..]` (align 1: on the Wii that goes to newlib's heap, not the DMA region)
+/// and then tiled it into the texture: 64 KiB more for every 128x128 bake (up to 256 KiB for domain bakes), and the
+/// physical-Wii Super Mario 63 fatal (beta 1.33: 65,536-byte zeroed request at texels.rs:744 while newlib's largest
+/// free block was ~63 KiB). Off = the linear image again, but allocated fallibly (a refused image fails the bake, which
+/// the renderer handles, instead of aborting). Both paths write exactly the same texture bytes (m136_tests).
+pub static M136_GRAD_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Mission 136: one RGBA texel written at (x, y) of a GX RGBA8 tiled texture of width `w` (the layout of `tile_rgba8`:
+/// 4x4 blocks of 64 bytes, AR pairs then GB pairs).
+#[inline(always)]
+pub fn put_tiled(data: &mut [u8], w: u32, x: u32, y: u32, c: &[u8; 4]) {
+    let bw = w.next_multiple_of(4) / 4;
+    let block = (((y / 4) * bw + x / 4) * 64) as usize;
+    let i = (((y % 4) * 4 + x % 4) * 2) as usize;
+    data[block + i] = c[3];
+    data[block + i + 1] = c[0];
+    data[block + 32 + i] = c[1];
+    data[block + 32 + i + 1] = c[2];
+}
+
+/// Mission 136: a w x h texel target: the final tiled texture (A1) or the old linear image (switch off).
+enum BakeTarget {
+    Tiled(TexImage),
+    Linear(Vec<u8>, u32, u32),
+}
+impl BakeTarget {
+    fn new(w: u32, h: u32) -> Option<Self> {
+        use crate::backend::m136g;
+        if M136_GRAD_DIRECT.load(std::sync::atomic::Ordering::Relaxed) {
+            let t = TexImage::zeroed(w, h)?;
+            m136g::add(m136g::DIRECT, 1);
+            Some(BakeTarget::Tiled(t))
+        } else {
+            let n = (w * h * 4) as usize;
+            let mut v = Vec::new();
+            if v.try_reserve_exact(n).is_err() {
+                m136g::add(m136g::TEMP_REFUSED, 1);
+                return None;
+            }
+            v.resize(n, 0);
+            m136g::add(m136g::TEMP_BAKES, 1);
+            m136g::add(m136g::TEMP_KIB, (n >> 10) as u32);
+            Some(BakeTarget::Linear(v, w, h))
+        }
+    }
+    #[inline(always)]
+    fn put(&mut self, x: u32, y: u32, c: &[u8; 4]) {
+        match self {
+            BakeTarget::Tiled(t) => put_tiled(t.data.as_mut_slice(), t.w, x, y, c),
+            BakeTarget::Linear(v, w, _) => {
+                let i = ((y * *w + x) * 4) as usize;
+                v[i..i + 4].copy_from_slice(c);
+            }
+        }
+    }
+    fn finish(self) -> Option<TexImage> {
+        match self {
+            BakeTarget::Tiled(t) => Some(t),
+            BakeTarget::Linear(v, w, h) => TexImage::from_rgba(&v, w, h),
+        }
+    }
+}
+
 fn bake_impl(g: &Gradient, d: [f32; 4], dim: u32, too_coarse: bool) -> Option<BakedGradient> {
     use crate::device::wrap;
     let t0 = std::time::Instant::now();
@@ -719,13 +1005,21 @@ fn bake_impl_inner(g: &Gradient, d: [f32; 4], dim: u32, too_coarse: bool) -> Opt
     let mut approximate = g.records.len() > MAX_GRADIENT_COLORS;
     match g.gradient_type {
         GradientType::Linear => {
-            let mut px = vec![0u8; (LINEAR_W * 4 * 4) as usize];
+            let mut px = BakeTarget::new(LINEAR_W, 4)?;
+            let mut seg = 1;
             for x in 0..LINEAR_W {
                 let t = (x as f32 + 0.5) / LINEAR_W as f32;
-                let col = gc.color(t);
+                let col = match &gc {
+                    // Mission 156 (I1)
+                    GradColor::Stops(s) if x == 0 && !M156_GRAD.load(std::sync::atomic::Ordering::Relaxed) => {
+                        seg = 0;
+                        s.color(t)
+                    }
+                    GradColor::Stops(s) if seg > 0 && s.plain() => s.walk(t, &mut seg),
+                    _ => gc.color(t),
+                };
                 for y in 0..4 {
-                    let i = ((y * LINEAR_W + x) * 4) as usize;
-                    px[i..i + 4].copy_from_slice(&col);
+                    px.put(x, y, &col);
                 }
             }
             let w = match g.repeat_mode {
@@ -733,7 +1027,7 @@ fn bake_impl_inner(g: &Gradient, d: [f32; 4], dim: u32, too_coarse: bool) -> Opt
                 GradientSpread::Repeat => wrap::REPEAT,
                 GradientSpread::Reflect => wrap::MIRROR,
             };
-            Some(BakedGradient { image: TexImage::from_rgba(&px, LINEAR_W, 4)?, wrap_s: w, wrap_t: wrap::CLAMP, approximate })
+            Some(BakedGradient { image: px.finish()?, wrap_s: w, wrap_t: wrap::CLAMP, approximate })
         }
         GradientType::Radial | GradientType::Focal => {
             let focal = if g.gradient_type == GradientType::Focal { g.focal_point.to_f32().clamp(-0.98, 0.98) } else { 0.0 };
@@ -741,7 +1035,18 @@ fn bake_impl_inner(g: &Gradient, d: [f32; 4], dim: u32, too_coarse: bool) -> Opt
                 approximate = true;
             }
             let n = dim;
-            let mut px = vec![0u8; (n * n * 4) as usize];
+            // Mission 156 (I1): the ordinary case from the table of distances
+            if focal == 0.0
+                && d == [0.0, 1.0, 0.0, 1.0]
+                && n == RADIAL_DIM
+                && M156_GRAD.load(std::sync::atomic::Ordering::Relaxed)
+                && M136_GRAD_DIRECT.load(std::sync::atomic::Ordering::Relaxed)
+                && let GradColor::Stops(stops) = &gc
+                && let Some(image) = radial_from_grid(stops, g.repeat_mode)
+            {
+                return Some(BakedGradient { image, wrap_s: wrap::CLAMP, wrap_t: wrap::CLAMP, approximate });
+            }
+            let mut px = BakeTarget::new(n, n)?;
             // Mission 98: one octant, mirrored (same floats at the 8 positions; see M98_GRAD_SYMMETRY).
             if focal == 0.0
                 && d == [0.0, 1.0, 0.0, 1.0]
@@ -752,10 +1057,7 @@ fn bake_impl_inner(g: &Gradient, d: [f32; 4], dim: u32, too_coarse: bool) -> Opt
                 M98_GRAD_SYM_BAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let h = n / 2;
                 let m = n - 1;
-                let mut put = |x: u32, y: u32, col: &[u8; 4]| {
-                    let i = ((y * n + x) * 4) as usize;
-                    px[i..i + 4].copy_from_slice(col);
-                };
+                let mut put = |x: u32, y: u32, col: &[u8; 4]| px.put(x, y, col);
                 for y in 0..h {
                     for x in 0..=y {
                         // the expressions of the full loop below, unchanged
@@ -771,7 +1073,7 @@ fn bake_impl_inner(g: &Gradient, d: [f32; 4], dim: u32, too_coarse: bool) -> Opt
                         }
                     }
                 }
-                return Some(BakedGradient { image: TexImage::from_rgba(&px, n, n)?, wrap_s: wrap::CLAMP, wrap_t: wrap::CLAMP, approximate });
+                return Some(BakedGradient { image: px.finish()?, wrap_s: wrap::CLAMP, wrap_t: wrap::CLAMP, approximate });
             }
             for y in 0..n {
                 for x in 0..n {
@@ -790,17 +1092,28 @@ fn bake_impl_inner(g: &Gradient, d: [f32; 4], dim: u32, too_coarse: bool) -> Opt
                         }
                     };
                     let col = gc.color(apply_spread(t, g.repeat_mode));
-                    let i = ((y * n + x) * 4) as usize;
-                    px[i..i + 4].copy_from_slice(&col);
+                    px.put(x, y, &col);
                 }
             }
-            Some(BakedGradient { image: TexImage::from_rgba(&px, n, n)?, wrap_s: wrap::CLAMP, wrap_t: wrap::CLAMP, approximate })
+            Some(BakedGradient { image: px.finish()?, wrap_s: wrap::CLAMP, wrap_t: wrap::CLAMP, approximate })
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn m141_downscaled_tex_equals_downscale_then_tile() {
+        for &(w, h) in &[(1025u32, 3u32), (2048, 1200), (2653, 584), (1030, 1031), (3000, 7)] {
+            let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+            let (v, nw, nh) = downscale_to_fit(&rgba, w, h);
+            let a = TexImage::from_rgba(&v, nw, nh).unwrap();
+            let b = m141_downscaled_tex(&rgba, w, h).unwrap();
+            assert_eq!((a.w, a.h), (b.w, b.h));
+            assert!(a.data.as_slice() == b.data.as_slice(), "{w}x{h}");
+        }
+    }
+
     use super::*;
 
     /// Mission 61: the block-wise in-place conversions give exactly the bytes of the M53/M60 ones (whole buffer,
@@ -1077,6 +1390,93 @@ mod m95_band_tests {
                 y0 += 4;
             }
             assert_eq!(got, want, "{w}x{h}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod m144_g5_tests {
+    use super::*;
+    // The pre-M144 per-texel implementations, kept verbatim as the reference.
+    fn ref_tile_rgba8(rgba: &[u8], w: u32, h: u32, stride: usize, out: &mut [u8]) {
+        let bw = w.next_multiple_of(4) / 4;
+        let bh = h.next_multiple_of(4) / 4;
+        assert!(out.len() >= tiled_size(w, h));
+        for by in 0..bh {
+            for bx in 0..bw {
+                let block = ((by * bw + bx) * 64) as usize;
+                for py in 0..4 {
+                    for px in 0..4 {
+                        let (x, y) = (bx * 4 + px, by * 4 + py);
+                        let i = (py * 4 + px) as usize;
+                        let (r, g, b, a) = if x < w && y < h {
+                            let s = y as usize * stride + x as usize * 4;
+                            (rgba[s], rgba[s + 1], rgba[s + 2], rgba[s + 3])
+                        } else {
+                            (0, 0, 0, 0)
+                        };
+                        out[block + i * 2] = a;
+                        out[block + i * 2 + 1] = r;
+                        out[block + 32 + i * 2] = g;
+                        out[block + 32 + i * 2 + 1] = b;
+                    }
+                }
+            }
+        }
+    }
+    
+    fn ref_tile_rgb8(rgb: &[u8], w: u32, h: u32, out: &mut [u8]) {
+        let bw = w.next_multiple_of(4) / 4;
+        let bh = h.next_multiple_of(4) / 4;
+        assert!(out.len() >= tiled_size(w, h));
+        assert!(rgb.len() >= w as usize * h as usize * 3);
+        let stride = w as usize * 3;
+        for by in 0..bh {
+            for bx in 0..bw {
+                let block = ((by * bw + bx) * 64) as usize;
+                for py in 0..4 {
+                    for px in 0..4 {
+                        let (x, y) = (bx * 4 + px, by * 4 + py);
+                        let i = (py * 4 + px) as usize;
+                        let (r, g, b, a) = if x < w && y < h {
+                            let s = y as usize * stride + x as usize * 3;
+                            (rgb[s], rgb[s + 1], rgb[s + 2], 255)
+                        } else {
+                            (0, 0, 0, 0)
+                        };
+                        out[block + i * 2] = a;
+                        out[block + i * 2 + 1] = r;
+                        out[block + 32 + i * 2] = g;
+                        out[block + 32 + i * 2 + 1] = b;
+                    }
+                }
+            }
+        }
+    }
+    
+    fn rnd(seed: &mut u32, n: usize) -> Vec<u8> {
+        (0..n).map(|_| { *seed ^= *seed << 13; *seed ^= *seed >> 17; *seed ^= *seed << 5; *seed as u8 }).collect()
+    }
+    /// Mission 144 (G5): new tilers write exactly the reference bytes, including padding, over NON-zero outputs.
+    #[test]
+    fn m144_g5_tiling_equals_reference() {
+        let mut seed = 0x1234_5679u32;
+        for &(w, h) in &[(1u32, 1u32), (2, 3), (3, 5), (4, 4), (5, 3), (6, 7), (7, 9), (8, 1), (17, 13), (64, 63), (917, 9), (33, 130), (1024, 6)] {
+            for extra in [0usize, 12] {
+                let stride = w as usize * 4 + extra;
+                let rgba = rnd(&mut seed, stride * h as usize);
+                let junk = rnd(&mut seed, tiled_size(w, h));
+                let (mut want, mut got) = (junk.clone(), junk.clone());
+                ref_tile_rgba8(&rgba, w, h, stride, &mut want);
+                tile_rgba8(&rgba, w, h, stride, &mut got);
+                assert_eq!(got, want, "rgba {w}x{h} stride {stride}");
+            }
+            let rgb = rnd(&mut seed, (w * h * 3) as usize);
+            let junk = rnd(&mut seed, tiled_size(w, h));
+            let (mut want, mut got) = (junk.clone(), junk);
+            ref_tile_rgb8(&rgb, w, h, &mut want);
+            tile_rgb8(&rgb, w, h, &mut got);
+            assert_eq!(got, want, "rgb {w}x{h}");
         }
     }
 }

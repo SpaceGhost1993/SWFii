@@ -27,6 +27,28 @@ impl<'gc> Mutation<'gc> {
         self.context.metrics()
     }
 
+    /// Mission 130 (A1, diagnostic census builds only): calls `f(type_name, value_ptr, allocation_bytes)` for every GC
+    /// allocation on the arena's list. Only meaningful (and only safe to dereference fields of the values) while the
+    /// collector sleeps, i.e. right after `Arena::finish_cycle`: then every listed value is either reachable or was
+    /// allocated after the last mark, and nothing a listed value points to has been freed. Returns false (and walks
+    /// nothing) in any other phase. Allocates nothing on the GC heap.
+    #[cfg(feature = "wiiflash-live-types")]
+    pub fn wiiflash_walk(&self, f: &mut dyn FnMut(&'static str, *const (), usize)) -> bool {
+        if self.context.phase() != crate::context::Phase::Sleep {
+            return false;
+        }
+        let mut cur = self.context.wiiflash_all_head();
+        while let Some(p) = cur {
+            let h = p.header();
+            cur = h.next();
+            if h.is_live() {
+                let (name, size) = h.wiiflash_type_and_size();
+                f(name, p.as_ptr(), size);
+            }
+        }
+        true
+    }
+
     /// IF we are in the marking phase AND the `parent` pointer is colored black AND the `child` (if
     /// given) is colored white, then change the `parent` color to gray and enqueue it for tracing.
     ///
@@ -116,12 +138,34 @@ impl<'gc> Finalization<'gc> {
 
 impl<'gc> Trace<'gc> for Context {
     fn trace_gc(&mut self, gc: Gc<'gc, ()>) {
-        Context::trace(self, gc.ptr)
+        if WIIFLASH_AHEAD.load(core::sync::atomic::Ordering::Relaxed) {
+            Context::wiiflash_trace_ahead(self, gc.ptr)
+        } else {
+            Context::trace(self, gc.ptr)
+        }
     }
 
     fn trace_gc_weak(&mut self, gc: GcWeak<'gc, ()>) {
         Context::trace_weak(self, gc.inner.ptr)
     }
+}
+
+/// WiiFlash Mission 155 (F1): objects are looked at `AHEAD` pointers after they were found, with a cache touch in between.
+/// A collection visits every live object three times (found, traced, swept), each time at an address the CPU has not in its
+/// cache; Broadway can go on working while a touched line comes in. Which objects are marked is unchanged, only the order.
+pub static WIIFLASH_AHEAD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+const AHEAD: usize = 8;
+
+/// Asks the CPU to load the cache line at `p` (no effect on the program; any address is allowed).
+#[inline(always)]
+fn touch(p: *const ()) {
+    #[cfg(target_os = "rvl-ios")]
+    // SAFETY: dcbt is a hint: it never faults and changes neither registers nor memory
+    unsafe {
+        core::arch::asm!("dcbt 0,{0}", in(reg) p, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(target_os = "rvl-ios"))]
+    let _ = p;
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -186,6 +230,10 @@ pub(crate) struct Context {
     // A queue of gray objects that became gray as a result
     // of a write barrier.
     gray_again: Queue<GcPtr>,
+
+    /// Mission 155 (F1): pointers found while tracing, not looked at yet (empty whenever `do_collection` is not running).
+    ahead: [Cell<Option<GcPtr>>; AHEAD],
+    ahead_at: Cell<usize>,
 }
 
 impl Drop for Context {
@@ -232,6 +280,8 @@ impl Context {
             root_needs_trace: true,
             gray: Queue::new(),
             gray_again: Queue::new(),
+            ahead: [const { Cell::new(None) }; AHEAD],
+            ahead_at: Cell::new(0),
         }
     }
 
@@ -248,6 +298,11 @@ impl Context {
     #[inline]
     pub(crate) fn metrics(&self) -> &Metrics {
         &self.metrics
+    }
+
+    #[cfg(feature = "wiiflash-live-types")]
+    pub(crate) fn wiiflash_all_head(&self) -> Option<GcPtr> {
+        self.all.get()
     }
 
     #[inline]
@@ -459,6 +514,30 @@ impl Context {
         }
     }
 
+    /// Mission 155 (F1): `trace`, `AHEAD` pointers later.
+    #[inline]
+    fn wiiflash_trace_ahead(&self, gc_ptr: GcPtr) {
+        // the header is the 8 bytes (Wii) before the value
+        touch(gc_ptr.header() as *const _ as *const ());
+        let at = self.ahead_at.get();
+        self.ahead_at.set((at + 1) % AHEAD);
+        if let Some(older) = self.ahead[at].replace(Some(gc_ptr)) {
+            self.trace(older);
+        }
+    }
+
+    /// Mission 155 (F1): looks at every pointer still waiting. True if there was one.
+    fn wiiflash_ahead_drain(&self) -> bool {
+        let mut any = false;
+        for c in &self.ahead {
+            if let Some(p) = c.take() {
+                self.trace(p);
+                any = true;
+            }
+        }
+        any
+    }
+
     #[inline]
     fn trace(&self, gc_ptr: GcPtr) {
         let header = gc_ptr.header();
@@ -562,7 +641,11 @@ impl Context {
         // We look for an object first in the normal gray queue, then the "gray again" queue.
         // Processing "gray again" objects later gives them more time to be mutated again without
         // triggering another write barrier.
-        let next_gray = if let Some(gc_ptr) = self.gray.pop() {
+        let mut first = self.gray.pop();
+        if first.is_none() && self.wiiflash_ahead_drain() {
+            first = self.gray.pop(); // Mission 155 (F1)
+        }
+        let next_gray = if let Some(gc_ptr) = first {
             Some(gc_ptr)
         } else if let Some(gc_ptr) = self.gray_again.pop() {
             Some(gc_ptr)
@@ -628,6 +711,9 @@ impl Context {
 
         let next_ptr = sweep_header.next();
         self.sweep = next_ptr;
+        if let Some(n) = &next_ptr {
+            touch(n.header() as *const _ as *const ()); // Mission 155 (F1)
+        }
 
         match sweep_header.color() {
             // If the next object in the sweep portion of the main list is white, we
@@ -710,6 +796,8 @@ struct PhaseGuard<'a> {
 
 impl<'a> Drop for PhaseGuard<'a> {
     fn drop(&mut self) {
+        // Mission 155 (F1): nothing stays unlooked-at when the program runs again (the write barriers rely on it)
+        self.cx.wiiflash_ahead_drain();
         #[cfg(feature = "tracing")]
         {
             let span = mem::replace(&mut self.span, tracing::Span::none().entered());
@@ -795,26 +883,89 @@ impl<'a> PhaseGuard<'a> {
 #[derive(Default)]
 struct Queue<T> {
     vec: UnsafeCell<Vec<T>>,
+    /// WiiFlash Mission 155.2 (H): full older parts of the stack, made only when `vec` could not grow (doubling needs
+    /// one block of twice its size while the old one is still there, and a refusal here ended SWFii in the middle of a
+    /// collection that was started because memory was short). `vec` empty = the newest of these is next.
+    more: UnsafeCell<Vec<Vec<T>>>,
 }
+
+/// WiiFlash Mission 155.2: parts made by the queues above since the start.
+pub static WIIFLASH_QUEUE_PARTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 impl<T> Queue<T> {
     fn new() -> Self {
         Self {
             vec: UnsafeCell::new(Vec::new()),
+            more: UnsafeCell::new(Vec::new()),
         }
     }
 
     fn is_empty(&self) -> bool {
-        unsafe { (*self.vec.get().cast_const()).is_empty() }
+        unsafe { (*self.vec.get().cast_const()).is_empty() && (*self.more.get().cast_const()).is_empty() }
     }
 
+    #[inline]
     fn push(&self, val: T) {
         unsafe {
+            let v = &mut *self.vec.get();
+            if v.len() == v.capacity() {
+                self.grow();
+            }
             (*self.vec.get()).push(val);
         }
     }
 
+    /// Room for one more: the block doubled as before, else a new part.
+    #[cold]
+    #[inline(never)]
+    fn grow(&self) {
+        let (v, more) = unsafe { (&mut *self.vec.get(), &mut *self.more.get()) };
+        if v.try_reserve(1).is_ok() {
+            return;
+        }
+        for n in [1024, 256, 60] {
+            let mut part = Vec::new();
+            if part.try_reserve_exact(n).is_ok() && more.try_reserve(1).is_ok() {
+                more.push(core::mem::replace(v, part));
+                WIIFLASH_QUEUE_PARTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
+    #[inline]
     fn pop(&self) -> Option<T> {
-        unsafe { (*self.vec.get()).pop() }
+        unsafe {
+            let r = (*self.vec.get()).pop();
+            if r.is_none() { self.older() } else { r }
+        }
+    }
+
+    #[inline]
+    fn older(&self) -> Option<T> {
+        let (v, more) = unsafe { (&mut *self.vec.get(), &mut *self.more.get()) };
+        *v = more.pop()?;
+        v.pop()
+    }
+}
+
+#[cfg(test)]
+mod wiiflash_queue_tests {
+    use super::*;
+    #[test]
+    fn m1552_queue_parts_keep_the_order() {
+        let q: Queue<u32> = Queue::new();
+        for i in 0..5000 {
+            // a part is started by force every 700 entries, as if the block could not grow
+            if i % 700 == 699 {
+                unsafe { (*q.more.get()).push(core::mem::take(&mut *q.vec.get())) };
+            }
+            q.push(i);
+        }
+        for i in (0..5000).rev() {
+            assert!(!q.is_empty());
+            assert_eq!(q.pop(), Some(i));
+        }
+        assert!(q.is_empty() && q.pop().is_none());
     }
 }

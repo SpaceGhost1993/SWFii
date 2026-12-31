@@ -19,6 +19,7 @@ use crate::binary_data::BinaryData;
 use crate::character::{BitmapCharacter, Character, CompressedBitmap};
 use crate::context::{ActionType, RenderContext, UpdateContext};
 use crate::display_object::container::{ChildContainer, dispatch_removed_event};
+use crate::display_object::m155_walk;
 use crate::display_object::interactive::{
     InteractiveObject, InteractiveObjectBase, TInteractiveObject,
 };
@@ -170,6 +171,8 @@ pub struct MovieClipData<'gc> {
     shared: Lock<Gc<'gc, MovieClipShared<'gc>>>,
 
     tag_stream_pos: Cell<u64>,
+    /// Mission 146 (H): handler epoch at which this clip's button-handler filter said no (0 = none).
+    m146_nohandler: Cell<u32>,
 
     // Unlike most other DisplayObjects, a MovieClip can have an AVM1
     // side and an AVM2 side simultaneously.
@@ -248,6 +251,7 @@ impl<'gc> MovieClipData<'gc> {
             }),
             shared: Lock::new(Gc::new(mc, shared)),
             tag_stream_pos: Cell::new(0),
+            m146_nohandler: Cell::new(0),
             current_frame: Cell::new(0),
             audio_stream: Cell::new(None),
             object1: Lock::new(None),
@@ -382,6 +386,7 @@ impl<'gc> MovieClip<'gc> {
         loader_info: Option<LoaderInfoObject<'gc>>,
     ) {
         crate::display_object::wiiflash_m97_path::bump_by(3);
+        crate::wiiflash_m146::movie_replaced(); // Mission 146 (A): global M112 epoch (rare)
         crate::wiiflash_m111::bump(); // Mission 111: bounds epoch
         let write = Gc::write(context.gc(), self.0);
 
@@ -406,8 +411,9 @@ impl<'gc> MovieClip<'gc> {
         ));
         write.tag_stream_pos.set(0);
         write.flags.set(MovieClipFlags::PLAYING);
-        write.current_frame.set(0);
+        write.m155_set_current_frame(0);
         write.audio_stream.take();
+        self.0.base.base.m155_walk_reset(); // Mission 155 (A1)
     }
 
     pub fn set_initialized(self) {
@@ -841,7 +847,13 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn set_has_pending_script(self, value: bool) {
-        self.0.has_pending_script.set(value);
+        // Mission 155 (A1): construct_frame sets this from the current frame's script again; true = scripts to run
+        if self.0.has_pending_script.replace(value) != value {
+            self.0.base.base.m155_mark(m155_walk::Phase::Construct);
+            if value {
+                self.0.base.base.m155_mark(m155_walk::Phase::Scripts);
+            }
+        }
     }
 
     pub fn last_queued_script_frame(self) -> Option<FrameNumber> {
@@ -849,7 +861,9 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn set_last_queued_script_frame(self, frame: Option<FrameNumber>) {
-        self.0.last_queued_script_frame.set(frame);
+        if self.0.last_queued_script_frame.replace(frame) != frame {
+            self.0.base.base.m155_mark(m155_walk::Phase::Scripts); // Mission 155 (A1)
+        }
     }
 
     pub fn set_programmatically_played(self) {
@@ -937,6 +951,7 @@ impl<'gc> MovieClip<'gc> {
                 // the current frame, the goto is properly queued.
 
                 self.0.queued_goto.set(Some(goto_info));
+                self.0.base.base.m155_mark(m155_walk::Phase::Scripts); // Mission 155 (A1)
 
                 // If we have a frame script on that frame, add ourselves to the
                 // frame script cleanup queue so that that frame script is
@@ -1171,7 +1186,7 @@ impl<'gc> MovieClip<'gc> {
 
     /// This sets the current frame of this MovieClip to a given number.
     pub fn set_current_frame(self, current_frame: FrameNumber) {
-        self.0.current_frame.set(current_frame);
+        self.0.m155_set_current_frame(current_frame);
     }
 
     /// The amount of frames loaded in this movieclip.
@@ -1197,6 +1212,14 @@ impl<'gc> MovieClip<'gc> {
             return max(self.total_bytes(), 0) as u32;
         }
 
+        // WiiFlash Mission 149 (A): a segmented root body counts in original body bytes (the core is shorter)
+        if self.is_root() {
+            let movie = self.movie();
+            if let Some(g) = movie.wiiflash_segs() {
+                let header = max(self.total_bytes(), 0) as u32 - g.logical_len() as u32;
+                return header + g.logical_pos(progress.next_preload_chunk.get() as usize) as u32;
+            }
+        }
         let swf_header_size = max(self.total_bytes(), 0) as u32 - self.tag_stream_len() as u32;
 
         swf_header_size + progress.next_preload_chunk.get() as u32
@@ -1215,7 +1238,7 @@ impl<'gc> MovieClip<'gc> {
         if self.is_root() {
             compressed_movie_size as u32
         } else {
-            let uncompressed_movie_size = movie.data().len();
+            let uncompressed_movie_size = movie.wiiflash_logical_len(); // WiiFlash Mission 149: original body size
             let uncompressed_clip_size = self.tag_stream_len() as u32;
 
             (uncompressed_clip_size as f64 * compressed_movie_size as f64
@@ -1416,6 +1439,7 @@ impl<'gc> MovieClip<'gc> {
                 if !is_action_script_3 {
                     self.0.increment_current_frame();
                 }
+                crate::wiiflash_m139::PROGRESS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed); // WiiFlash M139 G3
             }
             NextFrame::First => return self.run_goto(context, 1, true),
             NextFrame::Same => self.stop(context),
@@ -1514,7 +1538,10 @@ impl<'gc> MovieClip<'gc> {
             self.0.increment_current_frame();
         }
 
-        self.0.queued_script_frame.set(self.0.current_frame.get());
+        let m155_frame = self.0.current_frame.get();
+        if self.0.queued_script_frame.replace(m155_frame) != m155_frame {
+            self.0.base.base.m155_mark(m155_walk::Phase::Scripts); // Mission 155 (A1)
+        }
         if self.last_queued_script_frame() != Some(self.0.current_frame.get()) {
             // We explicitly clear this variable since AS3 may later GOTO back
             // to the already-ran frame. Since the frame number *has* changed
@@ -1703,7 +1730,7 @@ impl<'gc> MovieClip<'gc> {
             // when rewinding. We don't actually remove children yet because
             // otherwise AS3 can observe byproducts of the rewinding process.
             self.0.tag_stream_pos.set(0);
-            self.0.current_frame.set(0);
+            self.0.m155_set_current_frame(0);
 
             true
         } else {
@@ -1832,6 +1859,7 @@ impl<'gc> MovieClip<'gc> {
                     tag_type: QueuedTagAction::Place(params.version),
                     tag_start: params.tag_start,
                 };
+                self.0.base.base.m155_mark(m155_walk::Phase::Enter); // Mission 155 (A1)
                 let mut queued_tags = self.0.queued_tags.borrow_mut();
                 let bucket = queued_tags
                     .entry(params.place_object.depth as Depth)
@@ -1907,7 +1935,7 @@ impl<'gc> MovieClip<'gc> {
                 self.movie().is_action_script_3(),
             );
         } else {
-            self.0.current_frame.set(clamped_frame);
+            self.0.m155_set_current_frame(clamped_frame);
         }
 
         // Finally, run frames for children that are placed on this frame.
@@ -2170,6 +2198,7 @@ impl<'gc> MovieClip<'gc> {
     ) {
         let current_frame = self.current_frame();
 
+        self.0.base.base.m155_mark(m155_walk::Phase::Construct); // Mission 155 (A1): has_frame_script may change
         let write = unlock!(Gc::write(context.gc(), self.0), MovieClipData, cell);
         let mut frame_scripts = RefMut::map(write.borrow_mut(), |r| &mut r.frame_scripts);
 
@@ -2225,7 +2254,7 @@ impl<'gc> MovieClip<'gc> {
             //
             // We also have to reset the frame number as this emits AS3 events.
             let to_frame = self.current_frame();
-            self.0.current_frame.set(from_frame);
+            self.0.m155_set_current_frame(from_frame);
 
             let child = self.child_by_depth(depth);
             if let Some(child) = child {
@@ -2238,7 +2267,7 @@ impl<'gc> MovieClip<'gc> {
                 removed_frame_scripts.push(child);
             }
 
-            self.0.current_frame.set(to_frame);
+            self.0.m155_set_current_frame(to_frame);
         }
         Ok(())
     }
@@ -2344,6 +2373,16 @@ impl<'gc> MovieClip<'gc> {
         } else if self.avm1_parent().is_none() {
             false
         } else if let Some(object) = self.0.object1.get() {
+            // Mission 146 (H): the filter said no at the current handler epoch (nothing it depends on changed).
+            #[cfg(feature = "wiiflash_handler_filter")]
+            if self.0.m146_nohandler.get() == crate::wiiflash_m146::handler_epoch()
+                && crate::wiiflash_m146::BUTTON.load(std::sync::atomic::Ordering::Relaxed)
+                && !crate::avm1::M145_HANDLER_NAMED.load(std::sync::atomic::Ordering::Relaxed)
+                && !crate::wiiflash_m109::verify()
+            {
+                crate::wiiflash_m146::count(crate::wiiflash_m146::BM_HIT);
+                return false;
+            }
             let mut activation = Avm1Activation::from_nothing(
                 context,
                 ActivationIdentifier::root("[Mouse Pick]"),
@@ -2351,9 +2390,22 @@ impl<'gc> MovieClip<'gc> {
             );
 
             #[cfg(feature = "wiiflash_handler_filter")]
-            if !object.wiiflash_may_have_button_handler(&mut activation) {
-                crate::wiiflash_profile::hot(crate::wiiflash_profile::HOT_BUTTON_FILTERED);
-                return false;
+            {
+                let epoch = crate::wiiflash_m146::handler_epoch();
+                let cacheable = crate::wiiflash_m146::BUTTON.load(std::sync::atomic::Ordering::Relaxed)
+                    && !crate::avm1::M145_HANDLER_NAMED.load(std::sync::atomic::Ordering::Relaxed);
+                if !object.wiiflash_may_have_button_handler(&mut activation) {
+                    crate::wiiflash_profile::hot(crate::wiiflash_profile::HOT_BUTTON_FILTERED);
+                    if cacheable && crate::wiiflash_m146::handler_epoch() == epoch {
+                        self.0.m146_nohandler.set(epoch);
+                        crate::wiiflash_m146::count(crate::wiiflash_m146::BM_FILL);
+                    }
+                    return false;
+                }
+                if cacheable && self.0.m146_nohandler.get() == epoch {
+                    // Verify mode hit below said "no handler" but the filter says maybe: count (PC).
+                    crate::wiiflash_m146::count(crate::wiiflash_m146::BM_DIFF);
+                }
             }
             #[cfg(feature="wiiflash_button_atoms")]
             {
@@ -2575,6 +2627,40 @@ impl<'gc> MovieClip<'gc> {
         }
     }
 
+    /// WiiFlash Mission 155 (A1): construct_frame (in the Construct phase) would change nothing on this clip itself.
+    pub(super) fn m155_quiet_construct(self) -> bool {
+        let d = &*self.0;
+        if self.movie().is_action_script_3() {
+            if !(d.frames_loaded() >= 1 || d.header_frames() == 0)
+                || d.object2.get().is_none()
+                || d.loop_queued()
+                || (!d.initialized() && self.placed_by_avm2_script())
+            {
+                return false;
+            }
+        }
+        d.has_pending_script.get() == self.has_frame_script(d.current_frame.get())
+    }
+
+    /// WiiFlash Mission 155 (A1): enter_frame would change nothing on this clip itself.
+    pub(super) fn m155_quiet_enter(self) -> bool {
+        let d = &*self.0;
+        !self.base().should_skip_next_enter_frame()
+            && (!self.movie().is_action_script_3()
+                || (!d.playing() && d.queued_tags.borrow().is_empty()))
+    }
+
+    /// WiiFlash Mission 155 (A1): run_local_frame_scripts would do nothing (also after a running script ended).
+    pub(super) fn m155_quiet_scripts(self) -> bool {
+        let d = &*self.0;
+        let goto_info = d.queued_goto.take();
+        let queued = goto_info.is_some();
+        d.queued_goto.set(goto_info);
+        !queued
+            && (!d.has_pending_script.get()
+                || d.last_queued_script_frame.get() == Some(d.queued_script_frame.get()))
+    }
+
     fn check_has_pending_script(self) {
         let has_pending_script = self.has_frame_script(self.0.current_frame.get());
         self.set_has_pending_script(has_pending_script);
@@ -2597,7 +2683,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
         let skip_frame = self.base().should_skip_next_enter_frame();
         //Child removals from looping gotos appear to resolve in reverse order.
-        for child in self.iter_render_list().rev() {
+        for child in m155_walk::pending(self.into(), m155_walk::Phase::Enter, true).into_iter().flatten() {
             if skip_frame {
                 // If we're skipping our current frame, then we want to skip it for our children
                 // as well. This counts as the skipped frame for any children that already
@@ -2611,7 +2697,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                 // FIXME - does this propagate through non-movie-clip children (Loader/Button)?
                 child.base().set_skip_next_enter_frame(true);
             }
-            child.enter_frame(context);
+            m155_walk::enter(child, context);
         }
 
         if skip_frame {
@@ -2677,7 +2763,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                 let running_construct_frame = self
                     .0
                     .contains_flag(MovieClipFlags::RUNNING_CONSTRUCT_FRAME);
-                for child in self.iter_render_list() {
+                for child in m155_walk::pending(self.into(), m155_walk::Phase::Construct, false).into_iter().flatten() {
                     // Under some conditions, we won't run `construct_frame` on
                     // a not-yet-constructed child
                     if child.object2().is_none() {
@@ -2699,7 +2785,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                         }
                     }
 
-                    child.construct_frame(context);
+                    m155_walk::construct(child, context);
                 }
             }
         }
@@ -2714,8 +2800,8 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
         self.run_local_frame_scripts(context);
 
-        for child in self.iter_render_list() {
-            child.run_frame_scripts(context);
+        for child in m155_walk::pending(self.into(), m155_walk::Phase::Scripts, false).into_iter().flatten() {
+            m155_walk::scripts(child, context);
         }
     }
 
@@ -2971,7 +3057,7 @@ impl<'gc> TDisplayObjectContainer<'gc> for MovieClip<'gc> {
     }
 
     fn raw_container_mut(&self, mc: &Mutation<'gc>) -> RefMut<'_, ChildContainer<'gc>> {
-        crate::wiiflash_m112::bump_dl(); // Mission 112: display-list epoch (lookup cache)
+        crate::wiiflash_m146::container_changed(self.object1(), mc); // Mission 146 (A): localized (was the global M112 epoch)
         let write = unlock!(Gc::write(mc, self.0), MovieClipData, cell);
         RefMut::map(write.borrow_mut(), |r| &mut r.container)
     }
@@ -3445,14 +3531,21 @@ impl<'gc> MovieClipData<'gc> {
         self.current_frame.get()
     }
 
+    /// WiiFlash Mission 155 (A1): the only place that writes `current_frame`.
+    fn m155_set_current_frame(&self, frame: FrameNumber) {
+        if self.current_frame.replace(frame) != frame {
+            self.base.base.m155_mark(m155_walk::Phase::Construct);
+        }
+    }
+
     fn increment_current_frame(&self) {
         let frame = self.current_frame.get();
-        self.current_frame.set(frame + 1);
+        self.m155_set_current_frame(frame + 1);
     }
 
     fn decrement_current_frame(&self) {
         let frame = self.current_frame.get();
-        self.current_frame.set(frame - 1);
+        self.m155_set_current_frame(frame - 1);
     }
 
     fn header_frames(&self) -> FrameNumber {
@@ -3469,6 +3562,9 @@ impl<'gc> MovieClipData<'gc> {
 
     fn set_playing(&self, value: bool) {
         self.set_flag(MovieClipFlags::PLAYING, value);
+        if value {
+            self.base.base.m155_mark(m155_walk::Phase::Enter); // Mission 155 (A1)
+        }
     }
 
     fn programmatically_played(&self) -> bool {
@@ -3485,6 +3581,7 @@ impl<'gc> MovieClipData<'gc> {
 
     fn set_loop_queued(&self) {
         self.set_flag(MovieClipFlags::LOOP_QUEUED, true);
+        self.base.base.m155_mark(m155_walk::Phase::Construct); // Mission 155 (A1)
     }
 
     fn unset_loop_queued(&self) {
@@ -3584,6 +3681,16 @@ impl<'gc> MovieClipData<'gc> {
 
 // Preloading of definition tags
 impl<'gc, 'a> MovieClipShared<'gc> {
+    /// Mission 146 (E4): the content key of character `id` (the movie's SHA-256 when the frontend hashed it).
+    fn wiiflash_m146_key(&self, id: CharacterId) -> Option<[u8; 36]> {
+        let sha = self.movie.wiiflash_sha()?;
+        let mut k = [0u8; 36];
+        k[..32].copy_from_slice(&sha);
+        k[32..34].copy_from_slice(&id.to_le_bytes());
+        k[34] = 1; // key version (bump when the texture of a given image could change)
+        Some(k)
+    }
+
     #[inline]
     fn define_bits_lossless(
         &self,
@@ -3596,14 +3703,14 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let bitmap = Gc::new(
             context.gc(),
             // WiiFlash Mission 34: reference the payload in the retained SWF data instead of copying it (see AssetBytes).
-            BitmapCharacter::new(CompressedBitmap::Lossless(crate::character::LosslessBitmap {
+            BitmapCharacter::wiiflash_keyed(CompressedBitmap::Lossless(crate::character::LosslessBitmap {
                 id: define_bits_lossless.id,
                 format: define_bits_lossless.format,
                 width: define_bits_lossless.width,
                 height: define_bits_lossless.height,
                 version: define_bits_lossless.version,
                 data: crate::character::AssetBytes::from_body(&self.swf_data, &define_bits_lossless.data),
-            })),
+            }), self.wiiflash_m146_key(define_bits_lossless.id)),
         );
         self.library_mut(context)
             .register_character(define_bits_lossless.id, Character::Bitmap(bitmap));
@@ -3636,9 +3743,11 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         version: u8,
     ) -> Result<(), Error> {
         let _memtag = crate::memtag::scope(crate::memtag::SHAPE_DEFS);
+        // WiiFlash Mission 133 (M3): remember the tag body; the morph keeps only bounds and re-parses its records.
+        let tag_bytes = self.swf_data.resize_to_reader(reader);
         let tag = reader.read_define_morph_shape(version)?;
         let id = tag.id;
-        let morph_shape = MorphShape::from_swf_tag(context.gc(), tag, self.movie());
+        let morph_shape = MorphShape::from_swf_tag_lazy(context.gc(), tag, self.movie(), Some((tag_bytes, version)));
         self.library_mut(context)
             .register_character(id, Character::MorphShape(morph_shape));
         Ok(())
@@ -3655,7 +3764,36 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         // WiiFlash Mission #7: remember where the tag body is so the records can
         // be re-parsed on demand instead of being kept parsed all session.
         let tag_bytes = self.swf_data.resize_to_reader(reader);
-        let swf_shape = reader.read_define_shape(version)?;
+        // WiiFlash Mission 148 (E2): large shapes from the header only; a refused record list falls back to it
+        use std::sync::atomic::Ordering::Relaxed;
+        let head = crate::shape_cache::WIIFLASH_M148_SHAPE_HEAD.load(Relaxed)
+            && ruffle_render::shape_utils::WIIFLASH_M147_SHAPE.load(Relaxed)
+            && !tag_bytes.is_empty();
+        let big = reader.get_ref().len() >= swf::read::M115_COUNT_MIN;
+        let parsed = if head && big { None } else { Some(reader.read_define_shape(version)) };
+        let swf_shape = match parsed {
+            Some(Ok(s)) => s,
+            Some(Err(e)) if !(head && swf::read::wiiflash_m138_is_memory(&e)) => return Err(e.into()),
+            refused => {
+                let st = &crate::shape_cache::WIIFLASH_M148_HEAD_STATS;
+                st[if refused.is_some() { 1 } else { 0 }].fetch_add(1, Relaxed);
+                st[2].fetch_add((tag_bytes.len() >> 10) as u32, Relaxed);
+                let (head, has_records) = {
+                    let mut r = tag_bytes.read_from(0);
+                    let (head, cursor) = r.wiiflash_read_define_shape_head(version)?;
+                    let mut any = false;
+                    cursor.for_each(|_| {
+                        any = true;
+                        false
+                    })?;
+                    (head, any)
+                };
+                let id = head.id;
+                let graphic = Graphic::wiiflash_from_swf_tag_head(context, head, has_records, tag_bytes, version, self.movie());
+                self.library_mut(context).register_character(id, Character::Graphic(graphic));
+                return Ok(());
+            }
+        };
         let id = swf_shape.id;
         let graphic = Graphic::from_swf_tag_lazy(context, swf_shape, Some((tag_bytes, version)), self.movie());
         self.library_mut(context)
@@ -3735,12 +3873,12 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(&jpeg_data)?;
         let bitmap = Character::Bitmap(Gc::new(
             mc,
-            BitmapCharacter::new(CompressedBitmap::Jpeg {
+            BitmapCharacter::wiiflash_keyed(CompressedBitmap::Jpeg {
                 data: jpeg_data,
                 alpha: None,
                 width,
                 height,
-            }),
+            }, self.wiiflash_m146_key(id)),
         ));
         library.register_character(id, bitmap);
         Ok(())
@@ -3758,12 +3896,12 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         let (width, height) = wiiflash_m118_jpeg_dimensions(jpeg_data)?;
         let bitmap = Character::Bitmap(Gc::new(
             context.gc(),
-            BitmapCharacter::new(CompressedBitmap::Jpeg {
+            BitmapCharacter::wiiflash_keyed(CompressedBitmap::Jpeg {
                 data: crate::character::AssetBytes::from_body(&self.swf_data, jpeg_data),
                 alpha: None,
                 width,
                 height,
-            }),
+            }, self.wiiflash_m146_key(id)),
         ));
         self.library_mut(context).register_character(id, bitmap);
         Ok(())
@@ -3783,12 +3921,12 @@ impl<'gc, 'a> MovieClipShared<'gc> {
 
         let bitmap = Character::Bitmap(Gc::new(
             context.gc(),
-            BitmapCharacter::new(CompressedBitmap::Jpeg {
+            BitmapCharacter::wiiflash_keyed(CompressedBitmap::Jpeg {
                 data: crate::character::AssetBytes::from_body(&self.swf_data, jpeg.data),
                 alpha: Some(crate::character::AssetBytes::from_body(&self.swf_data, jpeg.alpha_data)),
                 width,
                 height,
-            }),
+            }, self.wiiflash_m146_key(jpeg.id)),
         ));
         self.library_mut(context)
             .register_character(jpeg.id, bitmap);
@@ -3960,18 +4098,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         context: &mut UpdateContext<'gc>,
         reader: &mut SwfStream<'a>,
     ) -> Result<(), Error> {
-        let font = reader.read_define_font_2(2)?;
-        let font_id = font.id;
-        let font_object = Font::from_swf_tag(
-            context.gc(),
-            context.renderer,
-            font,
-            reader.encoding(),
-            FontType::Embedded,
-        );
-        self.library_mut(context)
-            .register_character(font_id, Character::Font(font_object));
-        Ok(())
+        self.m132_define_font_2_or_3(context, reader, 2)
     }
 
     #[inline]
@@ -3980,15 +4107,32 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         context: &mut UpdateContext<'gc>,
         reader: &mut SwfStream<'a>,
     ) -> Result<(), Error> {
-        let font = reader.read_define_font_2(3)?;
-        let font_id = font.id;
-        let font_object = Font::from_swf_tag(
-            context.gc(),
-            context.renderer,
-            font,
-            reader.encoding(),
-            FontType::Embedded,
-        );
+        self.m132_define_font_2_or_3(context, reader, 3)
+    }
+
+    /// WiiFlash Mission 132 (C1): DefineFont2/3; fonts with >= LAZY_FONT_MIN_GLYPHS glyphs keep their outlines in
+    /// the SWF (parsed per glyph on first use), smaller fonts are read as before.
+    fn m132_define_font_2_or_3(
+        &self,
+        context: &mut UpdateContext<'gc>,
+        reader: &mut SwfStream<'a>,
+        version: u8,
+    ) -> Result<(), Error> {
+        // id u16, flags u8, language u8, name (u8 length + bytes), glyph count u16
+        let body = reader.get_ref();
+        let name_len = body.get(4).copied().unwrap_or(0) as usize;
+        let num_glyphs = body.get(5 + name_len..7 + name_len).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as usize);
+        let (font_id, font_object) = if num_glyphs >= crate::font::LAZY_FONT_MIN_GLYPHS {
+            let tag = self.swf_data.resize_to_reader(reader);
+            let (font, shape_off, bounds_off) = reader.read_define_font_2_lazy(version)?;
+            let src = std::rc::Rc::new(crate::font::LazyGlyphs::new(tag, shape_off, bounds_off));
+            let id = font.id;
+            (id, Font::from_swf_tag_m132(context.gc(), context.renderer, font, reader.encoding(), FontType::Embedded, Some(src)))
+        } else {
+            let font = reader.read_define_font_2(version)?;
+            let id = font.id;
+            (id, Font::from_swf_tag(context.gc(), context.renderer, font, reader.encoding(), FontType::Embedded))
+        };
         self.library_mut(context)
             .register_character(font_id, Character::Font(font_object));
         Ok(())
@@ -4125,8 +4269,9 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         context: &mut UpdateContext<'gc>,
         reader: &mut SwfStream<'a>,
     ) -> Result<(), Error> {
+        let payload = reader.get_ref(); // WiiFlash Mission 156 (E1)
         let tag_data = reader.read_define_binary_data()?;
-        let binary_data = BinaryData::from_swf_tag(self.movie(), &tag_data);
+        let binary_data = BinaryData::from_swf_tag(self.movie(), &tag_data, payload);
         let binary_data = Gc::new(context.gc(), binary_data);
         self.library_mut(context)
             .register_character(tag_data.id, Character::BinaryData(binary_data));
@@ -4583,6 +4728,7 @@ impl<'gc, 'a> MovieClip<'gc> {
             tag_type: QueuedTagAction::Place(version),
             tag_start,
         };
+        self.0.base.base.m155_mark(m155_walk::Phase::Enter); // Mission 155 (A1)
         let mut queued_tags = self.0.queued_tags.borrow_mut();
         let bucket = queued_tags
             .entry(place_object.depth as Depth)
@@ -4663,6 +4809,7 @@ impl<'gc, 'a> MovieClip<'gc> {
             tag_type: QueuedTagAction::Remove(version),
             tag_start,
         };
+        self.0.base.base.m155_mark(m155_walk::Phase::Enter); // Mission 155 (A1)
         let mut queued_tags = self.0.queued_tags.borrow_mut();
         let bucket = queued_tags
             .entry(remove_object.depth as Depth)

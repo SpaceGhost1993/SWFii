@@ -29,7 +29,7 @@ wrap_std!(atan, f64::atan);
 wrap_std!(ceil, f64::ceil);
 wrap_std!(cos, f64::cos);
 wrap_std!(exp, f64::exp);
-wrap_std!(floor, f64::floor);
+wrap_std!(floor, crate::ecma_conversions::wiiflash_floor);
 wrap_std!(log, f64::ln);
 wrap_std!(sin, f64::sin);
 wrap_std!(sqrt, f64::sqrt);
@@ -59,7 +59,7 @@ pub fn round<'gc>(
 
     // Note that Flash Math.round always rounds toward infinity,
     // unlike Rust f32::round which rounds away from zero.
-    let ret = (x + 0.5).floor();
+    let ret = crate::ecma_conversions::wiiflash_floor(x + 0.5);
     Ok(ret.into())
 }
 

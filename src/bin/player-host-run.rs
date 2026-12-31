@@ -9,6 +9,7 @@
 //!   release:BTN   release it                            press:BTN   hold 2 frames
 //!   aim:RRGGBB    move the pointer to the centroid of pixels of exactly that colour
 //!   snap          write <out_dir>/<stem>_fNNN.png
+//!   tree          write <out_dir>/<stem>_tree_fNNN.txt (Mission 133: display-list dump)
 //! Frames advance at the SWF frame rate in simulated time (double-click timing is
 //! therefore deterministic).
 //!
@@ -28,6 +29,7 @@
 //!   WIIFLASH_RECORD_NO_OVERLAY=1    no countdown (measures the overlay's own cost)
 //!   WIIFLASH_RECORD_DEEP=1          detailed AVM1 recording
 //!   WIIFLASH_HOT=1                  detailed counters from the warmup frame, printed at the end
+#![feature(alloc_error_hook)]
 use std::time::{Duration, Instant};
 use wiiflash_gx::soft::SoftDevice;
 use wiiflash_memory_player as g;
@@ -82,7 +84,13 @@ fn set_model_filter(d: &mut SoftDevice, probe: bool) {
     }
 }
 
+/// Mission 132 (harness only): Wii Remote button 1 ("ONE"), not in the legacy controls table; gamepad index 14.
+const M132_ONE_BIT: u32 = 1 << 31;
+
 fn button_bit(name: &str) -> u32 {
+    if name.eq_ignore_ascii_case("ONE") {
+        return M132_ONE_BIT;
+    }
     BUTTONS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).unwrap_or_else(|| panic!("unknown button {name}")).1
 }
 
@@ -386,6 +394,70 @@ fn main() {
         }
         if !on { println!("M94 OFF"); } else if !res { println!("M94 residency OFF"); }
     }
+    // Mission 138 (D): allocation fault injection on REAL engine allocations (lib.rs m138_fault). WIIFLASH_M138_MAXBLOCK=<bytes>
+    // refuses every larger request (largest-free-block stand-in); WIIFLASH_M138_EXACT=<bytes>[:<times>] refuses that size
+    // (default once); WIIFLASH_M138_EVERY=<k>:<min bytes> refuses every k-th request >= min; WIIFLASH_M138_AFTER=<frame>
+    // (default 1) arms them from that harness frame. A refusal that ends the program prints "M138 FATAL" + call stack.
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        use wiiflash_memory_player::m138_fault as f;
+        let num = |k: &str| std::env::var(k).ok();
+        let mut any = false;
+        if let Some(v) = num("WIIFLASH_M138_MAXBLOCK").and_then(|v| v.parse::<usize>().ok()) { f::MAXBLOCK.store(v, Relaxed); any = true; }
+        if let Some(v) = num("WIIFLASH_M138_EXACT") {
+            let mut it = v.split(':');
+            if let Some(n) = it.next().and_then(|s| s.parse::<usize>().ok()) {
+                f::EXACT.store(n, Relaxed);
+                f::EXACT_LEFT.store(it.next().and_then(|s| s.parse().ok()).unwrap_or(1), Relaxed);
+                f::EXACT_ALIGN.store(it.next().and_then(|s| s.parse().ok()).unwrap_or(0), Relaxed); // M139: :align
+                any = true;
+            }
+        }
+        if let Some(v) = num("WIIFLASH_M138_EVERY") {
+            let mut it = v.split(':');
+            if let (Some(k), Some(m)) = (it.next().and_then(|s| s.parse::<u32>().ok()), it.next().and_then(|s| s.parse::<usize>().ok())) {
+                f::EVERY.store(k.max(1), Relaxed);
+                f::EVERY_MIN.store(m, Relaxed);
+                any = true;
+            }
+        }
+        // Mission 144 (J1): WIIFLASH_M144_SITE=<stack text>:<min bytes>[:<times, default 1>[:<skip hits, default 0>]]
+        if let Some(v) = num("WIIFLASH_M144_SITE") {
+            // the text may contain "::": up to three numeric fields are taken from the right
+            let mut p: Vec<&str> = v.split(':').collect();
+            let mut nums: Vec<usize> = Vec::new();
+            while nums.len() < 3 && p.len() > 1 && let Some(n) = p.last().and_then(|x| x.parse::<usize>().ok()) {
+                nums.insert(0, n);
+                p.pop();
+            }
+            let text = p.join(":");
+            if let (false, Some(&min)) = (text.is_empty(), nums.first()) {
+                *f::SITE.lock().unwrap() = text.clone();
+                f::SITE_MIN.store(min, Relaxed);
+                f::SITE_LEFT.store(nums.get(1).copied().unwrap_or(1) as u32, Relaxed);
+                f::SITE_SKIP.store(nums.get(2).copied().unwrap_or(0) as u32, Relaxed);
+                f::SITE_ON.store(true, Relaxed);
+                println!("M144 site injection: '{text}' requests >= {min} B, refuse {} after {} hits", f::SITE_LEFT.load(Relaxed), f::SITE_SKIP.load(Relaxed));
+                any = true;
+            }
+        }
+        f::AFTER.store(num("WIIFLASH_M138_AFTER").and_then(|v| v.parse().ok()).unwrap_or(1), Relaxed);
+        // Mission 148 (E1): large-request census (never refuses)
+        if let Some(v) = num("WIIFLASH_M148_BIGLOG").and_then(|v| v.parse::<usize>().ok()) {
+            f::BIG_MIN.store(v, Relaxed);
+            println!("M148 large-request census: requests >= {v} B");
+        }
+        if any {
+            println!("M138 fault injection: maxblock {} exact {}x{} every {}:{} from frame {}", f::MAXBLOCK.load(Relaxed), f::EXACT.load(Relaxed),
+                f::EXACT_LEFT.load(Relaxed), f::EVERY.load(Relaxed), f::EVERY_MIN.load(Relaxed), f::AFTER.load(Relaxed));
+            f::install_fatal_hook();
+        }
+    }
+    // Mission 144 (C): WIIFLASH_M144_AVAIL_KIB=<KiB> pins the obtainable-memory reading of the Automatic tile rule
+    if let Some(v) = std::env::var("WIIFLASH_M144_AVAIL_KIB").ok().and_then(|v| v.parse::<u32>().ok()) {
+        wiiflash_gx::backend::M144_PC_AVAIL_KIB.store(v, std::sync::atomic::Ordering::Relaxed);
+        println!("M144 pinned obtainable reading {v} KiB");
+    }
     // Mission 95: WIIFLASH_M95_OFF=1 = every M95 change off (M94 behaviour); WIIFLASH_M95_RENDER_OFF = the M60-M94
     // render-to-texture alpha writes of mask stencils (now modelled as the Wii hardware does them).
     {
@@ -418,6 +490,7 @@ fn main() {
         g::m96::set_session(session);
         g::dmaregion::set_tiny(small);
         wiiflash_gx::backend::M96_SUBMIT_REF.store(submit, Relaxed);
+        g::m150::read_env(); // Mission 150 (E): before the start-up statics (WARM_NELLY)
         g::m96::warm_up();
         if !on { println!("M96 OFF"); } else {
             if !session { println!("M96 session rules OFF"); }
@@ -616,6 +689,20 @@ fn main() {
     // (src/wiimodel.rs): newlib-style malloc over MEM1 then MEM2, GX region at MEM2's top. Replaces M57_PCREGION.
     let m115_model = std::env::var("WIIFLASH_M115_MODEL").ok();
     if let Some(cfg) = &m115_model {
+        if std::env::var_os("WIIFLASH_M151R_MODEL_HARNESS_IN").is_some() {
+            g::M151R_MODEL_HARNESS_OUT.store(false, std::sync::atomic::Ordering::Relaxed);
+            println!("M151R: harness buffers inside the model (pre-M151R behaviour)");
+        }
+        if let Some(k) = std::env::var("WIIFLASH_M151R_BT_KIB").ok().and_then(|v| v.parse::<usize>().ok()) {
+            g::wiimodel::BT_MIN.store(k << 10, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Mission 151R (PC diagnostic, harness binary only): an infallible allocation the model refused aborts the
+        // process; print where it came from first (outside the model) instead of only "memory allocation failed".
+        std::alloc::set_alloc_error_hook(|layout| {
+            g::m151r_host_scope(|| {
+                eprintln!("M151R alloc error: {} B (align {})\n{}", layout.size(), layout.align(), std::backtrace::Backtrace::force_capture());
+            });
+        });
         let c = g::wiimodel::Config::parse(cfg);
         if g::wiimodel::install(c) {
             g::wiimodel::install_region();
@@ -647,22 +734,62 @@ fn main() {
         // Mission 115: WIIFLASH_M115_SEQ=<file> plays several games in one process as the Wii does between menu visits:
         // one line per game "swf<TAB>frames<TAB>script" (script optional); the out/saves arguments are shared.
         // Between games: the Wii's unload steps (src/wii.rs finish_session) and the M98 trim.
+        if let Some(v) = std::env::var("WIIFLASH_M140_BT").ok() {
+            // Mission 140 (A1): <bytes> or <lo>-<hi>
+            let (lo, hi) = v.split_once('-').unwrap_or((&v, &v));
+            if let (Ok(lo), Ok(hi)) = (lo.parse::<usize>(), hi.parse::<usize>()) {
+                g::m140::bt::SIZE_HI.store(hi, std::sync::atomic::Ordering::Relaxed);
+                g::m140::bt::SIZE.store(lo, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if let Ok(seq) = std::env::var("WIIFLASH_M115_SEQ") {
             let a: Vec<String> = std::env::args().collect();
             let text = std::fs::read_to_string(&seq).expect("M115 sequence file");
             for (k, line) in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).enumerate() {
                 let f: Vec<&str> = line.split('\t').collect();
-                let mut v = vec![a[0].clone(), f[0].to_string(), f.get(1).unwrap_or(&"300").to_string(), format!("{}/g{}", a[3], k + 1), a[4].clone()];
-                if let Some(sc) = f.get(2) { v.push(sc.to_string()); }
+                // Mission 140 (A): the sequence driver's own strings are PC-harness memory (on the Wii the shell's are
+                // different and few); in the model heap they pinned pool pages and the heap top across sessions
+                let v = g::m102_harness_alloc(|| {
+                    let mut v = vec![a[0].clone(), f[0].to_string(), f.get(1).unwrap_or(&"300").to_string(), format!("{}/g{}", a[3], k + 1), a[4].clone()];
+                    if let Some(sc) = f.get(2) { v.push(sc.to_string()); }
+                    v
+                });
                 println!("M115 SEQ game {} = {}", k + 1, line);
                 M115_ARGS.with(|x| *x.borrow_mut() = Some(v));
+                g::m124pool::GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // M140 (A1)
+                g::m140::session_start();
+                let blocks = g::m124pool::GameBlocks::begin(); // Mission 155.1 (B2)
                 real_main();
-                g::audio::end_session();
-                g::diag::release();
-                g::m96::session_end();
+                blocks.end();
+                if std::env::var_os("WIIFLASH_M140_OLDSEQ").is_some() {
+                    // the M115-M139 sequence driver (for comparisons with earlier model results)
+                    g::audio::end_session();
+                    g::diag::release();
+                    g::m96::session_end();
+                } else {
+                    // Mission 140 (A): the portable steps of src/wii.rs finish_session after the player is dropped, in
+                    // the same order (keep in sync): before M140 the model skipped the shape cache, the kept command
+                    // vector, the Stage3D strings and the M124 spare pool pages, which pinned the model heap.
+                    g::audio::end_session();
+                    ruffle_core::wiiflash_m155::end_session(); // Mission 155.1 (B2)
+                    ruffle_core::shape_cache::clear();
+                    ruffle_render::commands::wiiflash_m138_release_commands();
+                    if g::m124::on(g::m124::SESSION) {
+                        wiiflash_gx::s3d::end_session();
+                        g::dmaregion::pool_release_spare();
+                    }
+                    g::diag::release();
+                    g::m96::session_end();
+                    g::m119::end_session();
+                    g::spill::end_session();
+                    g::m140::session_end_pool();
+                }
                 g::wiimodel::trim(1);
                 println!("M115 SEQ after unload of game {}: {}", k + 1, g::wiimodel::line());
                 println!("{}", g::wiimodel::map_line());
+                if std::env::var_os("WIIFLASH_M140_CENSUS").is_some() {
+                    println!("{}", g::wiimodel::census_line());
+                }
             }
             return;
         }
@@ -770,7 +897,56 @@ fn real_main() {
     let url = g::movie_url(&format!("sd:/wiiflash/games/{}", rel.unwrap_or_else(|| path.file_name().unwrap().to_string_lossy().into_owned())));
     // Mission 117: switches from WIIFLASH_M117_* variables; the main SWF of a swfii.txt folder reports its base_url.
     g::m117::read_env();
+    g::m133::read_env();
+    g::m134::read_env();
+    g::m136::read_env();
+    g::m137::read_env();
+    g::m138::read_env(); // Mission 138 switches
+    g::m139::read_env(); // Mission 139 switches
+    g::m140::read_env(); // Mission 140 switches
+    g::m141::read_env(); // Mission 141 switches
+    g::m142::read_env(); // Mission 142 switches
+    g::m143::read_env(); // Mission 143 switches
+    g::m145::read_env(); // Mission 145 switches
+    g::m146::read_env(); // Mission 146 switches
+    g::m147::read_env(); // Mission 147 switches
+    g::m148::read_env(); // Mission 148 switches
+    g::m149::read_env(); // Mission 149 switches
+    g::m150::read_env(); // Mission 150 switches
+    g::m151::read_env(); // Mission 151 switches
+    g::m152::read_env(); // Mission 152 switches
+    g::m153::read_env(); // Mission 153 switches
+    g::m154::read_env(); // Mission 154 switches
+    g::m155::read_env(); // Mission 155 switches
+    g::m1551::read_env(); // Mission 155.1 switches
+    g::m1552::read_env(); // Mission 155.2 switch
+    g::m156::read_env(); // Mission 156 switch
+    g::m144::read_env(); // Mission 144 switches
+    g::m142::prewarm(); // Mission 142 (A2): lazily made locks made before the game (as on the Wii)
     g::m118::read_env(); // Mission 118 switches (WIIFLASH_M118_*)
+    g::m119::read_env(); // Mission 119 switches (WIIFLASH_M119_*)
+    g::m120::read_env(); // Mission 120 switches (WIIFLASH_M120_*)
+    g::m121::read_env(); // Mission 121 switches (WIIFLASH_M121_*)
+    g::m122::read_env(); // Mission 122 switches (WIIFLASH_M122_*)
+    g::m123::read_env(); // Mission 123 switches (WIIFLASH_M123_*)
+    g::m124::read_env(); // Mission 124 switches (WIIFLASH_M124_*)
+    g::m125::read_env(); // Mission 125 switches (WIIFLASH_M125_*)
+    g::m126::read_env(); // Mission 126 switches (WIIFLASH_M126_*)
+    g::m127::read_env(); // Mission 127 switches (WIIFLASH_M127_*)
+    g::m128::read_env(); // Mission 128 switches (WIIFLASH_M128_*)
+    g::m129::read_env(); // Mission 129 switches (WIIFLASH_M129_*)
+    g::m130::read_env(); // Mission 130 switches (WIIFLASH_M130_*)
+    if let Some(f)=std::env::var_os("WIIFLASH_M130_CENSUS") { let f=f.to_string_lossy().to_string(); let d=std::path::Path::new(&f).parent().map(|d|d.to_string_lossy().to_string()).unwrap_or(".".into()); g::m130::read_plan(&f,&d); } // Mission 130
+    if std::env::var_os("WIIFLASH_M128_JIT_STATS").is_some() {
+        ruffle_core::wiiflash_m128_jit::pcstats::ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if std::env::var_os("WIIFLASH_M127_VPROF").is_some() { *wiiflash_gx::s3d::M127_VPROF.lock().unwrap() = Some(Default::default()); }
+    #[cfg(feature = "memprof")]
+    g::memprof::m120_trace_init();
+    println!("{}", g::m120::line());
+    println!("{}", g::m121::line());
+    println!("{}", g::m122::line());
+    println!("{}", g::m123::line());
     let spoof = if g::m117::swfii_txt() {
         let canon = std::fs::canonicalize(path).ok();
         path.parent().and_then(g::gamefolder::read).and_then(|r| r.map_err(|e| println!("M117 swfii.txt ignored: {e}")).ok())
@@ -808,6 +984,7 @@ fn real_main() {
                          s.sha256, s.info.file_bytes, s.temp_bytes, g::heap_peak() / 1024);
                 // Mission 118 (R4): media on demand (only with WIIFLASH_M118_CACHE_DIR; read_env above)
                 g::m118::read_env();
+                g::m119::read_env();
                 if g::spill::ON.load(std::sync::atomic::Ordering::Relaxed) {
                     if let Some(r) = g::m118_media(&mut s.movie, &s.sha256) {
                         println!("M118 media: {} KiB in {} entries (wrote {} reused {}); body {} -> {} KiB {}", r.moved_bytes / 1024,
@@ -837,6 +1014,20 @@ fn real_main() {
             }
             println!("replay: {} recorded save(s) restored", sc.saves.len());
         }
+    }
+    // Mission 144 (I3): WIIFLASH_M144_SEED_SAVES=<folder>: its *.sol files are copied into this run's (new) saves folder
+    // before the game starts (an owner save, e.g. the SM63 castle file; the original is never written)
+    if let Ok(d) = std::env::var("WIIFLASH_M144_SEED_SAVES") {
+        let mut n = 0;
+        for e in std::fs::read_dir(&d).expect("seed saves folder").flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "sol") {
+                let _ = std::fs::create_dir_all(&a[4]);
+                std::fs::copy(&p, std::path::Path::new(&a[4]).join(p.file_name().unwrap())).expect("seed save copy");
+                n += 1;
+            }
+        }
+        println!("M144 seed saves: {n} copied from {d}");
     }
     // Mission 113: WIIFLASH_M113_REPLAY=<file> = the Wii replay code path (src/m113replay.rs; saves in memory).
     let mut m113r=std::env::var("WIIFLASH_M113_REPLAY").ok().map(|f|{
@@ -967,6 +1158,8 @@ fn real_main() {
     // Mission 97 (PC profiling only): WIIFLASH_M97_RENDER_EVERY=<n> renders only every n-th frame (and frame 1), so a
     // sampling profiler sees the tick instead of the PC software rasterizer. Pictures and render counters then differ.
     let m97_render_every: u32 = std::env::var("WIIFLASH_M97_RENDER_EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
+    // Mission 151R (PC diagnostic): WIIFLASH_M151R_SNAP_EVERY=<n> also saves a picture every n-th frame (named like a snap)
+    let m151r_snap_every: u32 = std::env::var("WIIFLASH_M151R_SNAP_EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     ruffle_core::wiiflash_profile::enable(cpu_profile);
     let mut gc_before=player.lock().unwrap().wiiflash_gc_counters();
     let series=std::env::var_os("WIIFLASH_SERIES").is_some();
@@ -974,9 +1167,15 @@ fn real_main() {
     let frame_times_on=std::env::var_os("WIIFLASH_FRAME_TIMES").is_some();
     let mut frame_times:Vec<u32>=Vec::new();
     let frame_log=std::env::var_os("WIIFLASH_FRAME_LOG").is_some();
+    let m156_peak: Option<(u32, u32, usize)> = std::env::var("WIIFLASH_M156_PEAK").ok().and_then(|v| {
+        let (r, k) = v.split_once(':').map_or((v.as_str(), 0), |(r, k)| (r, k.parse().unwrap_or(0)));
+        let (a, b) = r.split_once('-')?;
+        Some((a.parse().ok()?, b.parse().ok()?, k))
+    });
     // Mission 90: WIIFLASH_M90_METHODS=<n> prints the n AVM2 methods with the most exclusive time (PC diagnostics).
     let m90_methods: usize = std::env::var("WIIFLASH_M90_METHODS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     ruffle_core::wiiflash_profile::m90_methods::ON.store(m90_methods > 0, std::sync::atomic::Ordering::Relaxed);
+    ruffle_core::wiiflash_profile::m125_ops::ON.store(std::env::var_os("WIIFLASH_M125_OPS").is_some(), std::sync::atomic::Ordering::Relaxed); // Mission 125 (E1)
     // Mission 118: WIIFLASH_M118_CENSUS=1 prints the AVM2 objects created per class after each of the first frames.
     let m118_census = std::env::var_os("WIIFLASH_M118_CENSUS").is_some();
     ruffle_core::wiiflash_profile::M118_CENSUS.store(m118_census, std::sync::atomic::Ordering::Relaxed);
@@ -1150,9 +1349,56 @@ fn real_main() {
         }
         M54_EV_FLUSH_FN.store(flush as fn() as usize, std::sync::atomic::Ordering::Relaxed);
     }
+    // Mission 125 (F1, PC only): WIIFLASH_M125_BIG=<min bytes> keeps a table of every live block of at least that size
+    // with the call stack that made it (captured unresolved, resolved only when printed) and prints it, largest first,
+    // at every "snap" step and at the end ("m125big" lines). Not with M54_EV (one allocation hook).
+    if std::env::var_os("M54_EV").is_none() {
+        if let Some(min) = std::env::var("WIIFLASH_M125_BIG").ok().and_then(|v| v.parse::<usize>().ok()) {
+            fn hook(kind: usize, p: usize, size: usize, q: usize, _old: usize) {
+                if M125_BIG_IN.with(|g| g.replace(true)) {
+                    return;
+                }
+                let min = wiiflash_memory_player::m45::M54_EV_MIN.load(std::sync::atomic::Ordering::Relaxed);
+                let f = wiiflash_memory_player::m45::LOOP.load(std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut g) = M125_BIG.lock() {
+                    let t = g.get_or_insert_with(std::collections::HashMap::new);
+                    let tags = (wiiflash_gx::memtag::current(), ruffle_core::memtag::current());
+                    match kind & 0xff {
+                        4 => {
+                            t.remove(&q);
+                        }
+                        3 => {
+                            // a realloc keeps the stack of the block's first allocation
+                            let prev = t.remove(&q);
+                            if size >= min {
+                                let e = match prev {
+                                    Some(mut e) => {
+                                        e.0 = size;
+                                        e
+                                    }
+                                    None => (size, f, tags, std::backtrace::Backtrace::force_capture()),
+                                };
+                                t.insert(p, e);
+                            }
+                        }
+                        _ => {
+                            t.insert(p, (size, f, tags, std::backtrace::Backtrace::force_capture()));
+                        }
+                    }
+                }
+                M125_BIG_IN.with(|g| g.set(false));
+            }
+            wiiflash_memory_player::m45::M54_EV_HOOK.store(hook as fn(usize, usize, usize, usize, usize) as usize, std::sync::atomic::Ordering::Relaxed);
+            wiiflash_memory_player::m45::M54_EV_MIN.store(min, std::sync::atomic::Ordering::Relaxed);
+            println!("m125big: live table of blocks >= {min} B ON");
+        }
+    }
     let (mut series_avm,mut series_render)=(0u128,0u128);
     let mut m93_prev: (u32, u32) = { let (pu, pn) = wiiflash_gx::m92_phase::snapshot(); (pu[wiiflash_gx::m92_phase::SUBMIT], pn[wiiflash_gx::m92_phase::CACHE]) };
-    let mut m93_frames: Vec<(u32, u32, u32)> = Vec::new();
+    // Mission 144 (J): sized before the loop (harness-only data): injected refusals must reach engine allocations, not this
+    // Mission 151R (H2): ...and outside the M115 model (200,001 x 12 B = 2.3 MiB of harness data sat inside the
+    // modelled Wii heap in every control-mode session; the end report's clone of it aborted one FPAW2 replay)
+    let mut m93_frames: Vec<(u32, u32, u32)> = g::m102_harness_alloc(|| Vec::with_capacity(frames as usize + 1));
     // Mission 94: the same pressure controller as the Wii loop (avail = heap budget minus use when a budget is set)
     let m102_census_at: Vec<u32> = std::env::var("WIIFLASH_M102_CENSUS_AT").ok()
         .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
@@ -1188,7 +1434,105 @@ fn real_main() {
         ruffle_core::wiiflash_inputlog::set_replay(sc.seed,sc.caps.clone());
         (std::collections::VecDeque::from(sc.steps),g::inputrec::key_table(),0usize)
     });
-    for f in 1..=frames {
+    // Mission 150 (D, PC only): WIIFLASH_M150_PRELOAD_BPF=<bytes> = the Wii's slow streamed preload: each run_frame
+    // preloads at most <bytes> more of the movie (the M105 preload caps, without a recording), so a game's own loading
+    // screen runs for as many frames as on the Wii (beta 1.49 Raze 3: about half of its 22.8 MB after 2,400 play loops).
+    if m105_replay.is_none() {
+        if let Some(n) = std::env::var("WIIFLASH_M150_PRELOAD_BPF").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0) {
+            let caps: Vec<u32> = g::m102_harness_alloc(|| (1..=(256u32 << 20) / n).map(|k| k * n).collect());
+            println!("M150 preload: {} bytes per frame ({} caps)", n, caps.len());
+            ruffle_core::wiiflash_inputlog::set_replay(None, caps);
+        }
+    }
+    // Mission 127: WIIFLASH_SEED=<n> fixes the Math.random seed (same code path as a replay's S line) so control-mode
+    // runs of the gameplay framework repeat exactly. A recording made meanwhile stores the seed in its S line.
+    if m105_replay.is_none() {
+        if let Some(seed) = std::env::var("WIIFLASH_SEED").ok().and_then(|v| v.parse::<u32>().ok()) {
+            ruffle_core::wiiflash_inputlog::set_replay(Some(seed), Vec::new());
+            println!("seed fixed: {seed}");
+        }
+    }
+    // Mission 127 (A2): WIIFLASH_CONTROL=1 = interactive control for the host gameplay framework
+    // (the gameplay-tests framework, not part of this repository). Whenever the run budget is used up the harness prints "ctl ready <frame>" and reads
+    // commands from stdin: "run N" (advance N frames), "hold K" / "release K" / "press K" / "move x,y" / "preset n" /
+    // "snap" (queued for the next frame exactly as script steps), "quit" (end the run normally: saves stay on disk).
+    // Development tool only (harness binary; the Wii build has no such code).
+    let m127_ctl = std::env::var_os("WIIFLASH_CONTROL").is_some();
+    let mut m127_budget: u32 = 0;
+    // Mission 151R (D1, PC model fixture): WIIFLASH_M151R_FRAG=<frame>,<free KiB>,<largest KiB> fragments the model heap
+    let m151r_frag: Option<(u32, usize, usize)> = std::env::var("WIIFLASH_M151R_FRAG").ok().and_then(|v| {
+        let a: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (a.len() == 3).then(|| (a[0] as u32, a[1], a[2]))
+    });
+    'frames: for f in 1..=frames {
+        if let Some((at, fk, lk)) = m151r_frag && f as u64 == at as u64 {
+            let r = g::wiimodel::m151r_fragment(fk, lk);
+            println!("{r}");
+        }
+        if m127_ctl && m127_budget == 0 {
+            use std::io::BufRead;
+            println!("ctl ready {f}");
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+                    break 'frames;
+                }
+                let t = line.trim();
+                let (cmd, arg) = t.split_once(' ').unwrap_or((t, ""));
+                match cmd {
+                    "run" => {
+                        m127_budget = arg.trim().parse().unwrap_or(1).max(1);
+                        break;
+                    }
+                    "quit" => break 'frames,
+                    "census" => {
+                        // Mission 144 (I3): the Wii checkpoint's text census (m144-textdump.txt), for PC/Wii comparison
+                        let mut p = player.lock().unwrap();
+                        for l in p.wiiflash_m144_text_census() {
+                            println!("ctl text {l}");
+                        }
+                        let caches = p.wiiflash_m144_text_caches();
+                        if let Some(b) = g::backend::<SoftDevice>(&mut p) {
+                            for (label, h, dirty) in caches.iter().take(24) {
+                                println!("ctl text text cache {label} | dirty {dirty}");
+                                for l in b.m144_cache_art(h).unwrap_or_default() { println!("ctl text {l}"); }
+                            }
+                        }
+                        println!("ctl texts end");
+                    }
+                    // Mission 156: read-only AVM2 object look (core wiiflash_m156_probe)
+                    "o2find" | "o2obj" | "o2get" => {
+                        let arg = arg.trim_end_matches(['\r', '\n']).to_string();
+                        let v = g::m102_harness_alloc(|| player.lock().unwrap().mutate_with_update_context(|c| match cmd {
+                            "o2find" => ruffle_core::wiiflash_m156_probe::find(c, &arg),
+                            "o2obj" => ruffle_core::wiiflash_m156_probe::obj(c, &arg),
+                            _ => ruffle_core::wiiflash_m156_probe::get(c, &arg),
+                        }));
+                        for l in v { println!("ctl text o2\t{l}"); }
+                        println!("ctl texts end");
+                    }
+                    "texts" => {
+                        // read-only: visible text fields (Player::wiiflash_visible_texts), one line each
+                        for (n, t) in player.lock().unwrap().wiiflash_visible_texts() {
+                            println!("ctl text {n}\t{}", t.replace('\r', "\\n").replace('\n', "\\n"));
+                        }
+                        println!("ctl texts end");
+                    }
+                    // Mission 133: also USB keyboard keys (usbdown/usbup HID[,mods]), a display-list dump (tree), the pause
+                    // menu round trip (menu) and a saved-profile load (profile-load)
+                    "hold" | "release" | "press" | "move" | "preset" | "choice" | "snap" | "leave" | "usbdown" | "usbup" | "tree" | "menu" | "debugmove" => {
+                        g::m102_harness_alloc(|| script.push((f, cmd.to_string(), arg.trim().to_string()))); // M151R (H2): outside the model
+                    }
+                    "" => {}
+                    other => println!("ctl error unknown command {other}"),
+                }
+            }
+        }
+        if m127_ctl {
+            m127_budget -= 1;
+        }
         #[cfg(windows)]
         g::m101_trace::frame(f); // Mission 101: SWF body page trace (only with WIIFLASH_M101_TRACE)
         #[cfg(feature = "child-probe")]
@@ -1258,6 +1602,9 @@ fn real_main() {
                 }
 
                 "preset"=>{mapper.release(|e|mux.event(0,e,|e|{p.handle_event(e);}));profile.set_preset(arg.parse().unwrap());mapped=true;},
+                // Mission 132: a controller list entry's built-in defaults (menu::choice_defaults), as a game launched with
+                // that entry and no saved profile gets them: vertical | horizontal | classic | gamecube | usb.
+                "choice"=>{mapper.release(|e|mux.event(0,e,|e|{p.handle_event(e);}));let c=match arg.as_str() {"horizontal"=>g::menu::Choice::RemoteHorizontal,"classic"=>g::menu::Choice::ProController,"gamecube"=>g::menu::Choice::GameCube,"usb"=>g::menu::Choice::UsbKeyboard,_=>g::menu::Choice::RemoteVertical};g::menu::choice_defaults(&mut profile,c);profile.layout=c.layout();mapped=true;},
                 "bind"=>{let n:Vec<u16>=arg.split(',').map(|s|s.parse().unwrap()).collect();mapper.release(|e|mux.event(0,e,|e|{p.handle_event(e);}));profile.map[n[0]as usize]=g::gamepad::Binding{keys:[n[1]as u8,n[2]as u8,n[3]as u8,n[4]as u8],mouse:n[5]as u8};},
                 "pad"=>{simulated_pad=true;let n:Vec<f32>=arg.split(',').map(|s|s.parse().unwrap()).collect();pad=g::gamepad::Snapshot{connected:true,held:n[0]as u32,axes:[n[1],n[2],n[3],n[4]]};},
                 "pad-disconnect"=>pad.connected=false,
@@ -1350,6 +1697,14 @@ fn real_main() {
                     input.update(&mut p, &controls, held & !button_bit("A"), ptr, t);
                 }
                 "snap" => {}
+                // Mission 152: DEBUG CHECKPOINT, never gameplay evidence: debugmove NAME,DX,DY
+                "debugmove" => {
+                    let a: Vec<&str> = arg.split(',').collect();
+                    let ok = ruffle_core::wiiflash_m133_tree::debug_move_by(&mut p, a[0], a[1].parse().unwrap(), a[2].parse().unwrap());
+                    println!("DEBUG CHECKPOINT debugmove {arg} at f{f}: {}", if ok { "moved" } else { "object not found" });
+                }
+                // Mission 133: display-list text dump (diagnostics) -> <out_dir>/<stem>_tree_fNNN.txt
+                "tree" => { g::m102_harness_alloc(|| { let t=ruffle_core::wiiflash_m133_tree::dump(&mut p); std::fs::write(out.join(format!("{stem}_tree_f{f:03}.txt")),t).unwrap(); }); } // M151R (H2): the dump text outside the model
                 other => panic!("unknown script command {other}"),
             }
         }
@@ -1358,6 +1713,7 @@ fn real_main() {
             if !simulated_pad {
                 let mut bits=0u32;
                 for (old,new) in [0u32,1,4,5,15,10,11,12,13].into_iter().enumerate(){if held&BUTTONS[old].1!=0 {bits|=1<<new;}}
+                if held&M132_ONE_BIT!=0 {bits|=1<<14;}
                 pad.held=bits;
             }
             mapper.virtual_pointer=simulated_pad&&profile.sticks.contains(&3);
@@ -1419,6 +1775,14 @@ fn real_main() {
         } else if std::env::var_os("WIIFLASH_TICK").is_some() && f > 1 {
             g::tick(&mut p, ruffle_core::FloatDuration::from_millis(1000.0 / info.fps));
         } else { if m105_rec.is_some() {g::inputrec::InputRec::direct_frame();} g::run_frame(&mut p); }
+        if let Some((a, b, k)) = m156_peak {
+            use std::sync::atomic::Ordering::Relaxed;
+            if f >= a && f <= b { println!("peak update {f}: heap after {} KiB, highest inside {} KiB", g::kib(g::heap_current()), g::kib(g::heap_peak())); }
+            if f + 1 == a && k > 0 { g::m140::peak::AT.store(k * 1024, Relaxed); g::m140::peak::ON.store(true, Relaxed); }
+            if f + 1 >= a && f < b { g::reset_heap_peak(); }
+            if f == b && k > 0 { g::m140::peak::finish(); }
+        }
+        g::m130::after_update(&mut p); // Mission 130 (census harness builds only)
         if let Some(r)=m105_rec.as_mut() {r.poll(Instant::now());}
         if m59_gc_at.contains(&f) {
             let (n0, h0) = (p.wiiflash_gc_count(), g::heap_current());
@@ -1427,7 +1791,7 @@ fn real_main() {
             println!("m59gc f={f} gc_live_before={n0} gc_live_after={n1} heap_before_kib={} heap_after_kib={} freed_kib={}", g::kib(h0), g::kib(h1), g::kib(h0.saturating_sub(h1)));
         }
         let ua = tf.elapsed().as_micros();
-        if frame_times_on && f > profile_warmup { frame_times.push(ua as u32); }
+        if frame_times_on && f > profile_warmup { wiiflash_memory_player::m102_harness_alloc(|| frame_times.push(ua as u32)); }
         // Mission 36: every frame's update time, for windowed medians and p95 (PC benchmark only).
         if frame_log { println!("ft {f} {ua}"); }
         avm_us += ua;
@@ -1447,7 +1811,7 @@ fn real_main() {
         }
         let m94_t_render = std::time::Instant::now();
         let m94_rp0 = ruffle_core::shape_cache::M94_REPARSE_US.load(std::sync::atomic::Ordering::Relaxed);
-        if m97_render_every <= 1 || f == 1 || f % m97_render_every == 0 {
+        if m97_render_every <= 1 || f == 1 || f % m97_render_every == 0 || (m127_ctl && script.iter().any(|s| s.0 == f && s.1 == "snap")) {
             g::render(&mut p);
         }
         m94_render_us += m94_t_render.elapsed().as_micros();
@@ -1462,6 +1826,13 @@ fn real_main() {
             }
             m94_check -= 1;
             let (n, b) = g::m94::step::<SoftDevice>(&mut p, &mut m94_pressure, avail);
+            // Mission 147 (C2): room for a movie load refused its body block; a controlled load failure is printed
+            if g::m147::load_room_step::<SoftDevice>(&mut p) {
+                println!("frame {f}: M147 load room pass: {}", g::m147::line());
+            }
+            if let Some(t) = ruffle_core::loader::wiiflash_m147_load::take_failure() {
+                println!("frame {f}: M147 LOAD FAILED (controlled): {t}");
+            }
             // Mission 102 (PC): residency census at the listed frames (WIIFLASH_M102_CENSUS_AT=f1,f2,..; idle threshold
             // WIIFLASH_M102_CENSUS_AGE rendered frames, default 90; WIIFLASH_M102_CENSUS_ROWS=1 lists every texture).
             if m102_census_at.contains(&f) {
@@ -1480,7 +1851,8 @@ fn real_main() {
             let c = pn[wiiflash_gx::m92_phase::CACHE].wrapping_sub(m93_prev.1);
             let s = pu[wiiflash_gx::m92_phase::SUBMIT].wrapping_sub(m93_prev.0);
             m93_prev = (pu[wiiflash_gx::m92_phase::SUBMIT], pn[wiiflash_gx::m92_phase::CACHE]);
-            m93_frames.push((f as u32, c, s));
+            // Mission 144 (J): harness-only bookkeeping, outside the fault injection (e4j/e4k FATAL here at frame 2049)
+            wiiflash_memory_player::m102_harness_alloc(|| m93_frames.push((f as u32, c, s)));
             g::m113::note_loop(s); // Mission 113 (PC: whole GX submit time of the frame)
         }
         if steps {
@@ -1518,7 +1890,7 @@ fn real_main() {
         frame_us += us;
         frame_worst = frame_worst.max(us);
         if mem_every > 0 && f % mem_every == 0 {
-            mem_series(f);
+            g::m102_harness_alloc(|| mem_series(f)); // M151R: the print is harness data (outside the Wii model)
         }
         let mut rec_loop=g::recorder::LoopInput::default();
         if rec.is_some() {
@@ -1603,12 +1975,16 @@ fn real_main() {
             for px in &dev.rgb { for c in px { h = (h ^ *c as u64).wrapping_mul(0x100000001b3); } }
             println!("framehash {f} {h:016x}");
         }
-        if script.iter().any(|s| s.0 == f && s.1 == "snap") {
+        if script.iter().any(|s| s.0 == f && s.1 == "snap") || (m151r_snap_every != 0 && f % m151r_snap_every == 0) {
+            m125_big_print(f as u64);
+            if ruffle_core::wiiflash_profile::m125_ops::on() { print!("m125ops at frame {f}\n{}", ruffle_core::wiiflash_profile::m125_ops::report(60)); } // Mission 125 (E1): since the last snap
             let _t = ruffle_core::memtag::scope(ruffle_core::memtag::HARNESS);
             let dev = g::backend::<SoftDevice>(&mut p).unwrap().device_synced();
             snap(dev, &out.join(format!("{stem}_f{f:03}.png")));
         }
     }
+    // Mission 144 (J): the play loop is over: the report below is harness-only (e4m: FATAL 91,260 B in its sort)
+    wiiflash_memory_player::m138_fault::stop();
     if rec.take().is_some() {
         println!("recorder: capture still running at unload; dropped, no report");
     }
@@ -1681,10 +2057,47 @@ fn real_main() {
             println!("M116 lazy ABC {}: classes registered {} loaded by lookup {} | definitions registered {} scripts loaded by lookup {}",
                      if ruffle_core::WIIFLASH_M116_LAZY_ABC.load(std::sync::atomic::Ordering::Relaxed) { "on" } else { "off" }, l(0), l(1), l(2), l(3));
         }
+        println!("{}", ruffle_core::wiiflash_m121::draw_census::line()); // Mission 121 (C1)
+        println!("{}", g::m121::line()); // Mission 121: totals at the end
+        println!("{}", g::m122::line()); // Mission 122
+        println!("{}", g::m123::line()); // Mission 123
+        println!("{}", g::m124::line()); // Mission 124
+        println!("M125: {}", g::m125::line()); // Mission 125
+        println!("M126: {}", g::m126::line()); // Mission 126
+        println!("M127: {}", g::m127::line()); // Mission 127
+        println!("M128: {}", g::m128::line()); // Mission 128
+        println!("M129: {}", g::m129::line()); // Mission 129
+        println!("M130: {}", g::m130::line()); // Mission 130
+        println!("M133: {}", g::m133::line()); // Mission 133
+        println!("M134: {}", g::m134::line()); // Mission 134
+        println!("M136: {}", g::m136::line()); // Mission 136
+        println!("M137: {}", g::m137::line()); // Mission 137
+        println!("M138: {}", g::m138::line()); // Mission 138
+        println!("M139: {}", g::m139::line()); // Mission 139
+        println!("M140: {}", g::m140::line()); // Mission 140
+        println!("M141: {}", g::m141::line()); // Mission 141
+        println!("M142: {}", g::m142::line()); // Mission 142
+        if wiiflash_gx::soft::m139_extent::on() { println!("{}", wiiflash_gx::soft::m139_extent::line()); } // M139 E
+        if std::env::var_os("WIIFLASH_M128_JIT_STATS").is_some() {
+            println!("{}", ruffle_core::wiiflash_m128_jit::pcstats::report());
+        }
+        print!("{}", wiiflash_gx::s3d::m127_vprof_report());
         for l in &d.input.lines {
             println!("input: {l}");
         }
     });
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        use wiiflash_memory_player::m138_fault as f;
+        if f::SITE_STATS[0].load(Relaxed) != 0 || f::SITE_ON.load(Relaxed) {
+            println!("M144 site injection result: candidates checked {}, site hits {}, refused at the site {}, last hit {} B",
+                f::SITE_STATS[0].load(Relaxed), f::SITE_STATS[1].load(Relaxed), f::SITE_STATS[2].load(Relaxed), f::SITE_LAST_HIT.load(Relaxed));
+        }
+        if f::REFUSED.load(Relaxed) != 0 {
+            println!("M138 fault injection: {} requests refused ({} KiB, largest {} B), program survived", f::REFUSED.load(Relaxed),
+                f::REFUSED_KIB.load(Relaxed), f::REFUSED_MAX.load(Relaxed));
+        }
+    }
     println!(
         "timing: {} frames, run_frame+render avg {} us, worst {} us (PC; not Wii timing)",
         frames,
@@ -1749,6 +2162,12 @@ fn real_main() {
                 }
             }
         }
+        // Mission 119: external MP3 streaming notes and totals
+        for l in ruffle_core::backend::audio::wiiflash_m119::take_log() {
+            println!("m119: {l}");
+        }
+        println!("m119: {}", g::m119::stream_line());
+        println!("m119: {}", wiiflash_gx::texfmt::line());
         if let Some(wav) = std::env::var_os("WIIFLASH_AUDIO_WAV") {
             write_wav(std::path::Path::new(&wav), &pcm);
             println!("audio: wrote {}", std::path::Path::new(&wav).display());
@@ -1810,6 +2229,21 @@ fn real_main() {
       println!("m110 line: {}", g::measure::m110_line());
       println!("m111 line: {}", g::measure::m111_line());
       println!("m112 line: {}", ruffle_core::wiiflash_m112::line());
+      println!("m143 line: {}", g::m143::line());
+      println!("m145 line: {}", g::m145::line());
+      println!("m146 line: {}", g::m146::line());
+      println!("m147 line: {}", g::m147::line());
+      println!("m148 line: {}", g::m148::line());
+      println!("m149 line: {}", g::m149::line());
+      println!("m150 line: {}", g::m150::line());
+      println!("m151 line: {}", g::m151::line()); println!("m152 line: {}", g::m152::line()); println!("m153 line: {}", g::m153::line()); println!("m154 line: {}", g::m154::line()); println!("m155 line: {}", g::m155::line());
+      for l in wiiflash_memory_player::m138_fault::big_report() {
+          println!("{l}");
+      }
+      if std::env::var_os("WIIFLASH_M146_SITES").is_some() { print!("{}", ruffle_core::wiiflash_m146::census::report()); }
+      println!("m144 line: {}", g::m144::line());
+      println!("m144 switches: {}", g::m144::switches_line());
+      if std::env::var_os("WIIFLASH_M143_STATS").is_some() { println!("m143 stats: {}", ruffle_core::wiiflash_m143_pcode::stats_report()); }
       println!("m113 line: {}", g::m113::line_since_start(frames));
       println!("m114 line: {}", g::m114::line_since_start(frames));
       println!("m114 mem: {}", g::m114::mem_line());
@@ -1865,9 +2299,11 @@ fn real_main() {
             format!("{lab}: {} frames, {} caches, submit {} ms", h.0, h.1, h.2 / 1000)
         }).collect();
         println!("M93 frames by cache renders: {}", parts.join(" | "));
-        let mut top = m93_frames.clone();
-        top.sort_by_key(|t| std::cmp::Reverse((t.1, t.2)));
-        let tops: Vec<String> = top.iter().take(10).map(|t| format!("f{} {} caches {} ms", t.0, t.1, t.2 / 1000)).collect();
+        let tops: Vec<String> = g::m102_harness_alloc(|| {
+            let mut top = m93_frames.clone();
+            top.sort_by_key(|t| std::cmp::Reverse((t.1, t.2)));
+            top.iter().take(10).map(|t| format!("f{} {} caches {} ms", t.0, t.1, t.2 / 1000)).collect()
+        });
         println!("M93 frames with most cache renders: {}", tops.join(" | "));
     }
     println!("steady update: {} us (after {} warmup frames)", steady_avm_us / frames.saturating_sub(profile_warmup).max(1) as u128, profile_warmup);
@@ -1982,9 +2418,13 @@ fn real_main() {
     drop(proxy);
     drop(built);
     drop(player);
+    ruffle_core::wiiflash_m155::end_session(); // Mission 155.1 (B2)
     ruffle_core::shape_cache::clear(); // parsed shapes of the unloaded game
+    ruffle_render::commands::wiiflash_m138_release_commands(); // Mission 138: the kept frame command vector
     mem_line("after unload (player, audio and loaders dropped)");
     if g::wiimodel::ON.load(std::sync::atomic::Ordering::Relaxed) { println!("after unload: {}", g::wiimodel::line()); }
+    println!("{} [final]", g::m120::line());
+    println!("m155 line: {}", g::m155::line()); println!("m156 line: {}", g::m156::line());
     println!("m110 final: violations {} (including teardown)", wiiflash_gx::m110::VIOLATIONS.load(std::sync::atomic::Ordering::Relaxed));
     mem_series(u32::MAX);
 }
@@ -2044,6 +2484,10 @@ fn mem_table() {
             println!("memtag: {:<44} {:>10} {:>10} {:>10} {:>9} {:>11} {:>11}  [{i}]", n, cur / 1024, peak / 1024, at / 1024, allocs, bin / 1024, bout / 1024);
             println!("memtagmax: [{i}] largest single allocation {} KiB", g::memprof::MAX_ONE[i].load(std::sync::atomic::Ordering::Relaxed) / 1024);
         }
+        // Mission 120 (M1): live GC objects per Rust type (bytes = GC header + value; 64-bit PC sizes)
+        for (n, c, b) in gc_arena::metrics::live_types::rows() {
+            if c > 0 { println!("gc-live: {:>9} {:>11} {}", c, b, n); }
+        }
     }
 }
 
@@ -2066,6 +2510,67 @@ fn write_wav(path: &std::path::Path, pcm: &[i16]) {
         v.extend_from_slice(&s.to_le_bytes());
     }
     std::fs::write(path, v).unwrap();
+}
+
+/// Mission 125 (F1): the live large-block table (WIIFLASH_M125_BIG): ptr -> (size, frame made, (gx tag, core tag), stack).
+type M125Big = std::collections::HashMap<usize, (usize, usize, (u8, u8), std::backtrace::Backtrace)>;
+static M125_BIG: std::sync::Mutex<Option<M125Big>> = std::sync::Mutex::new(None);
+/// Mission 125 (F1): prints the live large blocks, largest first, each with the frames of its stack that are ours.
+std::thread_local! {
+    /// Mission 125 (F1): this thread is inside the large-block hook or printing the table (allocations then are not
+    /// recorded: resolving stacks allocates large blocks while the table is locked).
+    static M125_BIG_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn m125_big_print(f: u64) {
+    let _t = ruffle_core::memtag::scope(ruffle_core::memtag::HARNESS);
+    if M125_BIG_IN.with(|g| g.replace(true)) {
+        return;
+    }
+    struct Out;
+    impl Drop for Out {
+        fn drop(&mut self) {
+            M125_BIG_IN.with(|g| g.set(false));
+        }
+    }
+    let _out = Out;
+    let Ok(g) = M125_BIG.lock() else { return };
+    let Some(t) = g.as_ref() else { return };
+    let mut v: Vec<_> = t.iter().collect();
+    v.sort_by_key(|(_, e)| std::cmp::Reverse(e.0));
+    let total: usize = v.iter().map(|(_, e)| e.0).sum();
+    println!("m125big f{f}: {} live blocks, {} KiB", v.len(), total / 1024);
+    for (p, (size, made, tags, bt)) in v.iter().take(80) {
+        let s = bt.to_string();
+        let keep: Vec<String> = s
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("at ") && l.contains(": "))
+            .map(|l| l.split(": ").nth(1).unwrap_or("").to_string())
+            .filter(|l| !l.starts_with("std::") && !l.starts_with("core::") && !l.starts_with("alloc::") && !l.contains("backtrace") && !l.contains("m54_ev") && !l.contains("hook") && !l.contains("GlobalAlloc") && !l.contains("__rust") && !l.contains("dmaregion") && !l.contains("CountingAlloc"))
+            .take(9)
+            .collect();
+        println!("m125big f{f}: {:>9} B at {:x} made f{made} tags gx {} core {} | {}", size, p, tags.0, ruffle_core::memtag::NAMES.get(tags.1 as usize).copied().unwrap_or("?"), keep.join(" < "));
+    }
+    // every live block grouped by its stack (our frames): bytes and count per owner, largest first
+    let mut groups: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+    for (_, (size, _, tags, bt)) in v.iter() {
+        let s = bt.to_string();
+        let keep: Vec<String> = s
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("at ") && l.contains(": "))
+            .map(|l| l.split(": ").nth(1).unwrap_or("").to_string())
+            .filter(|l| !l.starts_with("std::") && !l.starts_with("core::") && !l.starts_with("alloc::") && !l.starts_with("<alloc::") && !l.starts_with("<core::") && !l.starts_with("<std::") && !l.contains("hashbrown") && !l.contains("allocator_api2") && !l.contains("backtrace") && !l.contains("m54_ev") && !l.contains("hook") && !l.contains("GlobalAlloc") && !l.contains("__rust") && !l.contains("dmaregion") && !l.contains("CountingAlloc"))
+            .take(7)
+            .collect();
+        let k = format!("core {} | {}", ruffle_core::memtag::NAMES.get(tags.1 as usize).copied().unwrap_or("?"), keep.join(" < "));
+        let e = groups.entry(k).or_default();
+        e.0 += *size;
+        e.1 += 1;
+    }
+    let mut gv: Vec<_> = groups.into_iter().collect();
+    gv.sort_by_key(|(_, e)| std::cmp::Reverse(e.0));
+    for (k, (bytes, n)) in gv.iter().take(40) {
+        println!("m125big group f{f}: {:>8} KiB {:>6} blocks | {}", bytes / 1024, n, k);
+    }
 }
 
 /// Mission 54: flush function of the allocation event log (set when M54_EV is on).

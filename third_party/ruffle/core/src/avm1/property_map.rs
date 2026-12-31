@@ -86,7 +86,16 @@ pub struct PropertyMap<'gc, V>(
     /// changed, any `get_mut`/`iter_mut` access. A map at a reused address therefore never shows an old version.
     #[collect(require_static)]
     u32,
+    /// WiiFlash Mission 146 (H): set (never cleared) once a button-handler filter walk read this map; only changes to
+    /// such maps can change a cached "no handler" answer, so only they bump the handler epoch (fits in padding).
+    #[collect(require_static)]
+    std::cell::Cell<bool>,
 );
+
+/// Mission 145 (D): set (never cleared) when a display object is named like a button handler (see
+/// `DisplayObjectBase::set_name`); `Object::wiiflash_may_have_button_handler` skips its child scan while false.
+#[cfg(feature = "wiiflash_handler_filter")]
+pub static M145_HANDLER_NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// For names of child clips, which share the same test.
 #[cfg(feature = "wiiflash_handler_filter")]
@@ -122,6 +131,7 @@ impl<V: Clone> Clone for PropertyMap<'_, V> {
             #[cfg(feature = "wiiflash_handler_filter")]
             self.1,
             crate::wiiflash_m112::next_version(),
+            std::cell::Cell::new(false),
         )
     }
 }
@@ -140,6 +150,7 @@ impl<'gc, V> PropertyMap<'gc, V> {
             #[cfg(feature = "wiiflash_handler_filter")]
             false,
             crate::wiiflash_m112::next_version(),
+            std::cell::Cell::new(false),
         )
     }
 
@@ -152,6 +163,20 @@ impl<'gc, V> PropertyMap<'gc, V> {
     #[inline(always)]
     fn m112_bump(&mut self) {
         self.2 = crate::wiiflash_m112::next_version();
+    }
+
+    /// Mission 146 (H): a filter walk read this map.
+    #[inline(always)]
+    pub(crate) fn wiiflash_m146_mark(&self) {
+        self.3.set(true);
+    }
+
+    /// Mission 146 (H): bump the handler epoch if a filter walk ever read this map.
+    #[inline(always)]
+    fn m146_bump(&self) {
+        if self.3.get() {
+            crate::wiiflash_m146::handler_epoch_bump();
+        }
     }
 
     /// WiiFlash Mission 112: something outside the map that steers lookups changed (e.g. the object's native part).
@@ -190,6 +215,14 @@ impl<'gc, V> PropertyMap<'gc, V> {
         }
     }
 
+    /// WiiFlash Mission 146 (B2): the value at `index` when its key is exactly `name` (same text, case-sensitive).
+    #[inline(always)]
+    pub(crate) fn wiiflash_m146_index_exact(&self, index: usize, name: AvmString<'gc>) -> Option<&V> {
+        let (k, v) = self.0.get_index(index)?;
+        let (a, b): (&WStr, &WStr) = (k.0.as_wstr(), name.as_wstr());
+        if std::ptr::eq(a, b) || a == b { Some(v) } else { None }
+    }
+
     /// WiiFlash Mission 112: true when the key at `index` is exactly `name` (same text, case-sensitive).
     #[inline]
     pub(crate) fn wiiflash_m112_key_is(&self, index: usize, name: AvmString<'gc>) -> bool {
@@ -226,6 +259,7 @@ impl<'gc, V> PropertyMap<'gc, V> {
         };
         if m112_steering_key(self.0.get_index(index)?.0.0.as_wstr()) {
             self.m112_bump();
+            self.m146_bump();
         }
         self.0.get_index_mut(index).map(|(_, v)| v)
     }
@@ -302,6 +336,7 @@ impl<'gc, V> PropertyMap<'gc, V> {
                     map: &mut self.0,
                     index,
                     version: &mut self.2,
+                    seen: self.3.get(),
                 }),
                 None => Entry::Vacant(VacantEntry {
                     map: &mut self.0,
@@ -309,6 +344,7 @@ impl<'gc, V> PropertyMap<'gc, V> {
                     flag: &mut self.1,
                     key,
                     version: &mut self.2,
+                    seen: self.3.get(),
                 }),
             }
         } else {
@@ -317,6 +353,7 @@ impl<'gc, V> PropertyMap<'gc, V> {
                     map: &mut self.0,
                     index,
                     version: &mut self.2,
+                    seen: self.3.get(),
                 }),
                 None => Entry::Vacant(VacantEntry {
                     map: &mut self.0,
@@ -324,6 +361,7 @@ impl<'gc, V> PropertyMap<'gc, V> {
                     flag: &mut self.1,
                     key,
                     version: &mut self.2,
+                    seen: self.3.get(),
                 }),
             }
         }
@@ -357,6 +395,45 @@ impl<'gc, V> PropertyMap<'gc, V> {
         });
         let hash = (u64::from(h) << 32) | u64::from(h);
         self.0.raw_entry_v1().index_from_hash(hash, |k| CaseInsensitive(key).equivalent(k)).and_then(|i| self.0.get_index(i)).map(|(_, v)| v)
+    }
+
+    /// WiiFlash Mission 140 (B): the index of key `name` (the entry `entry` and `wiiflash_get_name` find).
+    #[inline(always)]
+    pub(crate) fn wiiflash_m140_index(&self, name: AvmString<'gc>, case_sensitive: bool) -> Option<usize> {
+        if case_sensitive && crate::wiiflash_profile::m68_fast() {
+            return if crate::wiiflash_profile::m67_fast() {
+                self.wiiflash_m67_index(name.as_wstr(), Some(name))
+            } else {
+                self.wiiflash_m68_lookup(name)
+            };
+        }
+        if case_sensitive {
+            self.0.get_index_of(&CaseSensitive(name.as_ref()))
+        } else {
+            self.0.get_index_of(&CaseInsensitive(name.as_ref()))
+        }
+    }
+
+    /// WiiFlash Mission 140 (B): the value at `index`.
+    #[inline(always)]
+    pub(crate) fn wiiflash_m140_at(&self, index: usize) -> Option<&V> {
+        self.0.get_index(index).map(|(_, v)| v)
+    }
+
+    /// WiiFlash Mission 140 (B): `OccupiedEntry::wiiflash_m112_data_mut` for the entry at `index` (same version rule).
+    #[inline(always)]
+    pub(crate) fn wiiflash_m140_data_mut(&mut self, index: usize) -> &mut V {
+        if m112_steering_key(self.0.get_index(index).unwrap().0.0.as_wstr()) {
+            self.2 = crate::wiiflash_m112::next_version();
+            self.m146_bump();
+        }
+        self.0.get_index_mut(index).unwrap().1
+    }
+
+    /// WiiFlash Mission 140 (B).
+    #[inline(always)]
+    pub(crate) fn wiiflash_m140_is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// WiiFlash Mission 68: `get(name, case_sensitive)` for an `AvmString` name; case-sensitive lookups use the
@@ -401,6 +478,9 @@ impl<'gc, V> PropertyMap<'gc, V> {
     /// Gets a mutable reference to the value for the specified property.
     pub fn get_mut<T: AsRef<WStr>>(&mut self, key: T, case_sensitive: bool) -> Option<&mut V> {
         self.m112_bump();
+        if m112_steering_key(key.as_ref()) {
+            self.m146_bump(); // Mission 146 (H)
+        }
         if case_sensitive {
             if crate::wiiflash_profile::m67_fast() {
                 return match self.wiiflash_m67_index(key.as_ref(), None) {
@@ -536,11 +616,15 @@ impl<'gc, V> PropertyMap<'gc, V> {
     /// Returns the key-value tuples in Flash's iteration order (most recently added first).
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (AvmString<'gc>, &mut V)> {
         self.m112_bump();
+        self.m146_bump(); // Mission 146 (H): any entry may change
         self.0.iter_mut().rev().map(|(k, v)| (k.0, v))
     }
 
     pub fn remove<T: AsRef<WStr>>(&mut self, key: T, case_sensitive: bool) -> Option<V> {
         self.m112_bump();
+        if m112_steering_key(key.as_ref()) {
+            self.m146_bump(); // Mission 146 (H)
+        }
         // Note that we must use shift_remove to maintain order in case this object is enumerated.
         if case_sensitive {
             self.0.shift_remove(&CaseSensitive(key.as_ref()))
@@ -559,11 +643,16 @@ pub struct OccupiedEntry<'gc, 'a, V> {
     map: &'a mut FnvIndexMap<PropertyName<'gc>, V>,
     index: usize,
     version: &'a mut u32,
+    /// Mission 146 (H): the map's filter-walk mark.
+    seen: bool,
 }
 
 impl<'gc, V> OccupiedEntry<'gc, '_, V> {
     pub fn remove_entry(&mut self) -> (AvmString<'gc>, V) {
         *self.version = crate::wiiflash_m112::next_version();
+        if self.seen && m112_steering_key(self.map.get_index(self.index).unwrap().0.0.as_wstr()) {
+            if self.seen { crate::wiiflash_m146::handler_epoch_bump(); } // Mission 146 (H)
+        }
         let (k, v) = self.map.shift_remove_index(self.index).unwrap();
         (k.0, v)
     }
@@ -574,6 +663,9 @@ impl<'gc, V> OccupiedEntry<'gc, '_, V> {
 
     pub fn get_mut(&mut self) -> &mut V {
         *self.version = crate::wiiflash_m112::next_version();
+        if self.seen && m112_steering_key(self.map.get_index(self.index).unwrap().0.0.as_wstr()) {
+            if self.seen { crate::wiiflash_m146::handler_epoch_bump(); } // Mission 146 (H)
+        }
         self.map.get_index_mut(self.index).unwrap().1
     }
 
@@ -581,12 +673,16 @@ impl<'gc, V> OccupiedEntry<'gc, '_, V> {
     pub fn wiiflash_m112_data_mut(&mut self) -> &mut V {
         if m112_steering_key(self.map.get_index(self.index).unwrap().0.0.as_wstr()) {
             *self.version = crate::wiiflash_m112::next_version();
+            if self.seen { crate::wiiflash_m146::handler_epoch_bump(); } // Mission 146 (H)
         }
         self.map.get_index_mut(self.index).unwrap().1
     }
 
     pub fn insert(self, value: V) -> V {
         *self.version = crate::wiiflash_m112::next_version();
+        if self.seen && m112_steering_key(self.map.get_index(self.index).unwrap().0.0.as_wstr()) {
+            if self.seen { crate::wiiflash_m146::handler_epoch_bump(); } // Mission 146 (H)
+        }
         std::mem::replace(self.map.get_index_mut(self.index).unwrap().1, value)
     }
 }
@@ -597,6 +693,8 @@ pub struct VacantEntry<'gc, 'a, V> {
     flag: &'a mut bool,
     key: AvmString<'gc>,
     version: &'a mut u32,
+    /// Mission 146 (H): the map's filter-walk mark.
+    seen: bool,
 }
 
 impl<V> VacantEntry<'_, '_, V> {
@@ -605,6 +703,10 @@ impl<V> VacantEntry<'_, '_, V> {
         #[cfg(feature = "wiiflash_handler_filter")]
         if may_be_button_handler(self.key.as_wstr()) {
             *self.flag = true;
+            if self.seen { crate::wiiflash_m146::handler_epoch_bump(); } // Mission 146 (H)
+        }
+        if m112_steering_key(self.key.as_wstr()) {
+            if self.seen { crate::wiiflash_m146::handler_epoch_bump(); } // Mission 146 (H)
         }
         self.map.insert(PropertyName(self.key), value);
     }

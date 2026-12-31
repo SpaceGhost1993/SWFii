@@ -37,7 +37,7 @@ fn snap() -> [u32; N] {
      DL_FAST.load(Relaxed), DL_SLOW.load(Relaxed), DL_US.load(Relaxed), g::AREA_EXACT_TEXELS.load(Relaxed)]
 }
 
-static WIN: Mutex<[[u32; N]; 2]> = Mutex::new([[0; N]; 2]);
+pub(crate) static WIN: Mutex<[[u32; N]; 2]> = Mutex::new([[0; N]; 2]);
 
 /// Measure Gameplay window start / end (snapshots of the counters).
 pub fn window_start() {

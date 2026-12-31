@@ -10,6 +10,7 @@ use crate::events::{ClipEvent, ClipEventResult};
 use crate::prelude::*;
 
 use crate::display_object::container::ChildContainer;
+use crate::display_object::m155_walk;
 use crate::display_object::interactive::InteractiveObjectBase;
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
@@ -98,19 +99,19 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
         let skip_frame = self.base().should_skip_next_enter_frame();
-        for child in self.iter_render_list() {
+        for child in m155_walk::pending(self.into(), m155_walk::Phase::Enter, false).into_iter().flatten() {
             // See MovieClip::enter_frame for an explanation of this.
             if skip_frame {
                 child.base().set_skip_next_enter_frame(true);
             }
-            child.enter_frame(context);
+            m155_walk::enter(child, context);
         }
         self.base().set_skip_next_enter_frame(false);
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
-        for child in self.iter_render_list() {
-            child.construct_frame(context);
+        for child in m155_walk::pending(self.into(), m155_walk::Phase::Construct, false).into_iter().flatten() {
+            m155_walk::construct(child, context);
         }
     }
 
@@ -214,7 +215,7 @@ impl<'gc> TDisplayObjectContainer<'gc> for LoaderDisplay<'gc> {
     }
 
     fn raw_container_mut(&self, gc_context: &Mutation<'gc>) -> RefMut<'_, ChildContainer<'gc>> {
-        crate::wiiflash_m112::bump_dl(); // Mission 112: display-list epoch (lookup cache)
+        crate::wiiflash_m146::other_container_changed(); // Mission 146 (A): global M112 epoch (no AVM1 side)
         unlock!(Gc::write(gc_context, self.0), LoaderDisplayData, container).borrow_mut()
     }
 }

@@ -63,6 +63,8 @@ pub struct Measure {
     /// window's start and end.
     m94_prev: [u32; NM94],
     m94: [[u32; NM94]; 2],
+    /// Mission 124 (E2): tick counters at the previous loop start.
+    m124_prev: [u32; crate::m124::NT],
     /// Mission 95: M40 PCM cache counters (starts, hits, misses, uncacheable) at the start and end of the window.
     pcm: [[u32; 4]; 2],
     /// Mission 94: root timeline frame at the window's start and end (0 = unknown).
@@ -72,7 +74,7 @@ pub struct Measure {
 /// Mission 94: main-loop segments outside the Ruffle tick and render, measured by the loop (microseconds):
 /// before the tick (input, controller snapshots, player lock), loader futures after the render, the M94 memory step,
 /// and the shape re-parses / their count inside the render (part of the walk).
-pub const NSEG: usize = 10;
+pub const NSEG: usize = 12;
 pub mod seg {
     pub const PRE: usize = 0;
     pub const LOADS: usize = 1;
@@ -90,6 +92,10 @@ pub mod seg {
     /// next Flash frame.
     pub const SAMPLES: usize = 7;
     pub const SLEEP: usize = 8;
+    /// Mission 155 (J1): ActionScript 3 run INSIDE the render call (Event.RENDER listeners after Stage.invalidate, with the
+    /// GC step after them): time and number of runs. Part of Render + present, but game code, not drawing.
+    pub const RENDER_AS_US: usize = 10;
+    pub const RENDER_AS_N: usize = 11;
 }
 
 /// Mission 94: memory counters (cumulative, wrapping): newlib refusals seen, blocks the region held after a refusal
@@ -160,6 +166,8 @@ pub struct SlowLoop {
     /// Mission 94: this loop's segments outside tick and render (see `seg`) and memory counter differences (`m94c`).
     pub seg: [u32; NSEG],
     pub m94: [u32; NM94],
+    /// Mission 124 (E2): the tick's counter differences (crate::m124::tick_counters).
+    pub m124: [u32; crate::m124::NT],
 }
 
 /// Mission 93: cumulative counters read at the start and the end of a window (all 32-bit, wrapping differences).
@@ -320,6 +328,8 @@ pub struct Summary {
     pub avg_loop_ms: f64,
     pub median_loop_ms: f64,
     pub p95_loop_ms: f64,
+    /// Mission 124: 99th percentile loop time (ms).
+    pub p99_loop_ms: f64,
     pub worst_loop_ms: f64,
     pub avg_tick_ms: f64,
     pub avg_render_ms: f64,
@@ -383,6 +393,7 @@ impl Measure {
             seg: [0; NSEG],
             seg_sum: [0; NSEG],
             m94_prev: [0; NM94],
+            m124_prev: [0; crate::m124::NT],
             pcm: [[0; 4]; 2],
             m94: [[0; NM94]; 2],
             root_frames: [0; 2],
@@ -458,6 +469,7 @@ impl Measure {
                 crate::m114::window_start();
                 self.m94[0] = m94_counters();
                 self.m94_prev = self.m94[0];
+                self.m124_prev = crate::m124::tick_counters(); // Mission 124 (E2)
                 false
             }
             State::Running => {
@@ -501,6 +513,9 @@ impl Measure {
         let m94_now = m94_counters();
         let d_m94: [u32; NM94] = std::array::from_fn(|i| m94_now[i].wrapping_sub(self.m94_prev[i]));
         self.m94_prev = m94_now;
+        let m124_now = crate::m124::tick_counters();
+        let d_m124: [u32; crate::m124::NT] = std::array::from_fn(|i| m124_now[i].wrapping_sub(self.m124_prev[i]));
+        self.m124_prev = m124_now;
         let seg = std::mem::take(&mut self.seg);
         let updates = flash_frames.wrapping_sub(self.frames_prev);
         self.frames_prev = flash_frames;
@@ -513,7 +528,7 @@ impl Measure {
         b[3] += d_us[wiiflash_gx::m92_phase::FILTER] as u64;
         if us > self.slow[SLOW - 1].us {
             let e = SlowLoop { index: self.loops, us, tick_us: self.last[0], render_us: self.last[1], vsync_us: self.last[2], updates, ph_us: d_us, ph_n: d_n,
-                seg, m94: d_m94 };
+                seg, m94: d_m94, m124: d_m124 };
             let mut i = SLOW - 1;
             while i > 0 && self.slow[i - 1].us < us {
                 self.slow[i] = self.slow[i - 1];
@@ -562,6 +577,7 @@ impl Measure {
             avg_loop_ms: secs * 1000.0 / loops as f64,
             median_loop_ms: pick(0.5),
             p95_loop_ms: pick(0.95),
+            p99_loop_ms: pick(0.99),
             worst_loop_ms: self.worst_loop_us as f64 / 1000.0,
             avg_tick_ms: per(self.tick_us) / 1000.0,
             avg_render_ms: per(self.render_us) / 1000.0,
@@ -579,7 +595,7 @@ impl Measure {
             ex: std::array::from_fn(|i| self.ex[1][i].wrapping_sub(self.ex[0][i])),
             ex4: std::array::from_fn(|i| self.ex4[1][i].wrapping_sub(self.ex4[0][i])),
             max_sounds: ruffle_core::backend::audio::wiiflash_m93_sound::MAX_LIVE.load(std::sync::atomic::Ordering::Relaxed),
-            seg_ms: std::array::from_fn(|i| if i == seg::REPARSE_N { per(self.seg_sum[i]) } else { per(self.seg_sum[i]) / 1000.0 }),
+            seg_ms: std::array::from_fn(|i| if i == seg::REPARSE_N || i == seg::RENDER_AS_N { per(self.seg_sum[i]) } else { per(self.seg_sum[i]) / 1000.0 }),
             m94: std::array::from_fn(|i| self.m94[1][i].wrapping_sub(self.m94[0][i])),
             root_frames: self.root_frames,
             voices: ruffle_core::backend::audio::wiiflash_m95_voice::snapshot(),
@@ -651,7 +667,9 @@ fn render_breakdown(o: &mut String, s: &Summary) {
     let (ms, n) = (&s.phase_ms, &s.phase_n);
     let other = (s.avg_render_ms - s.avg_vsync_ms - ms[p::SUBMIT] - ms[p::SHAPE] - ms[p::OFFSCREEN]).max(0.0);
     let _ = writeln!(o, "RENDER BREAKDOWN (Mission 92; per loop, parts of Render + present)");
-    let _ = writeln!(o, "  Display list walk, present, other: {:.2} ms (Render + present minus the rows below and the refresh wait)", other);
+    let _ = writeln!(o, "  Display list walk, present, other: {:.2} ms (Render + present minus the rows below and the refresh wait), of which:", other);
+    let _ = writeln!(o, "    ActionScript in Event.RENDER: {:.2} ms ({:.2} runs) = game code that Flash runs just before drawing, not drawing (Mission 155)",
+        s.seg_ms[seg::RENDER_AS_US], s.seg_ms[seg::RENDER_AS_N]);
     let _ = writeln!(o, "  Shape registration:  {:.2} ms ({:.1} shapes; tessellation, GX geometry, bitmap-fill decodes)", ms[p::SHAPE], n[p::SHAPE]);
     let _ = writeln!(o, "  Bitmap registration: {:.2} ms ({:.1} bitmaps; RGBA to GX texture; may be inside shape registration)", ms[p::BITMAP], n[p::BITMAP]);
     let _ = writeln!(o, "  BitmapData.draw:     {:.2} ms ({:.1} draws, CPU)", ms[p::OFFSCREEN], n[p::OFFSCREEN]);
@@ -681,11 +699,12 @@ fn m93_sections(o: &mut String, s: &Summary) {
             ms(u[p::LIST]), ms(u[p::END_FRAME]), l.ph_n[p::OFFSCREEN], ms(u[p::OFFSCREEN]), ms(rest));
         // Mission 94: what the walk residual contains that is now timed, and the loop outside tick and render
         let (rp, rg) = (l.seg[seg::REPARSE_US], u[p::REGEN]);
-        let unattributed_walk = (rest as i64 - rp as i64 - rg as i64).max(0) as u32;
+        let ras = l.seg[seg::RENDER_AS_US]; // Mission 155 (J1)
+        let unattributed_walk = (rest as i64 - rp as i64 - rg as i64 - ras as i64).max(0) as u32;
         let outside = (l.us as i64 - l.tick_us as i64 - l.render_us as i64).max(0) as u32;
         let seg_known = l.seg[seg::PRE] + l.seg[seg::LOADS] + l.seg[seg::M94] + l.seg[seg::SAMPLES] + l.seg[seg::SLEEP];
-        let _ = writeln!(o, "            M94 walk: shape re-parses {} ({:.2} ms), shape geometry rebuilds {} ({:.2} ms), still unattributed {:.2} ms | texture rebuilds {} ({:.2} ms, in submit)",
-            l.seg[seg::REPARSE_N], ms(rp), l.ph_n[p::REGEN], ms(rg), ms(unattributed_walk), l.ph_n[p::REBUILD], ms(u[p::REBUILD]));
+        let _ = writeln!(o, "            M94 walk: shape re-parses {} ({:.2} ms), shape geometry rebuilds {} ({:.2} ms), ActionScript in Event.RENDER {} ({:.2} ms), still unattributed {:.2} ms | texture rebuilds {} ({:.2} ms, in submit)",
+            l.seg[seg::REPARSE_N], ms(rp), l.ph_n[p::REGEN], ms(rg), l.seg[seg::RENDER_AS_N], ms(ras), ms(unattributed_walk), l.ph_n[p::REBUILD], ms(u[p::REBUILD]));
         let _ = writeln!(o, "            M99 failed texture rebuilds {} ({:.2} ms, in the display list); refused before decoding {}, skipped while backing off {}",
             l.m94[m94c::RB_FAILS], ms(l.m94[m94c::RB_FAIL_US]), l.m94[m94c::RB_PROBE], l.m94[m94c::RB_SKIPPED]);
         let _ = writeln!(o, "            M94 outside tick+render {:.2} ms: input/lock {:.2}, loaders {:.2}, memory step {:.2}, rest {:.2} | memory: refusals {}, held by the region {}, not held {}, textures evicted {} ({} KiB)",
@@ -694,6 +713,7 @@ fn m93_sections(o: &mut String, s: &Summary) {
         let pre_other = (l.seg[seg::PRE] as i64 - l.seg[seg::POLL] as i64 - l.seg[seg::EVENTS] as i64 - l.seg[seg::LOCK] as i64).max(0) as u32;
         let _ = writeln!(o, "            M95 input/lock = controller poll {:.2} + player lock wait {:.2} + input events {:.2} (incl. the Flash handlers they run) + other {:.2} | diagnostic memory samples {:.2} | pacing sleep {:.2} (both in rest's place)",
             ms(l.seg[seg::POLL]), ms(l.seg[seg::LOCK]), ms(l.seg[seg::EVENTS]), ms(pre_other), ms(l.seg[seg::SAMPLES]), ms(l.seg[seg::SLEEP]));
+        let _ = writeln!(o, "            {}", crate::m124::slow_line(&l.m124, l.tick_us));
     }
     let _ = writeln!(o, "LOOPS BY DURATION (Mission 93)");
     let total: u64 = s.buckets.iter().map(|b| b[1]).sum::<u64>().max(1);
@@ -744,8 +764,8 @@ fn m94_sections(o: &mut String, s: &Summary) {
         sg[seg::POLL], sg[seg::LOCK], sg[seg::EVENTS], (sg[seg::PRE] - sg[seg::POLL] - sg[seg::LOCK] - sg[seg::EVENTS]).max(0.0), sg[seg::SAMPLES], sg[seg::SLEEP]);
     let _ = writeln!(o, "  (wall-clock times: the audio thread and interrupts can run inside any of them)");
     let _ = writeln!(o, "WALK, PRESENT, OTHER: NEWLY TIMED PARTS (Mission 94; per loop)");
-    let _ = writeln!(o, "  {:.2} ms in all; shape re-parses during the render {:.2} ms ({:.1}); shape geometry rebuilds (M54) {:.2} ms ({:.1}); still unattributed {:.2} ms (Ruffle's display-list walk itself, present)",
-        walk, sg[seg::REPARSE_US], sg[seg::REPARSE_N], ms[p::REGEN], n[p::REGEN], (walk - sg[seg::REPARSE_US] - ms[p::REGEN]).max(0.0));
+    let _ = writeln!(o, "  {:.2} ms in all; shape re-parses during the render {:.2} ms ({:.1}); shape geometry rebuilds (M54) {:.2} ms ({:.1}); ActionScript in Event.RENDER {:.2} ms; still unattributed {:.2} ms (Ruffle's display-list walk itself, present)",
+        walk, sg[seg::REPARSE_US], sg[seg::REPARSE_N], ms[p::REGEN], n[p::REGEN], sg[seg::RENDER_AS_US], (walk - sg[seg::REPARSE_US] - ms[p::REGEN] - sg[seg::RENDER_AS_US]).max(0.0));
     let _ = writeln!(o, "  Texture rebuilds after eviction (inside GX frame submit): {:.2} ms ({:.2} per loop); residency passes {:.2} ms",
         ms[p::REBUILD], n[p::REBUILD], ms[p::RECLAIM]);
     let m = &s.m94;
@@ -867,7 +887,7 @@ pub fn report(s: &Summary, requested_fps: f64, info: &[String], cpu_counters: bo
     let _ = writeln!(o, "  Flash updates:     {:.2} per second ({} updates; the game requests {:.2})", s.updates_per_sec, s.flash_updates, requested_fps);
     let _ = writeln!(o, "  Rendered frames:   {:.2} per second (one picture per main loop)", s.loops_per_sec);
     let _ = writeln!(o, "  Speed:             {:.0}% of the requested rate", 100.0 * s.updates_per_sec / requested_fps.max(1e-6));
-    let _ = writeln!(o, "  Main loop time:    average {:.2} ms, median {:.2} ms, 95th percentile {:.2} ms, slowest {:.2} ms", s.avg_loop_ms, s.median_loop_ms, s.p95_loop_ms, s.worst_loop_ms);
+    let _ = writeln!(o, "  Main loop time:    average {:.2} ms, median {:.2} ms, 95th percentile {:.2} ms, 99th percentile {:.2} ms, slowest {:.2} ms", s.avg_loop_ms, s.median_loop_ms, s.p95_loop_ms, s.p99_loop_ms, s.worst_loop_ms);
     let _ = writeln!(o, "  Ruffle tick:       {:.2} ms per loop (ActionScript, timeline, GC)", s.avg_tick_ms);
     let _ = writeln!(o, "  Render + present:  {:.2} ms per loop (of which TV refresh wait {:.2} ms)", s.avg_render_ms, s.avg_vsync_ms);
     let _ = writeln!(o, "  Pacing (M76):      sleep {:.2} ms per loop until the next Flash frame; no-wait present in {} of {} loops",
@@ -980,7 +1000,7 @@ mod tests {
     #[test]
     fn report_text_names_every_rate_separately() {
         let s = Summary { secs: 10.0, loops: 207, flash_updates: 207, updates_per_sec: 20.7, loops_per_sec: 20.7, avg_loop_ms: 48.3,
-            median_loop_ms: 47.0, p95_loop_ms: 60.0, worst_loop_ms: 70.0, avg_tick_ms: 44.0, avg_render_ms: 3.0, avg_vsync_ms: 0.1, avg_sleep_ms: 0.0, deadline_loops: 0,
+            median_loop_ms: 47.0, p95_loop_ms: 60.0, p99_loop_ms: 65.0, worst_loop_ms: 70.0, avg_tick_ms: 44.0, avg_render_ms: 3.0, avg_vsync_ms: 0.1, avg_sleep_ms: 0.0, deadline_loops: 0,
             cycles_per_tick: 32e6, instr_per_tick: 27e6, l1d_per_tick: 39e3, cycles_check: 1.0, ..Default::default() };
         let r = report(&s, 36.0, &["SWF file: SD:test.swf".into()], true);
         for want in ["Flash updates:     20.70 per second", "Rendered frames:   20.70 per second", "game requests 36.00", "TV refresh",
@@ -1036,11 +1056,11 @@ mod tests {
             m.add_loop(2_000, 10_000, 0, [0; 4], 0, false);
             // loop 3 is slow: 600 ms of which 150 ms outside tick + render (input 100, loads 20, memory step 10)
             if i == 3 {
-                m.add_segments([100_000, 20_000, 10_000, 3_000, 2, 1_000, 90_000, 0, 0, 4_000]);
+                m.add_segments([100_000, 20_000, 10_000, 3_000, 2, 1_000, 90_000, 0, 0, 4_000, 2_000, 1]);
                 m.add_tail(seg::SAMPLES, 7_000);
                 m.add_tail(seg::SLEEP, 3_000);
             } else {
-                m.add_segments([1_000, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                m.add_segments([1_000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             }
             m.note_root_frame(10 + i);
             t += if i == 3 { 162 } else { 13 };
@@ -1050,7 +1070,7 @@ mod tests {
         }
         let s = m.summary().unwrap();
         assert_eq!(s.slow[0].index, 3);
-        assert_eq!(s.slow[0].seg, [100_000, 20_000, 10_000, 3_000, 2, 1_000, 90_000, 7_000, 3_000, 4_000]);
+        assert_eq!(s.slow[0].seg, [100_000, 20_000, 10_000, 3_000, 2, 1_000, 90_000, 7_000, 3_000, 4_000, 2_000, 1]);
         assert_eq!(s.root_frames[0], 11);
         let r = report(&s, 32.0, &[], false);
         for w in ["MAIN LOOP OUTSIDE TICK AND RENDER (Mission 94", "input/lock 100.00, loaders 20.00, memory step 10.00, rest 10.00",

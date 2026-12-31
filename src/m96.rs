@@ -36,6 +36,7 @@ pub fn set_session(on: bool) {
 /// At startup (on the thread that will run the games), before any game: allocate the one-time library items a game
 /// would otherwise allocate (MP3 tables, the futures notifier of this thread).
 pub fn warm_up() {
+    crate::m140::warm_up(); // Mission 140 (A): library statics at start-up (own switch m140-warm-off.txt)
     if !SESSION.load(Relaxed) {
         return;
     }

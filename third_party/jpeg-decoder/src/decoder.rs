@@ -7,6 +7,7 @@ use crate::parser::{
     IccChunk, ScanInfo,
 };
 use crate::read_u8;
+use crate::idct::dequantize_and_idct_block; // WiiFlash Mission 142 (D3)
 use crate::upsampler::Upsampler;
 use crate::worker::{compute_image_parallel, PreferWorkerKind, RowData, Worker, WorkerScope};
 use alloc::borrow::ToOwned;
@@ -132,6 +133,300 @@ pub struct Decoder<R> {
     wiiflash_rgbx: bool,
     // WiiFlash Mission 49: see `set_wiiflash_release_coefficients`.
     wiiflash_release_coefficients: bool,
+    // WiiFlash Mission 122: see `wiiflash_decode_rows`.
+    wiiflash_keep_planes: bool,
+    wiiflash_planes: Option<(Vec<Component>, Vec<Vec<u8>>, Dimensions, ColorTransform)>,
+    // WiiFlash Mission 142 (D3): see `wiiflash_stream`.
+    wiiflash_stream_stop: bool,
+    wiiflash_stream_scan: Option<ScanInfo>,
+}
+
+/// WiiFlash Mission 133 (M5): a decoded 3-component image kept as its component planes; rows are produced on demand.
+pub struct WiiflashPlanes {
+    planes: Vec<Vec<u8>>,
+    width: usize,
+    height: usize,
+    upsampler: crate::upsampler::Upsampler,
+    convert: fn(&[Vec<u8>], &mut [u8]),
+    next: usize,
+}
+
+impl WiiflashPlanes {
+    /// Image width in pixels.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+    /// Image height in pixels.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+    /// Writes the next row (width * 3 bytes, R G B) into `line`; false after the last row.
+    pub fn next_row(&mut self, line: &mut [u8]) -> bool {
+        if self.next >= self.height || line.len() < self.width * 3 {
+            return false;
+        }
+        self.upsampler.upsample_and_interleave_row(&self.planes, self.next, self.width, &mut line[..self.width * 3], self.convert);
+        self.next += 1;
+        true
+    }
+}
+
+/// WiiFlash Mission 142 (D3): a baseline (sequential, one interleaved scan, 3 components) image decoded one MCU row
+/// ("strip") at a time while its rows are pulled. Only two strips of samples per component are kept (the fancy
+/// upsamplers read the chroma rows next to a row, never further), so a rebuild needs no image-size component planes,
+/// and the rows below the last one pulled are never decoded. Every row equals `WiiflashPlanes::next_row`'s: same block
+/// decoder, same restart handling, same IDCT into the same plane layout (a window of it), same upsampler and colour
+/// conversion with the row and the plane height taken relative to the window (the upsamplers' only uses of them).
+/// After the last row the data must end with EOI right after the scan; anything else (more scans, DNL, APPn after the
+/// scan) is reported as an error so the caller uses the whole-image decoder (`next_row` -> Err).
+pub struct WiiflashStream<R> {
+    dec: Decoder<R>,
+    frame: FrameInfo,
+    scan: ScanInfo,
+    huffman: HuffmanDecoder,
+    dc: [i16; MAX_COMPONENTS],
+    left: u16,
+    expected_rst: u8,
+    eob_run: u16,
+    coef: Vec<Vec<i16>>,
+    win: Vec<Vec<u8>>,
+    heights: Vec<usize>,
+    qt: Vec<Arc<[u16; 64]>>,
+    upsampler: Upsampler,
+    convert: fn(&[Vec<u8>], &mut [u8]),
+    strips: usize,
+    done: usize,
+    smax: usize,
+    next: usize,
+    ready: usize,
+    width: usize,
+    height: usize,
+}
+
+fn wiiflash_zeroed<T: Clone + Default>(n: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, T::default());
+    Some(v)
+}
+
+impl<R: Read> Decoder<R> {
+    /// WiiFlash Mission 142 (D3): reads the headers up to the first scan and returns the image as a `WiiflashStream`.
+    /// Ok(None) = not a baseline 3-component image with one interleaved scan (or its buffers were refused): the caller
+    /// uses another decoder (nothing else was decoded).
+    pub fn wiiflash_stream(mut self) -> Result<Option<WiiflashStream<R>>> {
+        self.wiiflash_stream_stop = true;
+        let r = self.decode();
+        self.wiiflash_stream_stop = false;
+        r?;
+        let Some(scan) = self.wiiflash_stream_scan.take() else { return Ok(None) };
+        let Some(frame) = self.frame.clone() else { return Ok(None) };
+        if frame.components.len() != 3
+            || frame.coding_process != CodingProcess::DctSequential
+            || frame.precision != 8
+            || self.is_mjpeg
+            || scan.component_indices != [0, 1, 2]
+            || scan.spectral_selection.start != 0
+            || scan.spectral_selection.end != 64
+            || scan.successive_approximation_high != 0
+            || scan.successive_approximation_low != 0
+            || frame.components.iter().any(|c| c.dct_scale != 8)
+            || scan.dc_table_indices.iter().any(|&i| self.dc_huffman_tables.get(i).map_or(true, |t| t.is_none()))
+            || scan.ac_table_indices.iter().any(|&i| self.ac_huffman_tables.get(i).map_or(true, |t| t.is_none()))
+            || frame.image_size.width == 0
+            || frame.image_size.height == 0
+        {
+            return Ok(None);
+        }
+        let mut qt = Vec::new();
+        for c in &frame.components {
+            match &self.quantization_tables[c.quantization_table_index] {
+                Some(q) => qt.push(q.clone()),
+                None => return Ok(None),
+            }
+        }
+        let t = self.determine_color_transform();
+        let convert = choose_color_convert_func(3, t)?;
+        let upsampler = Upsampler::new(&frame.components, frame.output_size.width, frame.output_size.height)?;
+        let v_max = frame.components.iter().map(|c| c.vertical_sampling_factor as usize).max().unwrap_or(1);
+        let mut coef = Vec::new();
+        let mut win = Vec::new();
+        for c in &frame.components {
+            let bw = c.block_size.width as usize;
+            let v = c.vertical_sampling_factor as usize;
+            let (Some(k), Some(w)) = (wiiflash_zeroed::<i16>(bw * v * 64), wiiflash_zeroed::<u8>(2 * v * 8 * bw * 8)) else {
+                return Ok(None);
+            };
+            coef.push(k);
+            win.push(w);
+        }
+        let strips = (0..frame.mcu_size.height).take_while(|&y| (y as u32) * 8 < frame.image_size.height as u32).count();
+        let left = self.restart_interval;
+        let (width, height) = (frame.output_size.width as usize, frame.output_size.height as usize);
+        Ok(Some(WiiflashStream {
+            dec: self,
+            frame,
+            scan,
+            huffman: HuffmanDecoder::new(),
+            dc: [0; MAX_COMPONENTS],
+            left,
+            expected_rst: 0,
+            eob_run: 0,
+            coef,
+            win,
+            heights: vec![0; 3],
+            qt,
+            upsampler,
+            convert,
+            strips,
+            done: 0,
+            smax: v_max * 8,
+            next: 0,
+            ready: 0,
+            width,
+            height,
+        }))
+    }
+}
+
+impl<R: Read> WiiflashStream<R> {
+    /// Image width in pixels.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+    /// Image height in pixels.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Writes the next row (width * 3 bytes, R G B) into `line`; Ok(false) after the last row. An error = this data
+    /// needs the whole-image decoder (see the type).
+    pub fn next_row(&mut self, line: &mut [u8]) -> Result<bool> {
+        if self.next >= self.height || line.len() < self.width * 3 {
+            return Ok(false);
+        }
+        while self.next >= self.ready {
+            if self.done >= self.strips {
+                return Err(Error::Format("wiiflash stream: rows past the last strip".to_owned()));
+            }
+            self.strip()?;
+        }
+        let k = self.done;
+        let base = if k <= 1 { 0 } else { k - 2 };
+        for (i, c) in self.frame.components.iter().enumerate() {
+            let b = base * c.vertical_sampling_factor as usize * 8;
+            self.heights[i] = (c.size.height as usize).saturating_sub(b);
+        }
+        self.upsampler.wiiflash_window_row(&self.win, &self.heights, self.next - base * self.smax, self.width,
+                                           &mut line[..self.width * 3], self.convert);
+        self.next += 1;
+        if self.next == self.height {
+            self.trailer()?;
+        }
+        Ok(true)
+    }
+
+    /// The rest of the data after the last strip, read as `decode_scan` + `decode_internal` read it: only an EOI is
+    /// accepted (that decode would then stop and build the image).
+    fn trailer(&mut self) -> Result<()> {
+        let mut marker = self.huffman.take_marker(&mut self.dec.reader)?;
+        while let Some(Marker::RST(_)) = marker {
+            marker = self.dec.read_marker().ok();
+        }
+        let m = match marker {
+            Some(m) => m,
+            None => self.dec.read_marker()?,
+        };
+        if m == Marker::EOI {
+            Ok(())
+        } else {
+            Err(Error::Format("wiiflash stream: data after the scan".to_owned()))
+        }
+    }
+
+    /// Decodes MCU row `self.done` (decode_scan's loop for an interleaved sequential scan) into the window.
+    fn strip(&mut self) -> Result<()> {
+        let m = self.done;
+        for mcu_x in 0..self.frame.mcu_size.width {
+            if mcu_x * 8 >= self.frame.image_size.width {
+                break;
+            }
+            if self.dec.restart_interval > 0 {
+                if self.left == 0 {
+                    match self.huffman.take_marker(&mut self.dec.reader)? {
+                        Some(Marker::RST(n)) => {
+                            if n != self.expected_rst {
+                                return Err(Error::Format(format!("found RST{} where RST{} was expected", n, self.expected_rst)));
+                            }
+                            self.huffman.reset();
+                            self.dc = [0i16; MAX_COMPONENTS];
+                            self.eob_run = 0;
+                            self.expected_rst = (self.expected_rst + 1) % 8;
+                            self.left = self.dec.restart_interval;
+                        }
+                        Some(marker) => {
+                            return Err(Error::Format(format!("found marker {:?} inside scan where RST{} was expected", marker, self.expected_rst)))
+                        }
+                        None => {
+                            return Err(Error::Format(format!("no marker found where RST{} was expected", self.expected_rst)))
+                        }
+                    }
+                }
+                self.left -= 1;
+            }
+            for i in 0..3 {
+                let c = &self.frame.components[i];
+                let (h, v) = (c.horizontal_sampling_factor as u16, c.vertical_sampling_factor as u16);
+                let bw = c.block_size.width as usize;
+                for v_pos in 0..v {
+                    for h_pos in 0..h {
+                        let block_x = (mcu_x * h + h_pos) as usize;
+                        let off = (v_pos as usize * bw + block_x) * 64;
+                        let coefficients: &mut [i16; 64] = (&mut self.coef[i][off..off + 64]).try_into().unwrap();
+                        decode_block(
+                            &mut self.dec.reader,
+                            coefficients,
+                            &mut self.huffman,
+                            self.dec.dc_huffman_tables[self.scan.dc_table_indices[i]].as_ref(),
+                            self.dec.ac_huffman_tables[self.scan.ac_table_indices[i]].as_ref(),
+                            self.scan.spectral_selection.clone(),
+                            self.scan.successive_approximation_low,
+                            &mut self.eob_run,
+                            &mut self.dc[i],
+                        )?;
+                    }
+                }
+            }
+        }
+        for i in 0..3 {
+            let c = &self.frame.components[i];
+            let bw = c.block_size.width as usize;
+            let stride = bw * 8;
+            let slot = c.vertical_sampling_factor as usize * 8 * stride;
+            if m >= 2 {
+                self.win[i].copy_within(slot..2 * slot, 0);
+            }
+            let at = if m == 0 { 0 } else { slot };
+            let blocks = bw * c.vertical_sampling_factor as usize;
+            for b in 0..blocks {
+                let (x, y) = ((b % bw) * 8, (b / bw) * 8);
+                let coefficients: &[i16; 64] = self.coef[i][b * 64..(b + 1) * 64].try_into().unwrap();
+                dequantize_and_idct_block(8, coefficients, &self.qt[i], stride, &mut self.win[i][at + y * stride + x..]);
+            }
+            self.coef[i].iter_mut().for_each(|c| *c = 0);
+        }
+        self.done += 1;
+        self.ready = if self.done >= self.strips { self.height } else { (self.done * self.smax - 1).min(self.height) };
+        Ok(())
+    }
+}
+
+/// WiiFlash Mission 122: what `wiiflash_decode_rows` did.
+pub enum WiiflashRows {
+    /// Every row was given to the sink (3-component image).
+    Rows,
+    /// Not a 3-component DCT image: the ordinary `decode` output (unchanged).
+    Image(Vec<u8>),
 }
 
 /// WiiFlash Mission 47: see `select_worker`.
@@ -160,6 +455,10 @@ impl<R: Read> Decoder<R> {
             decoding_buffer_size_limit: usize::MAX,
             wiiflash_rgbx: false,
             wiiflash_release_coefficients: false,
+            wiiflash_keep_planes: false,
+            wiiflash_planes: None,
+            wiiflash_stream_stop: false,
+            wiiflash_stream_scan: None,
         }
     }
 
@@ -324,6 +623,39 @@ impl<R: Read> Decoder<R> {
         Ok((frame.output_size.width, frame.output_size.height))
     }
 
+    /// WiiFlash Mission 122: decodes a 3-component (RGB24) image without building the whole output image: each output
+    /// row (width * 3 bytes, exactly the bytes of that row of `decode`'s RGB24 output, made by the same upsampling and
+    /// colour-conversion calls) is given to `sink(row, bytes)` in order, from one reused line buffer. The component
+    /// planes (one allocation per component) are the only image-sized memory. Other images (1 or 4 components,
+    /// lossless) return the ordinary `decode` output as `WiiflashRows::Image`.
+    pub fn wiiflash_decode_rows(&mut self, sink: &mut dyn FnMut(usize, &[u8])) -> Result<WiiflashRows> {
+        self.wiiflash_keep_planes = true;
+        let out = self.decode();
+        self.wiiflash_keep_planes = false;
+        let out = out?;
+        let Some((components, planes, size, transform)) = self.wiiflash_planes.take() else {
+            return Ok(WiiflashRows::Image(out));
+        };
+        crate::worker::compute_rows(&components, &planes, size, transform, sink)?;
+        Ok(WiiflashRows::Rows)
+    }
+
+    /// WiiFlash Mission 133 (M5): like `wiiflash_decode_rows`, but the caller pulls the rows (`WiiflashPlanes::next_row`)
+    /// when it wants them. Ok(None) = not a 3-component DCT image (nothing kept; the caller uses another path). Same
+    /// upsampler and colour conversion calls as `compute_rows`, so the same bytes per row.
+    pub fn wiiflash_decode_planes(&mut self) -> Result<Option<WiiflashPlanes>> {
+        self.wiiflash_keep_planes = true;
+        let out = self.decode();
+        self.wiiflash_keep_planes = false;
+        out?;
+        let Some((components, planes, size, transform)) = self.wiiflash_planes.take() else {
+            return Ok(None);
+        };
+        let convert = crate::decoder::choose_color_convert_func(components.len(), transform)?;
+        let upsampler = crate::upsampler::Upsampler::new(&components, size.width, size.height)?;
+        Ok(Some(WiiflashPlanes { planes, width: size.width as usize, height: size.height as usize, upsampler, convert, next: 0 }))
+    }
+
     /// Decodes the image and returns the decoded pixels if successful.
     pub fn decode(&mut self) -> Result<Vec<u8>> {
         WorkerScope::with(|worker| self.decode_internal(false, worker))
@@ -431,6 +763,11 @@ impl<R: Read> Decoder<R> {
 
                     let frame = self.frame.clone().unwrap();
                     let scan = parse_sos(&mut self.reader, &frame)?;
+                    // WiiFlash Mission 142 (D3): `wiiflash_stream` decodes the scan itself, strip by strip.
+                    if self.wiiflash_stream_stop {
+                        self.wiiflash_stream_scan = Some(scan);
+                        return Ok(Vec::new());
+                    }
 
                     if frame.coding_process == CodingProcess::DctProgressive
                         && self.coefficients.is_empty()
@@ -725,6 +1062,15 @@ impl<R: Read> Decoder<R> {
 
         if frame.coding_process == CodingProcess::Lossless {
             compute_image_lossless(frame, planes_u16)
+        } else if self.wiiflash_keep_planes
+            && frame.components.len() == 3
+            && !planes.is_empty()
+            && !planes.iter().any(Vec::is_empty)
+        {
+            // WiiFlash Mission 122: `wiiflash_decode_rows` builds the rows from the planes
+            let t = self.determine_color_transform();
+            self.wiiflash_planes = Some((frame.components.clone(), planes, frame.output_size, t));
+            Ok(Vec::new())
         } else {
             compute_image(
                 &frame.components,
@@ -1087,6 +1433,13 @@ impl<R: Read> Decoder<R> {
                         self.coefficients[scan.component_indices[i]]
                             [offset..offset + coefficients_per_mcu_row]
                             .to_vec()
+                    } else if crate::WIIFLASH_M138_REUSE.load(core::sync::atomic::Ordering::Relaxed) {
+                        // WiiFlash Mission 138 (G4): the worker reads the row in place; the buffer is zeroed for the
+                        // next MCU row (the block decoders expect zeroed coefficients), as the new vec![0] was.
+                        worker.append_row_slice(i, &mcu_row_coefficients[i])?;
+                        mcu_row_coefficients[i].iter_mut().for_each(|c| *c = 0);
+                        crate::WIIFLASH_M138_SAVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        continue;
                     } else {
                         mem::replace(
                             &mut mcu_row_coefficients[i],
@@ -1468,17 +1821,79 @@ fn color_convert_line_ycbcr(data: &[Vec<u8>], output: &mut [u8]) {
     #[cfg(feature = "platform_independent")]
     let arch_specific_pixels = 0;
 
-    for (((chunk, y), cb), cr) in output
-        .chunks_exact_mut(3)
-        .zip(y.iter())
-        .zip(cb.iter())
-        .zip(cr.iter())
-        .skip(arch_specific_pixels)
-    {
-        let (r, g, b) = ycbcr_to_rgb(*y, *cb, *cr);
-        chunk[0] = r;
-        chunk[1] = g;
-        chunk[2] = b;
+    // WiiFlash Mission 145 (F3): the same pixels and arithmetic as the upstream zip/skip loop (which LLVM kept on the
+    // stack on PowerPC: ~12 loads/stores per pixel), over equal-length slices so the bounds checks go away, with the
+    // branchless clamp (Broadway has no isel: min/max were compare-branches). Pixels = the shortest input, as zip did.
+    let n = (output.len() / 3).min(y.len()).min(cb.len()).min(cr.len());
+    let start = arch_specific_pixels.min(n);
+    let (y, cb, cr) = (&y[start..n], &cb[start..n], &cr[start..n]);
+    let out = &mut output[start * 3..n * 3];
+    for (i, o) in out.chunks_exact_mut(3).enumerate() {
+        let (r, g, b) = wiiflash_ycbcr_to_rgb(y[i], cb[i], cr[i]);
+        o[0] = r;
+        o[1] = g;
+        o[2] = b;
+    }
+}
+
+/// WiiFlash Mission 145 (F3): `ycbcr_to_rgb` with `wiiflash_clamp_fixed_point` (equal for every input, see the test).
+#[inline(always)]
+fn wiiflash_ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
+    const CR_R: i32 = (1.40200f32 * (1 << FIXED_POINT_OFFSET) as f32 + 0.5) as i32;
+    const CB_G: i32 = (0.34414f32 * (1 << FIXED_POINT_OFFSET) as f32 + 0.5) as i32;
+    const CR_G: i32 = (0.71414f32 * (1 << FIXED_POINT_OFFSET) as f32 + 0.5) as i32;
+    const CB_B: i32 = (1.77200f32 * (1 << FIXED_POINT_OFFSET) as f32 + 0.5) as i32;
+    let y = y as i32 * (1 << FIXED_POINT_OFFSET) + HALF;
+    let cb = cb as i32 - 128;
+    let cr = cr as i32 - 128;
+    let r = wiiflash_clamp_fixed_point(y + CR_R * cr);
+    let g = wiiflash_clamp_fixed_point(y - CB_G * cb - CR_G * cr);
+    let b = wiiflash_clamp_fixed_point(y + CB_B * cb);
+    (r, g, b)
+}
+
+/// WiiFlash Mission 145 (F3): `clamp_fixed_point` without branches: negative -> 0, above 255 -> 255.
+#[inline(always)]
+fn wiiflash_clamp_fixed_point(value: i32) -> u8 {
+    let s = value >> FIXED_POINT_OFFSET;
+    let s = s & !(s >> 31);
+    ((s | ((255 - s) >> 31)) & 255) as u8
+}
+
+#[cfg(test)]
+mod wiiflash_m145_tests {
+    use super::*;
+    #[test]
+    fn m145_ycbcr_exact_for_every_input() {
+        for y in 0..=255u8 {
+            for cb in 0..=255u8 {
+                for cr in 0..=255u8 {
+                    assert_eq!(wiiflash_ycbcr_to_rgb(y, cb, cr), ycbcr_to_rgb(y, cb, cr), "{y} {cb} {cr}");
+                }
+            }
+        }
+        for v in (i32::MIN >> 1..i32::MAX >> 1).step_by(997) {
+            assert_eq!(wiiflash_clamp_fixed_point(v), clamp_fixed_point(v));
+        }
+    }
+    #[test]
+    fn m145_line_same_as_upstream_loop() {
+        let w = 37;
+        let mut seed = 12345u32;
+        let mut next = || { seed = seed.wrapping_mul(1103515245).wrapping_add(12345); (seed >> 16) as u8 };
+        let data: Vec<Vec<u8>> = (0..3).map(|i| (0..w + i * 3).map(|_| next()).collect()).collect();
+        for olen in [0, 3, w * 3, w * 3 + 2, (w + 20) * 3] {
+            let mut a = vec![7u8; olen];
+            let mut b = vec![7u8; olen];
+            color_convert_line_ycbcr(&data, &mut a);
+            for (((chunk, y), cb), cr) in b.chunks_exact_mut(3).zip(data[0].iter()).zip(data[1].iter()).zip(data[2].iter()) {
+                let (r, g, bb) = ycbcr_to_rgb(*y, *cb, *cr);
+                chunk[0] = r;
+                chunk[1] = g;
+                chunk[2] = bb;
+            }
+            assert_eq!(a, b, "output length {olen}");
+        }
     }
 }
 

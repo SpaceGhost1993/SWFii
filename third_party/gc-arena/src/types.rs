@@ -46,6 +46,8 @@ impl<'gc, T: Collect<'gc>> GcPtr<T> {
             let Some(bytes) = NonNull::new(bytes) else {
                 alloc::handle_alloc_error(gc_layout.alloc_layout);
             };
+            #[cfg(feature = "wiiflash-live-types")]
+            crate::metrics::live_types::add(core::any::type_name::<T>(), gc_layout.alloc_layout.size());
 
             let value_ptr = gc_layout.value_ptr::<T>(bytes);
             let header_ptr = GcLayout::header_ptr(value_ptr);
@@ -142,6 +144,8 @@ impl<T: ?Sized> GcPtr<T> {
     #[inline(always)]
     pub(crate) unsafe fn dealloc(self) {
         let gc_layout = GcLayout::new(self.header().vtable().value_layout).unwrap();
+        #[cfg(feature = "wiiflash-live-types")]
+        crate::metrics::live_types::sub((self.header().vtable().type_name)(), gc_layout.alloc_layout.size());
         unsafe {
             let ptr = gc_layout.alloc_ptr(self.0).as_ptr();
             // SAFETY: the pointer was allocated with this layout.
@@ -184,6 +188,13 @@ impl GcHeader {
             next: Cell::new(None),
             tagged_vtable: Cell::new(vtable as *const _),
         }
+    }
+
+    /// Mission 130 (diagnostic): the value's Rust type name and its allocation size (header + value).
+    #[cfg(feature = "wiiflash-live-types")]
+    pub(crate) fn wiiflash_type_and_size(&self) -> (&'static str, usize) {
+        let v = self.vtable();
+        ((v.type_name)(), GcLayout::new(v.value_layout).map(|l| l.alloc_layout.size()).unwrap_or(0))
     }
 
     #[inline(always)]
@@ -272,6 +283,9 @@ struct CollectVtable {
     drop_value: unsafe fn(*mut ()),
     /// The layout of the value stored in this `GcPtr`.
     value_layout: Layout,
+    /// Mission 120 (diagnostic): the Rust type name, for the live per-type table.
+    #[cfg(feature = "wiiflash-live-types")]
+    type_name: fn() -> &'static str,
 }
 
 impl CollectVtable {
@@ -288,6 +302,8 @@ impl CollectVtable {
                 ptr::drop_in_place(ptr.cast::<T>());
             },
             value_layout: Layout::new::<T>(),
+            #[cfg(feature = "wiiflash-live-types")]
+            type_name: core::any::type_name::<T>,
         }
     }
 }

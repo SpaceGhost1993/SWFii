@@ -22,7 +22,31 @@ pub trait WiiflashRows {
     /// Writes the next `out.len() / (width * 4)` rows. After the last row the source checks the rest of its data
     /// (as the whole-image decoder reads it to the end) before reporting success.
     fn next_rows(&mut self, out: &mut [u8]) -> Result<(), ()>;
+    /// WiiFlash Mission 139 (F3): writes the next `rows` (1..=4) rows, starting at image row `y0` (a multiple of 4),
+    /// straight into GX RGBA8 tiles (`tiles` = the whole tiled texture; padding texels untouched), exactly the bytes
+    /// `next_rows` + gx `tile_rgba8_band` write, without the RGBA band. None = not supported (use `next_rows`).
+    fn wiiflash_next_rows_tiled(&mut self, _y0: u32, _rows: u32, _tiles: &mut [u8]) -> Option<Result<(), ()>> {
+        None
+    }
+    /// WiiFlash Mission 144 (C19): random access: writes texels `x0 .. x0 + w` of rows `y0 .. y0 + out.len() / (w * 4)`,
+    /// without moving the `next_rows` position. None = not supported (the backend's full-resolution tiles then go stale,
+    /// as before M144).
+    fn wiiflash_rows_at(&self, _x0: u32, _y0: u32, _w: u32, _out: &mut [u8]) -> Option<Result<(), ()>> {
+        None
+    }
+    /// WiiFlash Mission 144 (C19): the pixels written since the texture was last updated, [x0, y0, w, h]; None = unknown
+    /// (the whole image).
+    fn wiiflash_dirty(&self) -> Option<[u32; 4]> {
+        None
+    }
+    /// WiiFlash Mission 151R (B2): Some(R G B A) when every pixel of the image is that value (a never-written
+    /// BitmapData), so a backend may represent it without building any texture from the rows. None = unknown.
+    fn wiiflash_uniform(&self) -> Option<[u8; 4]> {
+        None
+    }
 }
+/// WiiFlash Mission 139 (F3): fused row-to-tile conversion on (m139-fusedtile-off.txt).
+pub static WIIFLASH_M139_FUSED_TILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 use crate::matrix::Matrix;
 
 #[derive(Clone, Debug)]

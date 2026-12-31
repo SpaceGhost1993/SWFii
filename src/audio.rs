@@ -241,7 +241,7 @@ impl AudioBackend for WiiAudioBackend {
 
 // ------------------------------------------------------------------ producer
 /// The current game's mixer (None between games).
-static SLOT: Mutex<Option<AudioMixerProxy>> = Mutex::new(None);
+pub(crate) static SLOT: Mutex<Option<AudioMixerProxy>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -368,7 +368,8 @@ pub fn pump(scratch: &mut [i16; MIX_CHUNK * 2], float: &mut [f32; MIX_CHUNK * 2]
 pub fn spawn_mixer_thread(prio: fn()) -> std::io::Result<std::thread::JoinHandle<()>> {
     RUNNING.store(true, Release);
     STOP.store(false, Release);
-    std::thread::Builder::new().name("audio-mix".into()).stack_size(256 << 10).spawn(move || {
+    // M138 I: 128 KiB (was 256): owner Wii exports 16-19 and every M138 Dolphin run used at most 13 KiB.
+    std::thread::Builder::new().name("audio-mix".into()).stack_size(128 << 10).spawn(move || {
         let _memtag = ruffle_core::memtag::scope(ruffle_core::memtag::AUDIO_MIX);
         crate::m45::register_thread(1); // Mission 46: lets the out-of-memory screen name this thread
         prio();
@@ -384,6 +385,11 @@ pub fn spawn_mixer_thread(prio: fn()) -> std::io::Result<std::thread::JoinHandle
         }
         RUNNING.store(false, Release);
     })
+}
+
+/// Mission 121 (B1): the mixer thread is running (it ends after stop_mixer_thread, within one 4 ms pump).
+pub fn mixer_running() -> bool {
+    RUNNING.load(Acquire)
 }
 
 pub fn stop_mixer_thread() {
@@ -657,7 +663,7 @@ pub fn active_mode() -> MixerMode {
 }
 
 static REQUESTED_MODE: AtomicU32 = AtomicU32::new(MixerMode::Direct as u32);
-static CONFIG_STATUS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static CONFIG_STATUS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn requested_mode() -> MixerMode {
     match REQUESTED_MODE.load(Relaxed) {

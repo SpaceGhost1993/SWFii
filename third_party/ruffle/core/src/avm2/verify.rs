@@ -13,7 +13,7 @@ use crate::string::AvmString;
 
 use gc_arena::{Collect, Gc};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use swf::avm2::read::Reader;
 use swf::avm2::types::{
     Index, MethodFlags as AbcMethodFlags, Multiname as AbcMultiname, Op as AbcOp,
@@ -26,6 +26,10 @@ pub struct VerifiedMethodInfo<'gc> {
     pub parsed_code: Vec<Op<'gc>>,
 
     pub exceptions: Vec<Exception<'gc>>,
+
+    /// WiiFlash Mission 155 (E2): forgets the compiled loops of `parsed_code` when it is freed.
+    #[collect(require_static)]
+    pub m155_owner: crate::avm2::wiiflash_m128_jit::CodeOwner,
 }
 
 #[derive(Collect)]
@@ -39,22 +43,36 @@ pub struct Exception<'gc> {
     pub target_class: Option<Class<'gc>>,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum ByteInfo<'gc> {
-    OpStart(Op<'gc>),
-    OpStartNonJumpable(Op<'gc>),
+// WiiFlash Mission 142 (E2): the verifier's per-byte state as one u32 (was `enum ByteInfo` holding a 16-byte Op):
+// 0 = not yet reached, 1 = inside an op, 2 + 2*k = start of op k (jumpable), 3 + 2*k = start of op k (non-jumpable
+// second half of a split op). Op k lives in the side list `m142_ops`. Same states, same overwrite order as ByteInfo.
+const M142_NOT_REACHED: u32 = 0;
+const M142_CONTINUE: u32 = 1;
+const M142_FIRST_OP: u32 = 2;
 
-    OpContinue,
-
-    NotYetReached,
+#[inline]
+fn m142_tag(idx: usize, jumpable: bool) -> u32 {
+    M142_FIRST_OP + ((idx as u32) << 1) + u32::from(!jumpable)
+}
+#[inline]
+fn m142_op_index(t: u32) -> usize {
+    ((t - M142_FIRST_OP) >> 1) as usize
+}
+#[inline]
+fn m142_is_jumpable_start(t: u32) -> bool {
+    t >= M142_FIRST_OP && (t - M142_FIRST_OP) & 1 == 0
+}
+#[inline]
+fn m142_is_nonjumpable_start(t: u32) -> bool {
+    t >= M142_FIRST_OP && (t - M142_FIRST_OP) & 1 == 1
 }
 
-impl<'gc> ByteInfo<'gc> {
-    fn get_op(self) -> Option<Op<'gc>> {
-        match self {
-            ByteInfo::OpStart(op) | ByteInfo::OpStartNonJumpable(op) => Some(op),
-            _ => None,
-        }
+/// Mission 142 (E2): byte offset -> op index over the strictly increasing op offsets (was a HashMap<usize, usize>).
+struct M142OffsetIndex<'a>(&'a [usize]);
+impl M142OffsetIndex<'_> {
+    #[inline]
+    fn find(&self, byte_offset: usize) -> Option<usize> {
+        self.0.binary_search(&byte_offset).ok()
     }
 }
 
@@ -66,6 +84,18 @@ pub fn verify_method<'gc>(
     let body = method
         .body()
         .expect("Cannot verify non-native method without body!");
+    // WiiFlash Mission 120 (A2): the bytecode may live in the movie's data instead of a copy in the AbcFile
+    let code = match method.translation_unit().wiiflash_code(body) {
+        Some(c) => c,
+        // Mission 156 (E1): no memory to unpack it: one more try after the renderer's reclaim
+        None => {
+            let n = body.code_len as usize + swf::wiiflash_pack::abc::BLOCK;
+            activation.context.renderer.wiiflash_reclaim(n);
+            let Some(c) = method.translation_unit().wiiflash_code(body) else { return Err(m142_refused(activation, n)) };
+            c
+        }
+    };
+    let code: &[u8] = &code;
 
     let param_count = method.method().params.len();
     let max_locals = body.num_locals;
@@ -83,7 +113,7 @@ pub fn verify_method<'gc>(
 
     use swf::extensions::ReadSwfExt;
 
-    if body.code.is_empty() {
+    if code.is_empty() {
         return Err(make_error_1043(activation));
     }
 
@@ -96,17 +126,25 @@ pub fn verify_method<'gc>(
 
     let mut worklist = vec![0];
 
-    let mut byte_info = vec![ByteInfo::NotYetReached; body.code.len()];
+    // WiiFlash Mission 142 (E2): compact byte tags (m142_tag) + the translated ops in `m142_ops`, instead of one
+    // 24-byte ByteInfo per code byte (153,576 B for a 6,399-byte method on the Wii); every buffer reserved fallibly.
+    if code.len() >= (u32::MAX as usize) / 4 {
+        return Err(m142_refused(activation, code.len()));
+    }
+    let mut byte_info: Vec<u32> = Vec::new();
+    m142_reserve(activation, &mut byte_info, code.len())?;
+    byte_info.resize(code.len(), M142_NOT_REACHED);
+    let mut m142_ops: Vec<Op<'gc>> = Vec::new();
     let mut seen_targets = HashSet::new();
 
-    let mut reader = Reader::new(&body.code);
+    let mut reader = Reader::new(code);
     while let Some(i) = worklist.pop() {
-        reader.seek_absolute(&body.code, i as usize);
+        reader.seek_absolute(code, i as usize);
         loop {
-            let previous_position = reader.pos(&body.code);
+            let previous_position = reader.pos(code);
 
             // We've already verified this chunk of code, let's not run the logic again
-            if matches!(byte_info.get(previous_position), Some(ByteInfo::OpStart(_))) {
+            if matches!(byte_info.get(previous_position), Some(&t) if m142_is_jumpable_start(t)) {
                 break;
             }
 
@@ -149,7 +187,7 @@ pub fn verify_method<'gc>(
                 }
             }
 
-            let new_position = reader.pos(&body.code) as i32;
+            let new_position = reader.pos(code) as i32;
 
             let mut check_target = |seen_targets: &HashSet<i32>, offs: i32, is_jump: bool| {
                 let target_position = if is_jump {
@@ -160,24 +198,21 @@ pub fn verify_method<'gc>(
 
                 let lookedup_target_info = byte_info.get(target_position as usize);
 
-                if matches!(
-                    lookedup_target_info,
-                    Some(ByteInfo::OpContinue | ByteInfo::OpStartNonJumpable(_))
-                ) {
+                if matches!(lookedup_target_info, Some(&t) if t == M142_CONTINUE || m142_is_nonjumpable_start(t)) {
                     return Err(make_error_1021(activation));
                 }
 
-                if target_position < 0 || target_position as usize >= body.code.len() {
+                if target_position < 0 || target_position as usize >= code.len() {
                     return Err(make_error_1021(activation));
                 }
 
                 // Ensure backwards jumps to not-yet-jumped-to code target a `Label` op
                 if !seen_targets.contains(&target_position) && offs < 0 {
-                    reader.seek_absolute(&body.code, target_position as usize);
+                    reader.seek_absolute(code, target_position as usize);
                     let read_op = reader.read_op();
 
                     // Seek back to the original position
-                    reader.seek_absolute(&body.code, new_position as usize);
+                    reader.seek_absolute(code, new_position as usize);
 
                     if !matches!(read_op, Ok(AbcOp::Label)) {
                         return Err(make_error_1021(activation));
@@ -253,7 +288,7 @@ pub fn verify_method<'gc>(
             assert!(bytes_read > 0);
 
             for j in 0..bytes_read {
-                byte_info[(previous_position + j) as usize] = ByteInfo::OpContinue;
+                byte_info[(previous_position + j) as usize] = M142_CONTINUE;
             }
 
             let translated_ops = translate_op(
@@ -265,7 +300,8 @@ pub fn verify_method<'gc>(
                 op,
             )?;
 
-            byte_info[previous_position as usize] = ByteInfo::OpStart(translated_ops.0);
+            let idx = m142_push(activation, &mut m142_ops, translated_ops.0)?;
+            byte_info[previous_position as usize] = m142_tag(idx, true);
             if let Some(second_op) = translated_ops.1 {
                 assert!(bytes_read > 1);
 
@@ -274,7 +310,8 @@ pub fn verify_method<'gc>(
                 // simply register a non-jumpable second op at the next byte.
                 // This isn't the best way to do it, but it's simpler than
                 // actually emitting ops and rewriting the jump offsets to match.
-                byte_info[previous_position as usize + 1] = ByteInfo::OpStartNonJumpable(second_op);
+                let idx = m142_push(activation, &mut m142_ops, second_op)?;
+                byte_info[previous_position as usize + 1] = m142_tag(idx, false);
             }
 
             if is_terminator_op {
@@ -283,17 +320,22 @@ pub fn verify_method<'gc>(
         }
     }
 
-    let mut byte_offset_to_idx = HashMap::new();
-    let mut idx_to_byte_offset = Vec::new();
-
-    let mut verified_code = Vec::new();
-    for (i, info) in byte_info.iter().enumerate() {
-        if let Some(op) = info.get_op() {
-            byte_offset_to_idx.insert(i, verified_code.len());
-            verified_code.push(op);
+    // WiiFlash Mission 142 (E2): exact-size fallible buffers; `idx_to_byte_offset` is strictly increasing (built in
+    // byte order), so the old byte_offset_to_idx HashMap is a binary search over it (same answers, no hash table).
+    let n_ops = byte_info.iter().filter(|&&t| t >= M142_FIRST_OP).count();
+    let mut idx_to_byte_offset: Vec<usize> = Vec::new();
+    m142_reserve(activation, &mut idx_to_byte_offset, n_ops)?;
+    let mut verified_code: Vec<Op<'gc>> = Vec::new();
+    m142_reserve(activation, &mut verified_code, n_ops)?;
+    for (i, &t) in byte_info.iter().enumerate() {
+        if t >= M142_FIRST_OP {
+            verified_code.push(m142_ops[m142_op_index(t)]);
             idx_to_byte_offset.push(i);
         }
     }
+    drop(byte_info);
+    drop(m142_ops);
+    let byte_offset_to_idx = M142OffsetIndex(&idx_to_byte_offset);
 
     // Record a target->sources mapping of all jump
     // targets- this will be used in the optimizer.
@@ -391,12 +433,10 @@ pub fn verify_method<'gc>(
 
         let mut offs = 0;
         while from_offset.is_none() {
-            from_offset = byte_offset_to_idx
-                .get(&((exception.from_offset + offs) as usize))
-                .copied();
+            from_offset = byte_offset_to_idx.find((exception.from_offset + offs) as usize);
 
             offs += 1;
-            if (exception.from_offset + offs) as usize >= body.code.len() {
+            if (exception.from_offset + offs) as usize >= code.len() {
                 return Err(make_error_1054(activation));
             }
         }
@@ -406,12 +446,10 @@ pub fn verify_method<'gc>(
 
         let mut offs = 0;
         while to_offset.is_none() {
-            to_offset = byte_offset_to_idx
-                .get(&((exception.to_offset + offs) as usize))
-                .copied();
+            to_offset = byte_offset_to_idx.find((exception.to_offset + offs) as usize);
 
             offs += 1;
-            if (exception.to_offset + offs) as usize >= body.code.len() {
+            if (exception.to_offset + offs) as usize >= code.len() {
                 return Err(make_error_1054(activation));
             }
         }
@@ -423,9 +461,7 @@ pub fn verify_method<'gc>(
             return Err(make_error_1054(activation));
         }
 
-        let maybe_new_target_offset = byte_offset_to_idx
-            .get(&(exception.target_offset as usize))
-            .copied();
+        let maybe_new_target_offset = byte_offset_to_idx.find(exception.target_offset as usize);
 
         // The large "NOTE" comment below is also relevant here
         if let Some(new_target_offset) = maybe_new_target_offset {
@@ -477,9 +513,7 @@ pub fn verify_method<'gc>(
         }
 
         let new_byte_offset = byte_offset as i32 + offset;
-        let new_idx = byte_offset_to_idx
-            .get(&(new_byte_offset as usize))
-            .copied()
+        let new_idx = byte_offset_to_idx.find(new_byte_offset as usize)
             .ok_or_else(|| make_error_1021(activation))?; // See above comment
 
         Ok(new_idx)
@@ -519,7 +553,14 @@ pub fn verify_method<'gc>(
         jump_targets,
     )?;
 
+    // WiiFlash Mission 120 (A1): keep no growth slack (the ops live as long as the method; ~25% of the buffer)
+    if crate::wiiflash_m120::op_shrink() {
+        verified_code.shrink_to_fit();
+        new_exceptions.shrink_to_fit();
+    }
+
     Ok(VerifiedMethodInfo {
+        m155_owner: crate::avm2::wiiflash_m128_jit::CodeOwner(verified_code.as_ptr() as usize),
         parsed_code: verified_code,
         exceptions: new_exceptions,
     })
@@ -1230,4 +1271,51 @@ fn translate_op<'gc>(
     };
 
     Ok((op, None))
+}
+
+/// WiiFlash Mission 142 (E2): reserves room for `n` more elements of a verifier buffer: fallibly, then once more after
+/// the renderer released idle reconstructible textures, then Error #1000 (Flash's catchable out-of-memory error)
+/// instead of the FATAL screen. Never partial: on refusal nothing was verified and nothing is cached.
+#[inline(never)]
+pub(crate) fn m142_reserve<'gc, T>(activation: &mut Activation<'_, 'gc>, v: &mut Vec<T>, n: usize) -> Result<(), Error<'gc>> {
+    if v.try_reserve_exact(n).is_ok() {
+        return Ok(());
+    }
+    m142_reserve_slow(activation, v, n)
+}
+
+#[cold]
+#[inline(never)]
+fn m142_reserve_slow<'gc, T>(activation: &mut Activation<'_, 'gc>, v: &mut Vec<T>, n: usize) -> Result<(), Error<'gc>> {
+    // the whole buffer the refused request asked for (the counter's "largest"), not only the added part
+    let bytes = v.len().saturating_add(n).saturating_mul(std::mem::size_of::<T>());
+    activation.context.renderer.wiiflash_reclaim(bytes);
+    if v.try_reserve_exact(n).is_ok() {
+        crate::wiiflash_m142::VERIFY_RETRY_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+    Err(m142_refused(activation, bytes))
+}
+
+#[cold]
+#[inline(never)]
+fn m142_refused<'gc>(activation: &mut Activation<'_, 'gc>, bytes: usize) -> Error<'gc> {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::wiiflash_m142::VERIFY_REFUSED.fetch_add(1, Relaxed);
+    crate::wiiflash_m142::VERIFY_REFUSED_MAX.fetch_max(bytes.min(u32::MAX as usize) as u32, Relaxed);
+    crate::avm2::error::make_error_1000(activation)
+}
+
+/// WiiFlash Mission 142 (E2): appends a translated op to the side list (fallible doubling growth); returns its index.
+#[inline]
+fn m142_push<'gc>(activation: &mut Activation<'_, 'gc>, ops: &mut Vec<Op<'gc>>, op: Op<'gc>) -> Result<usize, Error<'gc>> {
+    if ops.len() == ops.capacity() {
+        let more = ops.capacity().max(16);
+        // doubling refused (fragmented heap): a quarter step first, before the reclaim + Error #1000 path
+        if ops.try_reserve_exact(more).is_err() {
+            m142_reserve(activation, ops, (more / 4).max(16))?;
+        }
+    }
+    ops.push(op);
+    Ok(ops.len() - 1)
 }

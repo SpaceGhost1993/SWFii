@@ -114,7 +114,13 @@ pub fn decompress_swf<'a, R: Read + 'a>(mut input: R) -> Result<SwfBuf> {
 
     // Flash Player allocates a fixed buffer based on the header length and
     // never accesses data beyond it. Match that behavior by capping reads here.
-    let mut data = Vec::with_capacity(body_len.min(MAX_DATA_CAPACITY) as usize);
+    // WiiFlash Mission 138 (B): the body buffer is reserved fallibly: a SWF too large for the memory left is a load
+    // error (the game list or Loader reports it) instead of ending the program.
+    let mut data = Vec::new();
+    if data.try_reserve_exact(body_len.min(MAX_DATA_CAPACITY) as usize).is_err() {
+        WIIFLASH_M138_BODY_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(Error::invalid_data("Not enough memory to decompress the SWF"));
+    }
     if let Err(e) = decompress_stream
         .take(body_len as u64)
         .read_to_end(&mut data)
@@ -185,10 +191,171 @@ pub fn decompress_swf<'a, R: Read + 'a>(mut input: R) -> Result<SwfBuf> {
     })
 }
 
+/// WiiFlash Mission 149 (A4): `decompress_swf` that builds a SEGMENTED body while it decompresses (see
+/// `wiiflash_seg`): the contiguous body block never exists. Returns the SwfBuf (data = the core) and the segments, or
+/// the contiguous result of `decompress_swf` when segmentation is off or the body is small. A refused block is the same
+/// load error as a refused body buffer (WIIFLASH_M138_BODY_REFUSED).
+pub fn wiiflash_decompress_swf_segmented<'a, R: Read + 'a>(mut input: R) -> Result<(SwfBuf, Option<crate::wiiflash_seg::Segments>)> {
+    use crate::wiiflash_seg as seg;
+    use std::sync::atomic::Ordering::Relaxed;
+    if !seg::ON.load(Relaxed) {
+        return decompress_swf(input).map(|b| (b, None));
+    }
+    let compression = read_compression_type(&mut input)?;
+    let mut raw_header = [0u8; 5];
+    input.read_exact(&mut raw_header)?;
+    let version = raw_header[0];
+    let uncompressed_len = u32::from_le_bytes(*raw_header.split_last_chunk::<4>().unwrap().1);
+    let body_len = uncompressed_len
+        .checked_sub(8)
+        .ok_or_else(|| Error::invalid_data("Malformed SWF length"))?;
+    if (body_len as usize) < seg::MIN_BODY.load(Relaxed) || version == 0 {
+        // small (or invalid: decompress_swf reports it): the contiguous path, given the header bytes back
+        let sig: &[u8; 3] = match compression {
+            Compression::None => b"FWS",
+            Compression::Zlib => b"CWS",
+            Compression::Lzma => b"ZWS",
+        };
+        let mut h = [0u8; 8];
+        h[..3].copy_from_slice(sig);
+        h[3..].copy_from_slice(&raw_header);
+        return decompress_swf(std::io::Read::chain(&h[..], input)).map(|b| (b, None));
+    }
+    let decompress_stream: Box<dyn Read> = match compression {
+        Compression::None => Box::new(input),
+        Compression::Zlib => {
+            if version < 6 {
+                log::warn!("zlib compressed SWF is version {version} but minimum version is 6");
+            }
+            make_zlib_reader(input)?
+        }
+        Compression::Lzma => {
+            if version < 13 {
+                log::warn!("LZMA compressed SWF is version {version} but minimum version is 13");
+            }
+            make_lzma_reader(input, body_len)?
+        }
+    };
+    let body_len = body_len as usize;
+    let mut head = Vec::new();
+    let built = match seg::build(decompress_stream, body_len, &mut head) {
+        Ok(b) => b,
+        Err(seg::BuildError::Memory) => {
+            seg::STATS[3].fetch_add(1, Relaxed);
+            WIIFLASH_M138_BODY_REFUSED.fetch_add(1, Relaxed);
+            return Err(Error::invalid_data("Not enough memory to decompress the SWF"));
+        }
+        Err(seg::BuildError::Io(e)) => return Err(e.into()),
+    };
+    let mut reader = Reader::new(&head, version);
+    let stage_size = reader.read_rectangle()?;
+    let frame_rate = reader.read_fixed8()?;
+    let num_frames = reader.read_u16()?;
+    let header = Header { compression, version, stage_size, frame_rate, num_frames };
+    let data = built.core;
+    let segs = built.segs;
+    let mut reader = Reader::new(&data, version);
+    let mut tag = reader.read_tag();
+    let file_attributes = if let Ok(Tag::FileAttributes(attributes)) = tag {
+        tag = reader.read_tag();
+        attributes
+    } else {
+        FileAttributes::default()
+    };
+    let mut background_color = None;
+    for _ in 0..2 {
+        if let Ok(Tag::SetBackgroundColor(color)) = tag {
+            background_color = Some(color);
+            break;
+        };
+        tag = reader.read_tag();
+    }
+    drop(tag);
+    Ok((
+        SwfBuf {
+            header: HeaderExt { header, file_attributes, background_color, uncompressed_len: uncompressed_len as i32 },
+            data,
+        },
+        Some(segs),
+    ))
+}
+
 #[cfg(feature = "flate2")]
 fn make_zlib_reader<'a, R: Read + 'a>(input: R) -> Result<Box<dyn Read + 'a>> {
+    // WiiFlash Mission 144 (J, PC fault injection e4l: FATAL 43,296 B in InflateState::new_boxed while JFC loaded a
+    // child SWF): the 43 KiB inflate state is reserved fallibly; refused = this movie fails to load (a load error, as
+    // for a damaged file: loadMovie reports it) instead of ending the process. Same stream and Adler-32 check as
+    // flate2's ZlibDecoder (miniz_oxide inflate with DataFormat::Zlib). m144-swfzlib-off.txt = flate2 (M143).
+    if WIIFLASH_M144_SWF_ZLIB.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut state: Vec<miniz_oxide::inflate::stream::InflateState> = Vec::new();
+        if state.try_reserve_exact(1).is_err() {
+            WIIFLASH_M144_SWF_ZLIB_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(Error::invalid_data("Out of memory for the zlib state of a compressed SWF"));
+        }
+        state.push(miniz_oxide::inflate::stream::InflateState::new(miniz_oxide::DataFormat::Zlib));
+        return Ok(Box::new(M144SwfInflate { input, state, done: false, buf: [0; 1024], pos: 0, len: 0, eof: false }));
+    }
     use flate2::read::ZlibDecoder;
     Ok(Box::new(ZlibDecoder::new(input)))
+}
+
+/// WiiFlash Mission 144 (J): compressed SWFs use the fallible zlib state (m144-swfzlib-off.txt = flate2).
+pub static WIIFLASH_M144_SWF_ZLIB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// WiiFlash Mission 144 (J): compressed SWFs whose zlib state was refused for memory (the load failed instead).
+pub static WIIFLASH_M144_SWF_ZLIB_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "flate2")]
+struct M144SwfInflate<R: Read> {
+    input: R,
+    state: Vec<miniz_oxide::inflate::stream::InflateState>,
+    done: bool,
+    buf: [u8; 1024],
+    pos: usize,
+    len: usize,
+    eof: bool,
+}
+
+#[cfg(feature = "flate2")]
+impl<R: Read> Read for M144SwfInflate<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use miniz_oxide::{MZError, MZFlush, MZStatus};
+        use std::io::{Error as IoError, ErrorKind};
+        if out.is_empty() || self.done {
+            return Ok(0);
+        }
+        loop {
+            if self.pos == self.len && !self.eof {
+                self.len = loop {
+                    match self.input.read(&mut self.buf) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                };
+                self.pos = 0;
+                self.eof = self.len == 0;
+            }
+            let inp = &self.buf[self.pos..self.len];
+            let flush = if self.eof { MZFlush::Finish } else { MZFlush::None };
+            let r = miniz_oxide::inflate::stream::inflate(&mut self.state[0], inp, out, flush);
+            self.pos += r.bytes_consumed;
+            match r.status {
+                Ok(MZStatus::StreamEnd) => {
+                    self.done = true;
+                    return Ok(r.bytes_written);
+                }
+                Ok(_) | Err(MZError::Buf) => {
+                    if r.bytes_written > 0 {
+                        return Ok(r.bytes_written);
+                    }
+                    if self.eof || (r.bytes_consumed == 0 && self.pos < self.len) {
+                        return Err(IoError::new(ErrorKind::UnexpectedEof, "zlib stream truncated"));
+                    }
+                }
+                Err(e) => return Err(IoError::new(ErrorKind::InvalidData, format!("zlib error {e:?}"))),
+            }
+        }
+    }
 }
 
 #[cfg(not(feature = "flate2"))]
@@ -226,7 +393,12 @@ fn make_lzma_reader<'a, R: Read + 'a>(
     input.read_exact(&mut [0; 4])?;
 
     // TODO: Switch to lzma-rs streaming API when stable.
-    let mut output = Vec::with_capacity(unpacked_size.min(MAX_DATA_CAPACITY) as usize);
+    // WiiFlash Mission 138 (B): fallible, as in decompress_swf
+    let mut output = Vec::new();
+    if output.try_reserve_exact(unpacked_size.min(MAX_DATA_CAPACITY) as usize).is_err() {
+        WIIFLASH_M138_BODY_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(Error::invalid_data("Not enough memory to decompress the SWF"));
+    }
     lzma_decompress_with_options(
         &mut io::BufReader::new(input),
         &mut output,
@@ -326,6 +498,9 @@ impl<'a, 'b> BitReader<'a, 'b> {
 pub struct Reader<'a> {
     input: &'a [u8],
     version: u8,
+    /// WiiFlash Mission 149 (A): the out-of-line segments of the movie this stream belongs to (decode_tags resolves
+    /// marker tags with them). None = an ordinary contiguous stream.
+    wiiflash_segs: Option<&'a crate::wiiflash_seg::Segments>,
 }
 
 impl<'a> ReadSwfExt<'a> for Reader<'a> {
@@ -351,6 +526,63 @@ pub const M115_COUNT_MIN: usize = 64 << 10;
 /// Shapes read with the counting pass (Measure Gameplay / Record Performance M115 line).
 pub static M115_COUNTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static M62_WORK: std::sync::Mutex<Vec<ShapeRecord>> = std::sync::Mutex::new(Vec::new());
+
+/// WiiFlash Mission 142 (A2): the lazily made lock of the M62 work vector made now (at boot, before any game): see
+/// SWFii src/m142.rs.
+pub fn wiiflash_m142_prewarm() {
+    drop(M62_WORK.lock());
+}
+
+/// WiiFlash Mission 138 (B): SWF bodies that could not be decompressed for lack of memory (load error, not FATAL).
+pub static WIIFLASH_M138_BODY_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// WiiFlash Mission 144 (J): every memory refusal that fails a SWF decompression (zlib state, body buffer): a loader
+/// that sees this count change knows its parse failed for memory only (and may parse the same bytes again later).
+pub fn wiiflash_m144_parse_mem_refusals() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    WIIFLASH_M138_BODY_REFUSED.load(Relaxed).wrapping_add(WIIFLASH_M144_SWF_ZLIB_REFUSED.load(Relaxed))
+}
+/// WiiFlash Mission 138 (B): shape record lists that could not grow (the parse fails with WIIFLASH_M138_NO_MEMORY).
+pub static WIIFLASH_M138_SHAPE_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The message of a parse that failed for lack of memory (callers must not keep its empty result: try again later).
+/// WiiFlash Mission 147 (A3c): the records of one DefineShape, read from its tag bytes on every `for_each` (see
+/// `Reader::wiiflash_read_define_shape_head`).
+#[derive(Clone)]
+pub struct WiiflashShapeCursor<'a> {
+    input: &'a [u8],
+    ctx: ShapeContext,
+}
+
+impl<'a> WiiflashShapeCursor<'a> {
+    /// Calls `f` with each record in order until the end of the records or until `f` returns false.
+    pub fn for_each(&self, mut f: impl FnMut(ShapeRecord) -> bool) -> Result<()> {
+        let mut input = self.input;
+        let mut ctx = self.ctx.clone();
+        let mut bits = BitReader::new(&mut input);
+        while let Some(record) = Reader::read_shape_record(&mut bits, &mut ctx)? {
+            if !f(record) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub const WIIFLASH_M138_NO_MEMORY: &str = "Not enough memory for the shape records";
+
+/// True when `e` is a WIIFLASH_M138_NO_MEMORY parse failure.
+pub fn wiiflash_m138_is_memory(e: &Error) -> bool {
+    matches!(e, Error::InvalidData(m) if m == WIIFLASH_M138_NO_MEMORY)
+}
+
+#[inline]
+fn m138_push(records: &mut Vec<ShapeRecord>, record: ShapeRecord) -> Result<()> {
+    if records.len() == records.capacity() && records.try_reserve(1).is_err() {
+        WIIFLASH_M138_SHAPE_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(Error::invalid_data(WIIFLASH_M138_NO_MEMORY));
+    }
+    records.push(record);
+    Ok(())
+}
 
 /// WiiFlash Mission 96: frees the Mission 62 working list (called when a game is unloaded). The list is otherwise kept
 /// for the whole session, so an allocation made while one game was loaded outlived it (a block above that game's SWF
@@ -381,9 +613,16 @@ fn m62_records(fill: impl FnOnce(&mut Vec<ShapeRecord>) -> Result<()>) -> Result
     let r = fill(work);
     let out = match r {
         Ok(()) => {
-            let mut v = Vec::with_capacity(work.len());
-            v.extend(work.drain(..));
-            Ok(v)
+            // WiiFlash Mission 138 (B): fallible exact copy
+            let mut v = Vec::new();
+            if v.try_reserve_exact(work.len()).is_err() {
+                work.clear();
+                WIIFLASH_M138_SHAPE_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(Error::invalid_data(WIIFLASH_M138_NO_MEMORY))
+            } else {
+                v.extend(work.drain(..));
+                Ok(v)
+            }
         }
         Err(e) => {
             work.clear();
@@ -396,10 +635,26 @@ fn m62_records(fill: impl FnOnce(&mut Vec<ShapeRecord>) -> Result<()>) -> Result
     out
 }
 
+/// WiiFlash Mission 144 (J2): DefineFont2/3 tags whose glyph tables were refused for memory (skipped, logged).
+pub static WIIFLASH_M144_FONT_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 impl<'a> Reader<'a> {
     #[inline]
     pub const fn new(input: &'a [u8], version: u8) -> Self {
-        Self { input, version }
+        Self { input, version, wiiflash_segs: None }
+    }
+
+    /// WiiFlash Mission 149 (A): this reader with the movie's segments (see `wiiflash_seg`).
+    #[inline]
+    pub const fn wiiflash_with_segs(mut self, segs: Option<&'a crate::wiiflash_seg::Segments>) -> Self {
+        self.wiiflash_segs = segs;
+        self
+    }
+
+    /// WiiFlash Mission 149 (A): the movie's segments, when this stream is part of a segmented body.
+    #[inline]
+    pub const fn wiiflash_segs(&self) -> Option<&'a crate::wiiflash_seg::Segments> {
+        self.wiiflash_segs
     }
 
     /// Returns the suggested string encoding for this SWF.
@@ -1050,6 +1305,108 @@ impl<'a> Reader<'a> {
         Ok(FontV1 { id, glyphs })
     }
 
+    /// WiiFlash Mission 132 (C1): DefineFont2/3 with the glyph outlines left unparsed. Returns the font (every glyph
+    /// with empty `shape_records` and no bounds) and, per glyph, the byte offsets within the tag body of its outline
+    /// (the num-bits byte) and of its bounds RECT (`u32::MAX` = none). Everything else is read as by
+    /// `read_define_font_2`.
+    pub fn read_define_font_2_lazy(&mut self, version: u8) -> Result<(Font<'a>, Vec<u32>, Vec<u32>)> {
+        let base = self.get_ref().as_ptr() as usize;
+        let id = self.read_character_id()?;
+        let flags = FontFlag::from_bits_truncate(self.read_u8()?);
+        let language = self.read_language()?;
+        let name = self.read_str_with_len()?;
+        let num_glyphs = self.read_u16()? as usize;
+        // WiiFlash Mission 144 (J2): the three per-glyph tables are reserved fallibly (PC fault injection e4f: a
+        // 54,046-glyph font's 216,184 B offset table was an infallible allocation = FATAL at preload). A refusal is a read
+        // error for this font tag (the definition is skipped and logged; text falls back as for a missing font).
+        let mut glyphs: Vec<Glyph> = Vec::new();
+        let mut shape_off: Vec<u32> = Vec::new();
+        let mut bounds_off: Vec<u32> = Vec::new();
+        if glyphs.try_reserve_exact(num_glyphs).is_err() || shape_off.try_reserve_exact(num_glyphs).is_err()
+            || bounds_off.try_reserve_exact(num_glyphs).is_err()
+        {
+            WIIFLASH_M144_FONT_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(Error::invalid_data("WiiFlash Mission 144: font tables refused for memory"));
+        }
+        glyphs.resize(num_glyphs, Glyph { shape_records: vec![], code: 0, advance: 0, bounds: None });
+        shape_off.resize(num_glyphs, u32::MAX);
+        bounds_off.resize(num_glyphs, u32::MAX);
+        if num_glyphs == 0 {
+            if flags.contains(FontFlag::HAS_WIDE_OFFSETS) {
+                let _ = self.read_u32();
+            } else {
+                let _ = self.read_u16();
+            }
+        } else {
+            let offsets_ref = self.get_ref();
+            let table = offsets_ref.as_ptr() as usize - base;
+            for off in shape_off.iter_mut() {
+                let o = if flags.contains(FontFlag::HAS_WIDE_OFFSETS) { self.read_u32()? } else { self.read_u16()?.into() };
+                *off = (table + o as usize).min(u32::MAX as usize - 1) as u32;
+            }
+            let code_table_offset = if flags.contains(FontFlag::HAS_WIDE_OFFSETS) {
+                self.read_u32()?
+            } else {
+                self.read_u16()?.into()
+            };
+            self.seek_absolute(offsets_ref, code_table_offset as usize);
+            for glyph in &mut glyphs {
+                glyph.code = if flags.contains(FontFlag::HAS_WIDE_CODES) { self.read_u16()? } else { self.read_u8()?.into() };
+            }
+        }
+        let layout = if flags.contains(FontFlag::HAS_LAYOUT) {
+            let ascent = self.read_u16()?;
+            let descent = self.read_u16()?;
+            let leading = self.read_i16()?;
+            for glyph in &mut glyphs {
+                glyph.advance = self.read_u16()?;
+            }
+            if !self.as_slice().is_empty() {
+                for off in bounds_off.iter_mut() {
+                    *off = (self.get_ref().as_ptr() as usize - base) as u32;
+                    self.read_rectangle()?;
+                }
+            }
+            let kerning_records = if !self.as_slice().is_empty() {
+                let num_kerning_records = self.read_u16()? as usize;
+                let mut kerning_records = Vec::new();
+                if kerning_records.try_reserve_exact(num_kerning_records).is_err() {
+                    WIIFLASH_M144_FONT_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(Error::invalid_data("WiiFlash Mission 144: font kerning refused for memory"));
+                }
+                for _ in 0..num_kerning_records {
+                    kerning_records.push(self.read_kerning_record(flags.contains(FontFlag::HAS_WIDE_CODES))?);
+                }
+                kerning_records
+            } else {
+                vec![]
+            };
+            Some(FontLayout { ascent, descent, leading, kerning: kerning_records })
+        } else {
+            None
+        };
+        Ok((Font { version, id, name, language, layout, glyphs, flags }, shape_off, bounds_off))
+    }
+
+    /// WiiFlash Mission 132 (C1): one glyph outline of a DefineFont2/3 tag (num-bits byte, then the shape records), as
+    /// `read_define_font_2` reads it.
+    pub fn read_glyph_shape_records(&mut self) -> Result<Vec<ShapeRecord>> {
+        let num_bits = self.read_u8()?;
+        let mut shape_context = ShapeContext {
+            swf_version: self.version,
+            shape_version: 1,
+            num_fill_bits: num_bits >> 4,
+            num_line_bits: num_bits & 0b1111,
+        };
+        let mut records = Vec::new();
+        let mut bits = self.bits();
+        while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
+            records.push(record);
+        }
+        records.shrink_to_fit();
+        Ok(records)
+    }
+
     pub fn read_define_font_2(&mut self, version: u8) -> Result<Font<'a>> {
         let id = self.read_character_id()?;
         let flags = FontFlag::from_bits_truncate(self.read_u8()?);
@@ -1059,15 +1416,13 @@ impl<'a> Reader<'a> {
         let name = self.read_str_with_len()?;
 
         let num_glyphs = self.read_u16()? as usize;
-        let mut glyphs = vec![
-            Glyph {
-                shape_records: vec![],
-                code: 0,
-                advance: 0,
-                bounds: None,
-            };
-            num_glyphs
-        ];
+        // WiiFlash Mission 144 (J2): fallible glyph table (PC fault injection e4h: 49,152 B, FATAL at preload)
+        let mut glyphs: Vec<Glyph> = Vec::new();
+        if glyphs.try_reserve_exact(num_glyphs).is_err() {
+            WIIFLASH_M144_FONT_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(Error::invalid_data("WiiFlash Mission 144: font glyph table refused for memory"));
+        }
+        glyphs.resize(num_glyphs, Glyph { shape_records: vec![], code: 0, advance: 0, bounds: None });
 
         // SWF19 p. 164 doesn't make it super clear: If there are no glyphs,
         // then the following tables are omitted. But the table offset values
@@ -1151,7 +1506,11 @@ impl<'a> Reader<'a> {
             let kerning_records = if !self.as_slice().is_empty() {
                 let num_kerning_records = self.read_u16()? as usize;
 
-                let mut kerning_records = Vec::with_capacity(num_kerning_records);
+                let mut kerning_records = Vec::new();
+                if kerning_records.try_reserve_exact(num_kerning_records).is_err() {
+                    WIIFLASH_M144_FONT_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(Error::invalid_data("WiiFlash Mission 144: font kerning refused for memory"));
+                }
                 for _ in 0..num_kerning_records {
                     kerning_records
                         .push(self.read_kerning_record(flags.contains(FontFlag::HAS_WIDE_CODES))?);
@@ -1341,7 +1700,7 @@ impl<'a> Reader<'a> {
         };
         let mut start_shape = Vec::new();
         while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-            start_shape.push(record);
+            m138_push(&mut start_shape, record)?;
         }
 
         let mut end_shape = Vec::new();
@@ -1354,7 +1713,7 @@ impl<'a> Reader<'a> {
         };
         let mut bits = self.bits();
         while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-            end_shape.push(record);
+            m138_push(&mut end_shape, record)?;
         }
 
         Ok(DefineMorphShape {
@@ -1569,10 +1928,15 @@ impl<'a> Reader<'a> {
                     n += 1;
                 }
             }
-            let mut records = Vec::with_capacity(n);
+            // WiiFlash Mission 138 (B): fallible
+            let mut records = Vec::new();
+            if records.try_reserve_exact(n).is_err() {
+                WIIFLASH_M138_SHAPE_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(Error::invalid_data(WIIFLASH_M138_NO_MEMORY));
+            }
             let mut bits = self.bits();
             while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-                records.push(record);
+                m138_push(&mut records, record)?;
             }
             M115_COUNTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(Shape { version, id, shape_bounds, edge_bounds, flags, styles, shape: records });
@@ -1581,7 +1945,7 @@ impl<'a> Reader<'a> {
         // WiiFlash Mission 62: exact-size record list (see m62_records).
         let records = m62_records(|records| {
             while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-                records.push(record);
+                m138_push(records, record)?;
             }
             Ok(())
         })?;
@@ -1595,6 +1959,34 @@ impl<'a> Reader<'a> {
             styles,
             shape: records,
         })
+    }
+
+    /// WiiFlash Mission 147 (A3c): the DefineShape header (id, bounds, flags, first styles; `shape` empty) and a cursor
+    /// that reads the records again from the tag, one at a time, whenever asked: no record list (the parsed list of a
+    /// large shape is one contiguous block: FPAW2 shape 1022, 37,027 records = 723 KiB, a physical beta 1.46 FATAL-screen
+    /// "largest live allocation"). Same bytes, same reader: the same records as `read_define_shape`.
+    pub fn wiiflash_read_define_shape_head(&mut self, version: u8) -> Result<(Shape, WiiflashShapeCursor<'a>)> {
+        let id = self.read_u16()?;
+        let shape_bounds = self.read_rectangle()?;
+        let (edge_bounds, flags) = if version >= 4 {
+            (
+                self.read_rectangle()?,
+                ShapeFlag::from_bits_truncate(self.read_u8()?),
+            )
+        } else {
+            (shape_bounds, ShapeFlag::HAS_NON_SCALING_STROKES)
+        };
+        let (styles, num_fill_bits, num_line_bits) = self.read_shape_styles(version)?;
+        let ctx = ShapeContext {
+            swf_version: self.version,
+            shape_version: version,
+            num_fill_bits,
+            num_line_bits,
+        };
+        Ok((
+            Shape { version, id, shape_bounds, edge_bounds, flags, styles, shape: Vec::new() },
+            WiiflashShapeCursor { input: self.input, ctx },
+        ))
     }
 
     pub fn read_define_sound(&mut self) -> Result<Sound<'a>> {
@@ -3135,6 +3527,38 @@ pub mod tests {
         assert_eq!(read(&[0b11_0100_0_0, 0b100010_00]), shape_record);
     }
 
+    /// WiiFlash Mission 132 (C1): the lazy DefineFont2/3 reader + per-glyph parse equal the eager reader exactly.
+    #[test]
+    fn m132_lazy_font_equals_eager() {
+        let files = [
+            ("tests/swfs/DefineFont2-CS6.swf", TagCode::DefineFont2, 2),
+            ("tests/swfs/DefineFont3-CS6.swf", TagCode::DefineFont3, 3),
+            ("tests/swfs/DefineFont3-DeviceText.swf", TagCode::DefineFont3, 3),
+        ];
+        let mut glyphs_checked = 0;
+        for (path, code, ver) in files {
+            let swf_version = read_from_file(path).header.version();
+            let tag = read_tag_bytes_from_file(path, code);
+            let mut r = Reader::new(&tag[..], swf_version);
+            let (_, len) = r.read_tag_code_and_length().unwrap();
+            let body = &r.get_ref()[..len];
+            let eager = Reader::new(body, swf_version).read_define_font_2(ver).unwrap();
+            let (lazy, shape_off, bounds_off) = Reader::new(body, swf_version).read_define_font_2_lazy(ver).unwrap();
+            assert_eq!((lazy.id, lazy.flags, &lazy.name, &lazy.layout, lazy.glyphs.len()),
+                (eager.id, eager.flags, &eager.name, &eager.layout, eager.glyphs.len()), "{path}");
+            for (i, g) in eager.glyphs.iter().enumerate() {
+                assert_eq!((lazy.glyphs[i].code, lazy.glyphs[i].advance), (g.code, g.advance), "{path} glyph {i}");
+                let recs = Reader::new(&body[shape_off[i] as usize..], swf_version).read_glyph_shape_records().unwrap();
+                assert_eq!(recs, g.shape_records, "{path} glyph {i} outline");
+                let b = (bounds_off[i] != u32::MAX)
+                    .then(|| Reader::new(&body[bounds_off[i] as usize..], swf_version).read_rectangle().unwrap());
+                assert_eq!(b, g.bounds, "{path} glyph {i} bounds");
+                glyphs_checked += 1;
+            }
+        }
+        assert!(glyphs_checked > 0);
+    }
+
     #[test]
     fn read_tags() {
         for (swf_version, expected_tag, tag_bytes) in test_data::tag_tests() {
@@ -3268,5 +3692,35 @@ mod m62_tests {
         }
         println!("m62: {files} SWF files, {shapes} DefineShape tags ({records} records) identical with the M62 list on and off");
         assert!(shapes > 0);
+    }
+}
+
+/// WiiFlash Mission 144 (J): the fallible SWF zlib reader decodes exactly like flate2 (also in small reads, and a
+/// truncated stream is an error, not silent data).
+#[cfg(all(test, feature = "flate2"))]
+mod wiiflash_m144_zlib_tests {
+    use super::*;
+    use std::io::Write;
+    #[test]
+    fn m144_swf_zlib_same_bytes_as_flate2() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| ((i * 2654435761u32) >> 13) as u8 & if i % 7 == 0 { 0xff } else { 0x0f }).collect();
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(&data).unwrap();
+        let z = e.finish().unwrap();
+        for chunk in [1usize, 7, 4096, 1 << 20] {
+            WIIFLASH_M144_SWF_ZLIB.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut r = make_zlib_reader(&z[..]).ok().unwrap();
+            let mut got = Vec::new();
+            let mut b = vec![0u8; chunk];
+            loop {
+                let n = r.read(&mut b).unwrap();
+                if n == 0 { break; }
+                got.extend_from_slice(&b[..n]);
+            }
+            assert_eq!(got, data, "chunk {chunk}");
+        }
+        let mut r = make_zlib_reader(&z[..z.len() / 2]).ok().unwrap();
+        let mut sink = Vec::new();
+        assert!(r.read_to_end(&mut sink).is_err());
     }
 }

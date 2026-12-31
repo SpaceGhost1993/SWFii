@@ -341,6 +341,27 @@ impl<'gc> Context3DObject<'gc> {
         });
     }
 
+    /// WiiFlash Mission 155.2 (G): `copy_bitmapdata_to_texture`; when the texture's memory was refused, the renderer
+    /// releases textures that are not in use and the copy is made once more. Before, the texture stayed transparent for
+    /// the rest of the game (Run 3's grey tiles, PC with refused blocks): games upload a texture only once.
+    pub(crate) fn m1552_upload(
+        self,
+        renderer: &mut dyn ruffle_render::backend::RenderBackend,
+        source: &BitmapRawData<'gc>,
+        dest: Rc<dyn Texture>,
+        layer: u32,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.copy_bitmapdata_to_texture(source, dest.clone(), layer);
+        if layer != 0 || !crate::wiiflash_m1552::ON.load(Relaxed) || !self.with_context_3d(|c| c.wiiflash_texture_refused(&dest)) {
+            return;
+        }
+        renderer.wiiflash_reclaim((dest.width() as usize * dest.height() as usize * 4).max(64 * 1024));
+        self.copy_bitmapdata_to_texture(source, dest.clone(), layer);
+        let still = self.with_context_3d(|c| c.wiiflash_texture_refused(&dest));
+        crate::wiiflash_m1552::TEX_RETRY[still as usize].fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn copy_bitmapdata_to_texture(
         self,
         source: &BitmapRawData<'gc>,
@@ -363,6 +384,13 @@ impl<'gc> Context3DObject<'gc> {
             dest.height()
         );
 
+        // WiiFlash Mission 155.2 (H): the whole-image block refused: the texture is made from rows (PC, every request
+        // above 15 KiB refused: Run 3's 512 x 256 upload was the next FATAL after the sort)
+        if layer == 0
+            && let Some(true) = source.m1552_rows_if_refused(|rows| self.with_context_3d(|ctx| ctx.wiiflash_copy_rows_to_texture(rows, dest.clone())))
+        {
+            return;
+        }
         // WiiFlash Mission 118: a library image that was never written is decoded for this copy only (not kept)
         source.m118_with_rgba(|rgba| {
             self.with_context_3d(|ctx| {

@@ -78,7 +78,13 @@ impl<'gc> EventObject<'gc> {
         let class = context.avm2.classes().event;
         let base = ScriptObjectData::new(class);
 
-        let event_type = AvmString::new_utf8(context.gc(), event_type);
+        // WiiFlash Mission 130 (D7): interned (no new string per event)
+        let event_type: AvmString<'gc> = if event_type.is_ascii() {
+            let w = crate::string::WStr::from_units(event_type.as_bytes());
+            context.strings.intern_wstr(w).into()
+        } else {
+            AvmString::new_utf8(context.gc(), event_type)
+        };
 
         let mut event = Event::new(event_type);
         event.set_bubbles(bubbles);

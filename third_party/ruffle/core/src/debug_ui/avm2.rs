@@ -267,7 +267,7 @@ impl Avm2ObjectWindow {
             .vtable()
             .resolved_traits()
             .iter()
-            .map(|(name, ns, prop)| (name.as_wstr().to_utf8_lossy(), ns, *prop))
+            .map(|(name, ns, prop)| (name.as_wstr().to_utf8_lossy(), ns, prop))
             .collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 

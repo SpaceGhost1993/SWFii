@@ -364,11 +364,8 @@ pub fn set_program_constants_from_matrix<'gc>(
             matrix.transpose_in_place();
         }
 
-        let matrix_raw_data = matrix
-            .raw_data
-            .iter()
-            .map(|&val| val.to_le_bytes())
-            .collect::<Vec<[u8; 4]>>();
+        // WiiFlash Mission 130 (D2): a fixed array (the matrix has 16 floats), no heap list
+        let matrix_raw_data: [[u8; 4]; 16] = matrix.raw_data.map(|val| val.to_le_bytes());
 
         context.set_program_constants(program_type, first_register, &matrix_raw_data);
     }
@@ -407,13 +404,28 @@ pub fn set_program_constants_from_vector<'gc>(
             vector.length()
         };
 
-        let raw_data = vector
-            .iter()
-            .map(|val| (val.as_f64() as f32).to_le_bytes())
-            .take(to_take)
-            .collect::<Vec<[u8; 4]>>();
+        // WiiFlash Mission 130 (D2): up to 128 registers (every AGAL constant bank) in a stack buffer, longer lists
+        // on the heap as before; the same values in the same order either way
+        const M130_STACK: usize = 512;
+        let mut stack_buf = [[0u8; 4]; M130_STACK];
+        let heap_buf: Vec<[u8; 4]>;
+        let raw_data: &[[u8; 4]] = if to_take.min(vector.length()) <= M130_STACK {
+            let mut n = 0;
+            for val in vector.iter().take(to_take) {
+                stack_buf[n] = (val.as_f64() as f32).to_le_bytes();
+                n += 1;
+            }
+            &stack_buf[..n]
+        } else {
+            heap_buf = vector
+                .iter()
+                .map(|val| (val.as_f64() as f32).to_le_bytes())
+                .take(to_take)
+                .collect::<Vec<[u8; 4]>>();
+            &heap_buf
+        };
 
-        context.set_program_constants(program_type, first_register, &raw_data);
+        context.set_program_constants(program_type, first_register, raw_data);
     }
     Ok(Value::Undefined)
 }

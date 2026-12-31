@@ -34,6 +34,12 @@ static BUF: Mutex<String> = Mutex::new(String::new());
 static SEED: AtomicU32 = AtomicU32::new(0);
 static HAS_SEED: AtomicBool = AtomicBool::new(false);
 static CAPS: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::new());
+
+/// WiiFlash Mission 142 (A2): see crate::wiiflash_m142::prewarm.
+pub fn m142_prewarm() {
+    drop(BUF.lock());
+    drop(CAPS.lock());
+}
 static REPLAY: AtomicBool = AtomicBool::new(false);
 /// last mouse-in-stage state written (2 = none yet)
 static LAST_I: AtomicU8 = AtomicU8::new(2);

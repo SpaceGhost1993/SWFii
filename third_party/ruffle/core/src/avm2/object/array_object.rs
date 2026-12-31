@@ -115,6 +115,14 @@ impl<'gc> ArrayObject<'gc> {
             .set(index, value);
     }
 
+    /// Mission 155.2 (H): `set_element` whose growth is fallible.
+    pub fn m1552_set_element(self, activation: &mut Activation<'_, 'gc>, index: usize, value: Value<'gc>) -> Result<(), Error<'gc>> {
+        let mut a = self.storage_mut(activation.gc());
+        a.m1552_room_for(index, activation)?;
+        a.set(index, value);
+        Ok(())
+    }
+
     pub fn storage(self) -> Ref<'gc, ArrayStorage<'gc>> {
         Gc::as_ref(self.0).array.borrow()
     }
@@ -156,9 +164,7 @@ impl<'gc> TObject<'gc> for ArrayObject<'gc> {
         index: ArrayIndex,
         value: Value<'gc>,
     ) -> Option<Result<(), Error<'gc>>> {
-        self.set_element(activation.gc(), index, value);
-
-        Some(Ok(()))
+        Some(self.m1552_set_element(activation, index.as_usize(), value))
     }
 
     fn set_property_local(
@@ -167,15 +173,11 @@ impl<'gc> TObject<'gc> for ArrayObject<'gc> {
         value: Value<'gc>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<(), Error<'gc>> {
-        let mc = activation.gc();
-
         if name.valid_dynamic_name()
             && let Some(name) = name.local_name()
             && let Some(index) = ArrayIndex::from_wstr(&name)
         {
-            self.set_element(mc, index, value);
-
-            return Ok(());
+            return self.m1552_set_element(activation, index.as_usize(), value);
         }
 
         self.base().set_property_local(name, value, activation)
@@ -270,5 +272,33 @@ impl<'gc> TObject<'gc> for ArrayObject<'gc> {
             .map(|index| index.as_usize() < self.0.array.borrow().length())
             .unwrap_or(false)
             || self.base().property_is_enumerable(name)
+    }
+}
+
+/// Mission 130 (A1, diagnostic census): dense/sparse storage and element tags of one Array (reads only).
+#[cfg(feature = "wiiflash_census")]
+pub(super) unsafe fn m130_visit<'gc>(ptr: *const (), c: &mut crate::wiiflash_m130_census::Census<'gc>) {
+    let d = unsafe { &*(ptr as *const ArrayObjectData<'gc>) };
+    let Ok(a) = d.array.try_borrow() else { return };
+    c.arrays += 1;
+    match &*a {
+        ArrayStorage::Dense { storage, .. } => {
+            c.array_dense += 1;
+            c.array_dense_len += storage.len() as u64;
+            c.array_dense_cap += storage.capacity() as u64;
+            for v in storage.iter() {
+                match v {
+                    Some(v) => c.array_tags.add(v),
+                    None => c.array_holes += 1,
+                }
+            }
+        }
+        ArrayStorage::Sparse { storage, length } => {
+            c.array_sparse_len += *length as u64;
+            c.array_sparse_entries += storage.len() as u64;
+            for v in storage.values() {
+                c.array_tags.add(v);
+            }
+        }
     }
 }

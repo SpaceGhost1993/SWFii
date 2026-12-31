@@ -182,6 +182,40 @@ pub struct Scratch {
     pub edges: Vec<Edges>,
 }
 
+/// Mission 156 (A1): empties `v` and makes room for `n` values, or says no (never fatal). Asks for exactly `n`, and gives
+/// the old block back first: a grown list never holds two blocks at once.
+pub fn room<T>(v: &mut Vec<T>, n: usize) -> bool {
+    v.clear();
+    if v.capacity() >= n {
+        return true;
+    }
+    *v = Vec::new();
+    let ok = !refuse_now(n * std::mem::size_of::<T>()) && v.try_reserve_exact(n).is_ok();
+    if !ok {
+        refused();
+    }
+    ok
+}
+/// Work lists of the glyph builder that were refused (the glyph was still drawn, see coverage_image_m113).
+pub static REFUSED: AtomicU32 = AtomicU32::new(0);
+#[cold]
+pub fn refused() {
+    REFUSED.fetch_add(1, Relaxed);
+}
+/// Unit tests: requests of at least this many bytes are refused (0 = none).
+#[cfg(test)]
+pub static TEST_REFUSE: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+fn refuse_now(b: usize) -> bool {
+    let l = TEST_REFUSE.load(Relaxed);
+    l != 0 && b >= l as usize
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn refuse_now(_b: usize) -> bool {
+    false
+}
+
 /// Largest triangle count whose exact-path edges are cached (see Scratch::edges).
 pub const EDGE_CACHE_TRIS: usize = 1024;
 

@@ -157,6 +157,7 @@ pub fn init<'gc>(
 
     new_bitmap_data.init_object2(activation.gc(), bitmap_data_obj);
     bitmap_data_obj.init_bitmap_data(activation.gc(), new_bitmap_data);
+    activation.context.library.wiiflash_m128_add(new_bitmap_data); // Mission 128 (J)
 
     Ok(Value::Undefined)
 }
@@ -296,15 +297,17 @@ pub fn copy_pixels<'gc>(
                     alpha_point,
                     merge_alpha,
                 );
-            } else {
-                operations::copy_pixels(
-                    activation.context,
-                    bitmap_data,
-                    src_bitmap,
-                    (src_min_x, src_min_y, src_width, src_height),
-                    (dest_x, dest_y),
-                    merge_alpha,
-                );
+            } else if !operations::copy_pixels(
+                activation.context,
+                bitmap_data,
+                src_bitmap,
+                (src_min_x, src_min_y, src_width, src_height),
+                (dest_x, dest_y),
+                merge_alpha,
+            ) && crate::wiiflash_m139::A_ON.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                // Mission 139 (B2): not done for want of memory: Flash's catchable out-of-memory error
+                return Err(crate::avm2::error::make_error_1000(activation));
             }
         }
     }
@@ -383,13 +386,19 @@ pub fn get_vector<'gc>(
         let rectangle = args.get_object(activation, 0, "rect")?;
         let (x, y, width, height) = get_rectangle_x_y_width_height(activation, rectangle)?;
 
-        let pixels = operations::get_vector(
+        // WiiFlash Mission 155.2 (H): the list (one element per pixel, one block) is requested fallibly
+        let mut region = ruffle_render::bitmap::PixelRegion::for_region_i32(x, y, width, height);
+        region.clamp(bitmap_data.width(), bitmap_data.height());
+        let mut pixels = Vec::new();
+        crate::avm2::vector::m1552_room(activation, &mut pixels, region.width() as usize * region.height() as usize)?;
+        operations::get_vector(
             bitmap_data,
             activation.context.renderer,
             x,
             y,
             width,
             height,
+            &mut pixels,
         );
 
         let value_type = activation.avm2().class_defs().uint;
@@ -992,6 +1001,10 @@ pub fn draw<'gc>(
             Err(BitmapDataDrawError::Unimplemented) => {
                 return Err("Render backend does not support BitmapData.draw".into());
             }
+            // WiiFlash Mission 139 (A): not done for want of memory (target unchanged): Flash's Error #1000
+            Err(BitmapDataDrawError::OutOfMemory) => {
+                return Err(crate::avm2::error::make_error_1000(activation));
+            }
         };
     }
     Ok(Value::Undefined)
@@ -1067,6 +1080,10 @@ pub fn draw_with_quality<'gc>(
             Ok(()) => {}
             Err(BitmapDataDrawError::Unimplemented) => {
                 return Err("Render backend does not support BitmapData.draw".into());
+            }
+            // WiiFlash Mission 139 (A): not done for want of memory (target unchanged): Flash's Error #1000
+            Err(BitmapDataDrawError::OutOfMemory) => {
+                return Err(crate::avm2::error::make_error_1000(activation));
             }
         };
     }
@@ -1207,7 +1224,8 @@ pub fn apply_filter<'gc>(
                 .coerce_to_i32(activation)?,
         );
 
-        operations::apply_filter(
+        // WiiFlash Mission 139 (A): not done for want of memory (target unchanged): Flash's Error #1000
+        if let Err(BitmapDataDrawError::OutOfMemory) = operations::apply_filter(
             activation.context,
             dest_bitmap,
             source_bitmap,
@@ -1215,7 +1233,9 @@ pub fn apply_filter<'gc>(
             source_size,
             dest_point,
             filter,
-        );
+        ) {
+            return Err(crate::avm2::error::make_error_1000(activation));
+        }
     }
     Ok(Value::Undefined)
 }
@@ -1493,16 +1513,18 @@ pub fn compare<'gc>(
         return Ok(DIFFERENT_HEIGHTS.into());
     }
 
-    match operations::compare(
+    // WiiFlash Mission 149 (I3): not enough memory for a large result = MemoryError (Flash's out-of-memory error)
+    match operations::wiiflash_m149_compare(
         activation.context.gc_context,
         activation.context.renderer,
         this_bitmap_data,
         other_bitmap_data,
     ) {
-        Some(bitmap_data) => {
+        Ok(Some(bitmap_data)) => {
             Ok(BitmapDataObject::from_bitmap_data(activation.context, bitmap_data).into())
         }
-        None => Ok(EQUIVALENT.into()),
+        Ok(None) => Ok(EQUIVALENT.into()),
+        Err(()) => Err(crate::avm2::error::make_error_1000(activation)),
     }
 }
 

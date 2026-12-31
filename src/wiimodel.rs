@@ -243,7 +243,8 @@ pub fn install_region() {
 
 #[inline]
 fn in_harness() -> bool {
-    crate::m102_in_harness()
+    // Mission 155.2: nor the PC stand-in for the GPU's own memory (EFB, depth), which no console heap holds
+    crate::m102_in_harness() || wiiflash_gx::soft::PC_DEVICE.load(Relaxed) != 0
 }
 
 /// True if `p` came from the model's arenas (region blocks are filtered out before this is asked).
@@ -277,7 +278,16 @@ fn note_refusal(size: usize) {
         size, fp >> 10, IN_USE.load(Relaxed) >> 10, big >> 10, nfree, top >> 10, m1 >> 10, m2 >> 10, HI2.load(Relaxed) >> 10,
         if IN_MEM2.load(Relaxed) { "MEM2" } else { "MEM1" }));
     let _ = std::io::Write::write_all(&mut std::io::stderr(), &b.0[..b.1]);
+    // Mission 151R (PC model only, diagnostic): WIIFLASH_M151R_BT_KIB=<n> prints who asked, for refusals >= n KiB
+    // (the backtrace's own memory comes from the host allocator, outside the model)
+    let min = BT_MIN.load(Relaxed);
+    if min != 0 && size >= min && !in_harness() {
+        crate::m151r_host_scope(|| eprintln!("M151R refusal backtrace ({size} B):\n{}", std::backtrace::Backtrace::force_capture()));
+    }
 }
+
+/// Mission 151R: the WIIFLASH_M151R_BT_KIB threshold in bytes (0 = off).
+pub static BT_MIN: AtomicUsize = AtomicUsize::new(0);
 
 /// newlib malloc / memalign.
 /// # Safety
@@ -423,4 +433,145 @@ pub fn map_line() -> String {
     out += &format!(" then {} used chunks {} KiB | top {} KiB @{} | MEM1 brk +{} KiB, MEM2 brk +{} KiB", run_used.0, run_used.1 >> 10,
                     last.1 >> 10, at(last.0), BRK1.load(Relaxed) >> 10, BRK2.load(Relaxed) >> 10);
     out
+}
+
+/// Mission 140 (A1): ownership census after an unload (PC, diagnostics only). Lists the in-use chunks that lie after
+/// the first free piece of >= 256 KiB (the ones that split the heap or pin its top), tells pool pages (M124, with the
+/// session generation of the page and sample live blocks) from other chunks, and shows the first bytes of each, so the
+/// owner of a surviving allocation can be identified. Also a per-generation summary of all live pool pages.
+pub fn census_line() -> String {
+    if !ON.load(Relaxed) {
+        return String::new();
+    }
+    const HDR: usize = 2 * std::mem::size_of::<usize>();
+    let mut v = [(0usize, 0usize); 512];
+    let mut n = 0usize;
+    let mut seen_big = false;
+    let mut last_used = (0usize, 0usize);
+    with_heap(|h| h.m115_each(&mut |a, sz, used| {
+        if !used && sz >= 256 << 10 {
+            seen_big = true;
+        }
+        if used {
+            last_used = (a, sz);
+            if seen_big && n < v.len() {
+                v[n] = (a, sz);
+                n += 1;
+            }
+        }
+    }));
+    let mut pages = vec![crate::m124pool::CensusPage::default(); 2048];
+    let np = crate::m124pool::census(&mut pages);
+    pages.truncate(np);
+    let (b1, s1, b2) = (BASE1.load(Relaxed), SIZE1.load(Relaxed), BASE2.load(Relaxed));
+    let at = |a: usize| if a < b1 + s1 { format!("MEM1+{}", (a - b1) >> 10) } else { format!("MEM2+{}", (a - b2) >> 10) };
+    let show = |p: usize, len: usize| -> String {
+        // SAFETY: a live chunk/block of the model heap (single-threaded at unload; diagnostics only)
+        let b = unsafe { std::slice::from_raw_parts(p as *const u8, len) };
+        let asc: String = b.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' }).collect();
+        let hex: String = b.iter().take(16).map(|c| format!("{c:02x}")).collect();
+        format!("{hex} |{asc}|")
+    };
+    let mut gens = std::collections::BTreeMap::<u16, (usize, usize)>::new();
+    for p in pages.iter().filter(|p| p.live != 0) {
+        let e = gens.entry(p.sgen).or_default();
+        e.0 += 1;
+        e.1 += p.live as usize;
+    }
+    let mut out = format!("M140 census: {} isolated used chunks after the first free piece >= 256 KiB ({} KiB); last used chunk @{} KiB {} B | live pool pages by generation (pages/blocks):",
+                          n, v[..n].iter().map(|x| x.1).sum::<usize>() >> 10, at(last_used.0), last_used.1);
+    for (g, (pg, bl)) in &gens {
+        out += &format!(" g{g} {pg}/{bl}");
+    }
+    // Mission 144 (A2/A4): EVERY live pool page with its samples and recorded sites (WIIFLASH_M144_CENSUS_ALL), wherever
+    // it lies: on the PC model the survivors sit below the first big free piece (not isolated), on the Wii they pinned
+    // MEM2 (Dolphin w4); the owner is the same allocation site either way.
+    if std::env::var_os("WIIFLASH_M144_CENSUS_ALL").is_some() {
+        for p in pages.iter().filter(|p| p.live != 0).take(64) {
+            out += &format!("\n  all: pool page @{} block {} live {} gen {}:", at(p.start), p.block, p.live, p.sgen);
+            for k in 0..p.nsamp as usize {
+                out += &format!("\n      {}", show(p.start + p.samples[k] as usize, (p.block as usize).min(32)));
+                if let Some(s) = crate::m140::bt::site(p.start + p.samples[k] as usize) {
+                    out += &format!("\n        site: {s}");
+                }
+            }
+        }
+    }
+    for &(a, sz) in &v[..n.min(80)] {
+        let mem = a + HDR;
+        if let Some(p) = pages.iter().find(|p| p.start == mem) {
+            out += &format!("\n  @{} KiB {} B = pool page block {} live {} gen {}{}:", at(a), sz, p.block, p.live, p.sgen, if p.live == 0 { " (EMPTY: kept spare)" } else { "" });
+            for k in 0..p.nsamp as usize {
+                out += &format!("\n      {}", show(p.start + p.samples[k] as usize, (p.block as usize).min(32)));
+                if let Some(s) = crate::m140::bt::site(p.start + p.samples[k] as usize) {
+                    out += &format!("\n        site: {s}");
+                }
+            }
+        } else {
+            out += &format!("\n  @{} KiB {} B: {}", at(a), sz, show(mem, (sz - HDR).min(32)));
+            if let Some(s) = crate::m140::bt::site(mem) {
+                out += &format!("\n      site: {s}");
+            }
+        }
+    }
+    out
+}
+
+
+/// Mission 151R (D1, PC model fixture, development only): shape the modelled Wii heap like the physical FPAW2 evidence
+/// (beta 1.49: 9,026 KiB free, largest 1,134 KiB): fill the whole model (heap + unused arenas) with `largest_kib`
+/// blocks, each followed by a 64-byte pin, then smaller blocks until nothing fits, then free about `free_kib /
+/// largest_kib` of the big blocks spread over the heap. The pins keep every hole separate, so afterwards the total free
+/// is ~free_kib and no free chunk is larger than ~largest_kib. The pins and remaining blocks stay allocated for the run.
+pub fn m151r_fragment(free_kib: usize, largest_kib: usize) -> String {
+    if !ON.load(Relaxed) || in_harness() {
+        return "M151R frag: model off".into();
+    }
+    let big = Layout::from_size_align(largest_kib.max(1) << 10, 8).unwrap();
+    let pin = Layout::from_size_align(64, 8).unwrap();
+    let mut bigs: Vec<*mut u8> = crate::m151r_host_scope(|| Vec::with_capacity(4096));
+    let mut n_small = 0usize;
+    let quiet = BT_MIN.swap(0, Relaxed);
+    loop {
+        let b = unsafe { alloc(big, false) };
+        if b.is_null() {
+            break;
+        }
+        if bigs.len() == bigs.capacity() {
+            unsafe { dealloc(b, big) };
+            break;
+        }
+        bigs.push(b);
+        if unsafe { alloc(pin, false) }.is_null() {
+            break;
+        }
+    }
+    // fill what is left (smaller holes, top, arenas) so the planned holes are the only free space
+    let mut sz = big.size() / 2;
+    while sz >= 32 {
+        let l = Layout::from_size_align(sz, 8).unwrap();
+        while !unsafe { alloc(l, false) }.is_null() {
+            n_small += 1;
+        }
+        sz /= 2;
+    }
+    let want = (free_kib + largest_kib / 2) / largest_kib.max(1);
+    let k = want.min(bigs.len());
+    let mut freed = 0;
+    if k > 0 {
+        let step = bigs.len() as f64 / k as f64;
+        for j in 0..k {
+            let i = ((j as f64 + 0.5) * step) as usize;
+            unsafe { dealloc(bigs[i.min(bigs.len() - 1)], big) };
+            freed += 1;
+        }
+    }
+    BT_MIN.store(quiet, Relaxed);
+    let (lf, nfree, _) = with_heap(|h| h.m115_walk());
+    let (m2, m1) = arena_left();
+    let r = format!(
+        "M151R frag: {} big blocks of {} KiB (+pins), {} filler blocks, freed {} big; now free inside heap {} KiB, largest free chunk {} KiB ({} pieces), MEM1 left {} KiB, MEM2 left {} KiB",
+        bigs.len(), largest_kib, n_small, freed, newlib_free() >> 10, lf >> 10, nfree, m1 >> 10, m2 >> 10);
+    crate::m151r_host_scope(|| drop(bigs));
+    r
 }

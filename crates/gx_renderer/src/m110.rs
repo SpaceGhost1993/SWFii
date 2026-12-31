@@ -48,6 +48,11 @@ struct Sets {
 static SETS: Mutex<Sets> = Mutex::new(Sets { cur: Vec::new(), inflight: Vec::new() });
 
 #[inline]
+/// Mission 142 (A2): see backend::m142_prewarm.
+pub fn m142_prewarm() {
+    drop(SETS.lock());
+}
+
 pub fn checking() -> bool {
     CHECK.load(Relaxed)
 }
@@ -160,6 +165,6 @@ pub enum SimCmd {
     S3dEnd,
 }
 pub enum SimVerts {
-    Indexed { ptr: *const u8, len: usize, count: usize, idx: Vec<u16> },
+    Indexed { ptr: *const u8, len: usize, count: usize, idx: Vec<u16>, uni: Option<[u8; 4]> },
     Direct(Vec<crate::device::GxVertex>),
 }

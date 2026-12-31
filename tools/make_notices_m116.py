@@ -29,8 +29,13 @@ FEATURES = ('offscreen-fast,bitmap-backing,borrowed-indices,button-atoms,lazy-cl
 MODIFIED = {
     'symphonia-core': 'MODIFIED by the SWFii project (Mission 102). MPL-2.0: the complete modified source is in '
                       'symphonia-core-m102-source.zip in this LICENSES folder.',
-    'gc-arena': 'Modified by the SWFii project (memory accounting).',
-    'jpeg-decoder': 'Modified by the SWFii project (Mission 47: no worker threads).',
+    'gc-arena': 'Modified by the SWFii project (memory accounting and collection order).',
+    'jpeg-decoder': 'Modified by the SWFii project (Mission 47: no worker threads; Missions 49, 122, 133, 138, 142: RGBX '
+                    'output, coefficient release, decoding by rows, component planes, buffer reuse, streamed baseline decoding). '
+                    'The modified source is in the SWFii source repository (third_party/jpeg-decoder).',
+    'lyon_tessellation': 'MODIFIED by the SWFii project (Mission 142: a refused event-queue allocation ends the '
+                         'tessellation with an error instead of stopping the program). The modified source with its '
+                         'CHANGES.txt is in lyon_tessellation-m142-source.zip in this LICENSES folder.',
     'libc': 'Modified by the SWFii project (Wii/newlib platform definitions).',
     'regress': 'Modified by the SWFii project (Mission 118: big-endian fix in the character-class search).',
 }
@@ -46,7 +51,7 @@ def unit_graph(variant):
     env.update(CARGO_TARGET_DIR=str(HERE / ('target-' + variant if variant else 'target')), DEVKITPRO=dkp,
                DEVKITPPC=dkp + '/devkitPPC',
                __CARGO_TESTS_ONLY_SRC_ROOT=str(STD_ROOT), RUSTFLAGS='--cfg getrandom_backend="unsupported" ' + buildenv.remap_flags(TC))
-    if variant == 'tester':
+    if variant in ('tester', 'public'):
         env['WIIFLASH_TESTER'] = '1'
     cmd = [buildenv.cargo(TC), '-Zbuild-std=std,panic_abort', '-Zunstable-options', '-Zjson-target-spec',
            'build', '--release', '--target', str(HERE / 'wii.json'), *buildenv.cargo_config_args(),

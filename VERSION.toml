@@ -5,13 +5,13 @@
 # [dev] = the standard build (app folder SWFii-avm1-mNN); [release] = WIIFLASH_VARIANT=tester (app folder SWFii).
 
 [dev]
-build_id = "SWFii v1.18 (Mission 118, 1.18-avm1)"
-title = "SWFii v1.18 - Mission 118 - Ruffle Flash engine, AVM1 + AVM2 + sound"
-meta_version = "1.18 (Mission 118)"
-tag = "M118"
+build_id = "SWFii v1.56 (Mission 156, 1.56-avm1)"
+title = "SWFii v1.56 - Mission 156 - Ruffle Flash engine, AVM1 + AVM2 + sound"
+meta_version = "1.56 (Mission 156)"
+tag = "M156"
 
 [release]
-build_id = "SWFii beta 1.18"
-title = "SWFii beta 1.18 - Ruffle Flash engine, AVM1 + AVM2 + sound"
-meta_version = "beta 1.18"
-tag = "b1.18"
+build_id = "SWFii beta 1.56"
+title = "SWFii beta 1.56 - Ruffle Flash engine, AVM1 + AVM2 + sound"
+meta_version = "beta 1.56"
+tag = "b1.56"

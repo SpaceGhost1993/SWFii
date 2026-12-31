@@ -7,7 +7,8 @@ use crate::avm2::error::{
     Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
 };
 use crate::avm2::function::FunctionArgs;
-use crate::avm2::object::ClassObject;
+use crate::avm2::object::{ClassObject, TObject as _};
+use crate::avm2::op::Op;
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::value::{Value, abc_default_value};
 use crate::avm2::verify::VerifiedMethodInfo;
@@ -97,26 +98,26 @@ impl<'gc> ParamConfig<'gc> {
 #[collect(no_drop)]
 pub struct Method<'gc>(Gc<'gc, MethodData<'gc>>);
 
+const NO_BODY: u32 = u32::MAX;
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<MethodData<'static>>() <= 96); // Mission 156 (E1): 108 before
+
 #[derive(Collect)]
 #[collect(no_drop)]
 struct MethodData<'gc> {
     /// The translation unit this function was defined in.
     txunit: TranslationUnit<'gc>,
 
-    /// The underlying ABC file of the above translation unit.
-    #[collect(require_static)]
-    abc: Rc<AbcFile>,
-
     /// The ABC method this function uses.
     abc_method: u32,
 
-    /// The ABC method body this function uses.
-    abc_method_body: Option<u32>,
+    /// The ABC method body this function uses (`NO_BODY` = none; Mission 156, E1: 4 bytes instead of 8).
+    abc_method_body: u32,
 
     method_kind: MethodKind<'gc>,
 
     /// The parameter signature of this method.
-    signature: Vec<ParamConfig<'gc>>,
+    signature: Box<[ParamConfig<'gc>]>,
 
     /// The return type of this method, or None if the method does not coerce
     /// its return value.
@@ -139,6 +140,19 @@ struct MethodData<'gc> {
     /// This is true when the method is a free-standing function and none of the
     /// declared arguments have a type or a default value.
     is_unchecked: bool,
+    /// WiiFlash Mission 155 (D6): the ABC method's flags (every call asks; they were read through three pointers).
+    #[collect(require_static)]
+    flags: AbcMethodFlags,
+    /// WiiFlash Mission 131 (F1a): the call plan (see `Method::m131_plan`; 0 = none yet).
+    #[collect(require_static)]
+    m131_plan: std::cell::Cell<u32>,
+    /// WiiFlash Mission 155 (D4): how often a call may still be tried without an activation (0 = never; m155_lean.rs).
+    #[collect(require_static)]
+    m155_small: std::cell::Cell<u16>,
+    /// WiiFlash Mission 155.1 (E3): 0, or the method only returns a slot of `this`: slot + 1, bit 15 = the value must be
+    /// of the declared built-in type (else the ordinary call converts it).
+    #[collect(require_static)]
+    m1551_field: std::cell::Cell<u16>,
 }
 
 impl PartialEq for Method<'_> {
@@ -175,14 +189,14 @@ impl<'gc> Method<'gc> {
             ));
         };
 
-        let mut signature = Vec::new();
+        let mut signature = Vec::with_capacity(method.params.len());
         for param in &method.params {
             signature.push(ParamConfig::from_abc_param(param, txunit, activation)?);
         }
 
         let return_type = txunit.pool_multiname_static_any(activation, method.return_type)?;
 
-        let abc_method_body = method.body.map(|b| b.0);
+        let abc_method_body = method.body.map_or(NO_BODY, |b| b.0);
 
         let mut all_params_unchecked = true;
         for param in &signature {
@@ -213,6 +227,7 @@ impl<'gc> Method<'gc> {
             MethodKind::Native {
                 native_method,
                 fast_call,
+                m155_lean: fast_call || crate::avm2::m155_native::lean(native_method),
             }
         } else {
             MethodKind::Bytecode {
@@ -224,16 +239,19 @@ impl<'gc> Method<'gc> {
             activation.gc(),
             MethodData {
                 txunit,
-                abc: txunit.abc(),
                 abc_method: abc_method.0,
                 abc_method_body,
                 method_kind,
-                signature,
+                signature: signature.into_boxed_slice(),
                 return_type,
                 resolved_info: OnceLock::new(),
                 association: OnceLock::new(),
                 is_function,
                 is_unchecked: is_function && all_params_unchecked,
+                flags: method.flags,
+                m131_plan: std::cell::Cell::new(0),
+                m155_small: std::cell::Cell::new(0),
+                m1551_field: std::cell::Cell::new(0),
             },
         )))
     }
@@ -254,7 +272,7 @@ impl<'gc> Method<'gc> {
 
     /// Get a reference to the ABC method entry this refers to.
     pub fn method(&self) -> &AbcMethod {
-        &self.0.abc.methods[self.0.abc_method as usize]
+        &self.0.txunit.abc_ref().methods[self.0.abc_method as usize]
     }
 
     /// Get a reference to the SwfMovie this method came from.
@@ -266,8 +284,8 @@ impl<'gc> Method<'gc> {
     ///
     /// Some methods do not have bodies; this returns `None` in that case.
     pub fn body(&self) -> Option<&AbcMethodBody> {
-        if let Some(abc_method_body) = self.0.abc_method_body {
-            self.0.abc.method_bodies.get(abc_method_body as usize)
+        if self.0.abc_method_body != NO_BODY {
+            self.0.txunit.abc_ref().method_bodies.get(self.0.abc_method_body as usize)
         } else {
             None
         }
@@ -299,6 +317,12 @@ impl<'gc> Method<'gc> {
     /// Get the list of method params for this method.
     pub fn signature(&self) -> &[ParamConfig<'gc>] {
         &self.0.signature
+    }
+
+    /// WiiFlash Mission 155 (D1): signature classes looked up already.
+    #[inline]
+    pub fn m155_resolved(&self) -> bool {
+        self.0.resolved_info.get().is_some()
     }
 
     pub fn resolved_param_config(&self) -> &[ResolvedParamConfig<'gc>] {
@@ -342,6 +366,125 @@ impl<'gc> Method<'gc> {
     }
 
     /// WiiFlash Mission 90: identity of this method for the PC per-method timer (even address; bit 0 is free).
+    /// WiiFlash Mission 131 (F1a): the lean-call plan (`crate::wiiflash_m129::M131_CALL`): 0 = none; else bits 0-11
+    /// frame size (max_stack + num_locals), 12-21 num_locals, 22-27 declared parameters, 28 is_interpreted, 31 set
+    /// (a u32: 4 bytes per method on the Wii; methods beyond these sizes have no plan and take the ordinary call).
+    #[inline(always)]
+    pub fn m131_plan(self) -> u32 {
+        self.0.m131_plan.get()
+    }
+
+    /// WiiFlash Mission 131 (F1a): makes the plan after an ordinary call set the method up (resolved signature,
+    /// verified code). Methods the plan does not cover (native, variadic, dxns, too big) keep 0.
+    #[inline(never)]
+    pub fn m131_make_plan(self) {
+        let MethodKind::Bytecode { verified_info } = &self.0.method_kind else { return };
+        if verified_info.get().is_none() || self.0.resolved_info.get().is_none() || self.is_variadic() || self.sets_dxns() {
+            return;
+        }
+        let Some(body) = self.body() else { return };
+        let frame = body.max_stack as u32 + body.num_locals as u32;
+        let locals = body.num_locals as u32;
+        let params = self.resolved_param_config().len() as u32;
+        let Some(assoc) = self.method_association() else { return };
+        if frame > 0xfff || locals > 0x3ff || params > 0x3f {
+            return;
+        }
+        let plan = frame | (locals << 12) | (params << 22) | ((assoc.is_interpreted() as u32) << 28) | (1 << 31);
+        self.0.m131_plan.set(plan);
+        if params == 0
+            && crate::wiiflash_m155::FIELDS.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(info) = verified_info.get()
+        {
+            self.0.m1551_field.set(Self::m1551_find_field(&info.parsed_code));
+        }
+        if let Some(info) = verified_info.get()
+            && crate::avm2::m155_lean::eligible(&info.parsed_code, frame as usize)
+        {
+            self.0.m155_small.set(64);
+            #[cfg(not(target_os = "rvl-ios"))]
+            if crate::wiiflash_m155::small_log() {
+                println!("m155 small {}", self.wiiflash_label());
+            }
+        }
+    }
+
+    /// WiiFlash Mission 155.1 (E3): is the whole method `return this.slot`? (see `m1551_field`)
+    fn m1551_find_field(code: &[Op<'gc>]) -> u16 {
+        let mut i = 0;
+        while matches!(code.get(i), Some(Op::Nop)) {
+            i += 1;
+        }
+        let slot = match (code.get(i), code.get(i + 1)) {
+            // (the fused op keeps its second half behind it)
+            (Some(Op::M125LocalSlot { local: 0, slot }), Some(_)) => *slot as usize,
+            (Some(Op::GetLocal { index: 0 }), Some(Op::GetSlot { index })) => *index,
+            _ => return 0,
+        };
+        if slot >= 0x7ffe {
+            return 0;
+        }
+        match code.get(i + 2) {
+            Some(Op::ReturnValue { return_type: None }) => slot as u16 + 1,
+            Some(Op::ReturnValue { return_type: Some(c) })
+                if c.is_builtin_int() || c.is_builtin_number() || c.is_builtin_boolean() =>
+            {
+                (slot as u16 + 1) | 0x8000
+            }
+            _ => 0,
+        }
+    }
+
+    /// WiiFlash Mission 155.1 (E3): the result of calling this method on `object` when it only reads a slot.
+    #[inline(always)]
+    pub fn m1551_field(self, object: crate::avm2::object::Object<'gc>) -> Option<Value<'gc>> {
+        let f = self.0.m1551_field.get();
+        if f == 0 {
+            return None;
+        }
+        let v = object.get_slot((f & 0x7fff) as usize - 1);
+        if f & 0x8000 != 0 {
+            let class = self.resolved_return_type()?;
+            let exact = match v {
+                Value::Integer(_) => class.is_builtin_int(),
+                Value::Number(_) => class.is_builtin_number(),
+                Value::Bool(_) => class.is_builtin_boolean(),
+                _ => false,
+            };
+            if !exact {
+                return None;
+            }
+        }
+        #[cfg(not(target_os = "rvl-ios"))]
+        crate::wiiflash_m155::FIELD_CALLS.add(1);
+        Some(v)
+    }
+
+    /// WiiFlash Mission 155 (D4): may `m155_lean::run` try this method?
+    #[inline(always)]
+    pub fn m155_small(self) -> bool {
+        self.0.m155_small.get() != 0
+    }
+
+    /// A lean call ended at a return (the method is worth trying) ...
+    #[inline(always)]
+    pub fn m155_done(self) {
+        let n = self.0.m155_small.get();
+        if n < 256 {
+            self.0.m155_small.set(n + 1);
+        }
+    }
+
+    /// ... or went on in the interpreter. A method that mostly does is no longer tried.
+    pub fn m155_left_early(self) {
+        self.0.m155_small.set(self.0.m155_small.get().saturating_sub(1));
+    }
+
+    /// WiiFlash Mission 131: size of a method's GC data (reported in the m130 line).
+    pub fn m131_data_size() -> usize {
+        std::mem::size_of::<MethodData<'static>>()
+    }
+
     pub fn wiiflash_key(&self) -> usize {
         Gc::as_ptr(self.0) as usize
     }
@@ -349,7 +492,7 @@ impl<'gc> Method<'gc> {
     /// WiiFlash Mission 90: method name plus its ABC method index (names may be obfuscated), for diagnostics.
     pub fn wiiflash_label(&self) -> String {
         let class = self.method_association().and_then(|a| a.bound_class()).map(|c| c.name().local_name().to_string()).unwrap_or_default();
-        format!("{}::{} #{} ({} B code)", class, self.method_name().unwrap_or(Cow::Borrowed("<anon>")), self.abc_method_index(), self.body().map(|b| b.code.len()).unwrap_or(0))
+        format!("{}::{} #{} ({} B code)", class, self.method_name().unwrap_or(Cow::Borrowed("<anon>")), self.abc_method_index(), self.body().map(|b| b.code_len).unwrap_or(0))
     }
 
     /// Get the name of this method.
@@ -361,7 +504,8 @@ impl<'gc> Method<'gc> {
 
         Some(
             self.0
-                .abc
+                .txunit
+                .abc_ref()
                 .constant_pool
                 .strings
                 .get(name_index - 1)
@@ -374,20 +518,20 @@ impl<'gc> Method<'gc> {
     ///
     /// Variadic methods shove excess parameters into a final register.
     pub fn is_variadic(self) -> bool {
-        self.method()
+        self.0
             .flags
             .intersects(AbcMethodFlags::NEED_ARGUMENTS | AbcMethodFlags::NEED_REST)
     }
 
     /// Check if this method needs `arguments`.
     pub fn needs_arguments_object(self) -> bool {
-        self.method().flags.contains(AbcMethodFlags::NEED_ARGUMENTS)
+        self.0.flags.contains(AbcMethodFlags::NEED_ARGUMENTS)
     }
 
     /// Check if this method sets the default XML namespace (uses dxns/dxnslate opcodes).
     /// Methods with this flag are allowed to use the dxns and dxnslate opcodes.
     pub fn sets_dxns(self) -> bool {
-        self.method().flags.contains(AbcMethodFlags::SET_DXNS)
+        self.0.flags.contains(AbcMethodFlags::SET_DXNS)
     }
 
     pub fn method_kind(&self) -> &MethodKind<'gc> {
@@ -497,6 +641,8 @@ pub enum MethodKind<'gc> {
         #[collect(require_static)]
         native_method: NativeMethodImpl,
         fast_call: bool,
+        /// WiiFlash Mission 155 (D1): see m155_native.rs.
+        m155_lean: bool,
     },
 }
 

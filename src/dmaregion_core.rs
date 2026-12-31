@@ -22,8 +22,9 @@ pub const CAP: u32 = 24 << 20;
 /// Space always left between newlib's break (Arena2Lo) and the region.
 pub const MARGIN: u32 = 64 << 10;
 /// Free-table capacity; the region stops taking new blocks while the table is this close to full.
-pub const NFREE: usize = 512;
-pub const NFREE_STOP: usize = 448;
+/// (Mission 153: 1,024 instead of 512: a freed block that finds the table full is lost until the region empties.)
+pub const NFREE: usize = 1024;
+pub const NFREE_STOP: usize = 960;
 
 pub trait Arena {
     /// Arena2Lo: newlib's break in MEM2.
@@ -96,6 +97,12 @@ impl Region {
     }
     pub fn free_bytes(&self) -> u64 {
         self.free[..self.nfree].iter().map(|&(_, z)| z as u64).sum()
+    }
+    /// Mission 138 (A, window eviction): copy the address-ordered free table into `out`; returns the entries copied.
+    pub fn free_spans(&self, out: &mut [(u32, u32)]) -> usize {
+        let n = self.nfree.min(out.len());
+        out[..n].copy_from_slice(&self.free[..n]);
+        n
     }
     pub fn largest_free(&self) -> u32 {
         self.free[..self.nfree].iter().map(|&(_, z)| z).max().unwrap_or(0)
@@ -235,6 +242,12 @@ impl Region {
         }
         self.took(s);
         Ok(fa)
+    }
+    /// Mission 153 (B2): one more lent block can never make the free table overflow. Two gaps always have a live block (or a
+    /// piece adopted from someone else) between them, so there are at most blocks + adopted + 1 gaps; `spare` entries stay for
+    /// graphics blocks.
+    pub fn may_lend(&self, spare: usize) -> bool {
+        self.blocks as usize + self.adopted as usize + 2 + spare <= NFREE
     }
     fn took(&mut self, s: u32) {
         self.live += s;

@@ -86,7 +86,7 @@ pub mod zf {
 pub struct P3d {
     /// Back-buffer pixels -> logical pixels: x' = m0*x + m2*y + m4 ; y' = m1*x + m3*y + m5.
     pub m: [f32; 6],
-    /// GX_TF_RGBA8 tiled, 32-byte aligned, flushed (TEX recipe).
+    /// GX tiled in `tex_fmt` (Mission 118: always GX_TF_RGBA8), 32-byte aligned, flushed (TEX recipe).
     pub tex: *const u8,
     pub tex_w: u16,
     pub tex_h: u16,
@@ -104,6 +104,8 @@ pub struct P3d {
     pub cmask: u8,
     pub bsrc: u8,
     pub bdst: u8,
+    /// Mission 119 (G3): crate::texfmt format of `tex` (0 RGBA8, 1 CMPR, 2 IA8, 3 RGB5A3).
+    pub tex_fmt: u8,
 }
 impl Default for P3d {
     fn default() -> Self {
@@ -124,6 +126,7 @@ impl Default for P3d {
             cmask: 1,
             bsrc: bf::ONE,
             bdst: bf::ZERO,
+            tex_fmt: 0,
         }
     }
 }
@@ -138,8 +141,85 @@ pub fn zv(d: f32) -> f32 {
 pub enum Op {
     /// Clear of the back buffer: colour (alpha ignored: the frame buffer has none) and/or depth.
     Clear { rgba: [u8; 4], color: bool, depth: Option<f32> },
-    /// `n` vertices (triangles) from `first` in `Frame::verts`.
-    Draw { p: P3d, first: u32, n: u32 },
+    /// `n` vertices (triangles) from `first` in block `seg` of `Frame::verts`.
+    Draw { p: P3d, seg: u16, first: u16, n: u16 },
+}
+
+/// Mission 156 (J1/K1): a frame's vertices in blocks of 32 KiB (8 KiB when memory is short) instead of one list that
+/// doubled up to 400 KiB and was refused in Run 3 (a refused list left draws out of the frame). A draw larger than a block
+/// is stored as several draws of whole triangles, in the same order.
+#[derive(Default)]
+pub struct VSegs {
+    segs: Vec<Vec<V3d>>,
+    cur: usize,
+    len: usize,
+}
+impl VSegs {
+    /// triangles only: a multiple of 3
+    pub const CAP: usize = 1023;
+    const SMALL: usize = 255;
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn slice(&self, seg: u16, first: u16, n: u16) -> Option<&[V3d]> {
+        self.segs.get(seg as usize)?.get(first as usize..first as usize + n as usize)
+    }
+    /// Empties it for the next frame; blocks the last frame did not need are given back.
+    pub fn recycle(&mut self) {
+        self.segs.truncate(if self.len == 0 { 0 } else { self.cur + 1 });
+        self.segs.iter_mut().for_each(|s| s.clear());
+        self.cur = 0;
+        self.len = 0;
+    }
+    /// A block with room for `want` vertices (or, for a larger draw, for some triangles). None = no memory.
+    fn room(&mut self, want: usize) -> Option<usize> {
+        let fits = |s: &Vec<V3d>| {
+            let free = (s.capacity().min(u16::MAX as usize) - s.len()) / 3 * 3;
+            if free >= want.min(Self::CAP) || (want > Self::SMALL && free >= Self::SMALL / 2 && want > Self::CAP) { free } else { 0 }
+        };
+        while self.cur < self.segs.len() {
+            let free = fits(&self.segs[self.cur]);
+            if free != 0 {
+                return Some(free);
+            }
+            if self.cur + 1 == self.segs.len() {
+                break;
+            }
+            self.cur += 1;
+        }
+        if self.segs.len() >= u16::MAX as usize {
+            return None;
+        }
+        self.segs.try_reserve(1).ok()?;
+        let mut v = Vec::new();
+        if v.try_reserve_exact(Self::CAP).is_err() {
+            v.try_reserve_exact(Self::SMALL).ok()?;
+        }
+        let free = v.capacity().min(u16::MAX as usize) / 3 * 3;
+        self.segs.push(v);
+        self.cur = self.segs.len() - 1;
+        Some(free)
+    }
+    /// Stores the triangles of one draw; `op(seg, first, n)` is called for each stored part, in order. false = no memory
+    /// for the rest (the parts already stored stay).
+    pub fn push(&mut self, mut v: &[V3d], mut op: impl FnMut(u16, u16, u16) -> bool) -> bool {
+        while !v.is_empty() {
+            let Some(free) = self.room(v.len()) else { return false };
+            let n = v.len().min(free);
+            let s = &mut self.segs[self.cur];
+            let first = s.len();
+            if !op(self.cur as u16, first as u16, n as u16) {
+                return false;
+            }
+            s.extend_from_slice(&v[..n]);
+            self.len += n;
+            v = &v[n..];
+        }
+        true
+    }
 }
 
 /// One presented Stage3D frame for the GX path.
@@ -149,19 +229,22 @@ pub struct Frame {
     pub w: u32,
     pub h: u32,
     pub ops: Vec<Op>,
-    pub verts: Vec<V3d>,
+    pub verts: VSegs,
     /// Texture buffers the draws read, and whether the CPU wrote them since they were last flushed.
     pub keep: Vec<(Rc<AlignedBuf>, bool)>,
 }
 
 /// Counters (whole run): see `NAMES`.
-pub static C: [AtomicU32; 20] = [const { AtomicU32::new(0) }; 20];
-pub const NAMES: [&str; 20] = [
+pub static C: [AtomicU32; 27] = [const { AtomicU32::new(0) }; 27];
+pub const NAMES: [&str; 27] = [
     "GX draws", "GX triangles", "GX vertices", "clears", "subdivided draws", "not drawn: several textures",
     "not drawn: cube/large texture", "not drawn: not linear in the texel", "not drawn: flow control/depth output",
     "not drawn: kil varies in the draw", "not drawn: frame vertex limit", "approx: colour clamped", "approx: blend factor",
     "approx: stencil ignored", "approx: scissor ignored", "approx: partial colour mask", "render-to-texture draws (CPU)",
     "texture copies on write", "frames presented", "frames replayed",
+    "M122 render-target full-size allocations", "M122 render-target twin reused", "M122 render-target copies (1 per write after a present)",
+    "M122 render-target writes without copy (full clear)", "M122 render-target writes refused (no memory, draw skipped)",
+    "M122 depth/stencil reused", "M122 depth/stencil allocated",
 ];
 pub mod c {
     pub const DRAWS: usize = 0;
@@ -184,6 +267,13 @@ pub mod c {
     pub const COW: usize = 17;
     pub const PRESENTS: usize = 18;
     pub const REPLAYS: usize = 19;
+    pub const M122_FULL_ALLOC: usize = 20;
+    pub const M122_TWIN: usize = 21;
+    pub const M122_COPY: usize = 22;
+    pub const M122_NOCOPY: usize = 23;
+    pub const M122_REFUSED: usize = 24;
+    pub const M122_DS_REUSE: usize = 25;
+    pub const M122_DS_NEW: usize = 26;
 }
 #[inline]
 pub fn cnt(i: usize, n: u32) {
@@ -213,8 +303,30 @@ mod tests {
     #[test]
     fn layouts_match_the_c_structs() {
         assert_eq!(std::mem::size_of::<V3d>(), 32);
-        // m (24) + pointer + 2 x u16 + 12 x u8
-        assert_eq!(std::mem::size_of::<P3d>(), (24 + std::mem::size_of::<usize>() + 4 + 12).next_multiple_of(std::mem::align_of::<usize>()));
+        // m (24) + pointer + 2 x u16 + 13 x u8 (Mission 119: + tex_fmt, the last byte, as in wiigx.h)
+        assert_eq!(std::mem::size_of::<P3d>(), (24 + std::mem::size_of::<usize>() + 4 + 13).next_multiple_of(std::mem::align_of::<usize>()));
+        assert_eq!(std::mem::offset_of!(P3d, tex_fmt), 24 + std::mem::size_of::<usize>() + 4 + 12);
+    }
+    #[test]
+    fn m156_vertex_blocks_keep_every_draw_in_order() {
+        let mut segs = VSegs::default();
+        let mut r = 7u32;
+        for round in 0..3 {
+            let (mut all, mut ops) = (Vec::new(), Vec::new());
+            for k in 0..400 {
+                r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = if k % 50 == 7 { 3 * 1700 } else { 3 * (1 + (r >> 16) as usize % 90) };
+                let d: Vec<V3d> = (0..n).map(|i| V3d { x: (all.len() + i) as f32, ..V3d::default() }).collect();
+                assert!(segs.push(&d, |s, f, n| { assert!(n % 3 == 0 && n != 0); ops.push((s, f, n)); true }));
+                all.extend(d.iter().map(|v| v.x));
+            }
+            let got: Vec<f32> = ops.iter().flat_map(|&(s, f, n)| segs.slice(s, f, n).unwrap().iter().map(|v| v.x)).collect();
+            assert_eq!(got, all, "round {round}");
+            assert!(segs.segs.iter().all(|s| s.capacity() <= VSegs::CAP));
+            assert_eq!(segs.len(), all.len());
+            assert!(ops.len() < 400 + 8 * 8, "{}", ops.len());
+            segs.recycle();
+        }
     }
     #[test]
     fn tiled_put_inverts_tiled_texel() {

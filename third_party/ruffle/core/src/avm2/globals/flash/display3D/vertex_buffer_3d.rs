@@ -56,22 +56,34 @@ pub fn upload_from_vector<'gc>(
         let start_vertex = args.get_u32(1);
         let num_vertices = args.get_u32(2);
 
-        let data = vector
-            .iter()
-            .map(|val| val.as_f64() as f32)
-            .take(num_vertices as usize * vertex_buffer.data32_per_vertex() as usize)
-            .collect::<Vec<_>>();
+        let n = num_vertices as usize * vertex_buffer.data32_per_vertex() as usize;
 
         // WiiFlash Mission 118: little-endian bytes, as uploadFromByteArray gives and the backends read (the native-order
         // cast was big-endian on the Wii; unchanged on little-endian hosts)
-        let data_bytes: Vec<u8> = data.iter().flat_map(|f| f.to_le_bytes()).collect();
+        // WiiFlash Mission 130 (D4): written straight into one reused buffer (was a float list, then a byte list grown
+        // by repeated reallocation, on every upload); a buffer above 256 KiB is not kept
+        // (a plain static, C1b: a thread_local costs two system calls per access on the Wii)
+        // (Mission 155.1: the static is in wiiflash_m155.rs, which frees it at the end of the game)
+        use crate::wiiflash_m155::M130_UPLOAD;
+        {
+            let b = &M130_UPLOAD.0;
+            let mut data_bytes = std::mem::take(&mut *b.borrow_mut());
+            data_bytes.clear();
+            data_bytes.reserve_exact(n.min(vector.length()) * 4);
+            for val in vector.iter().take(n) {
+                data_bytes.extend_from_slice(&(val.as_f64() as f32).to_le_bytes());
+            }
 
-        vertex_buffer.context3d().upload_vertex_buffer_data(
-            vertex_buffer,
-            &data_bytes,
-            start_vertex as usize,
-            vertex_buffer.data32_per_vertex(),
-        );
+            vertex_buffer.context3d().upload_vertex_buffer_data(
+                vertex_buffer,
+                &data_bytes,
+                start_vertex as usize,
+                vertex_buffer.data32_per_vertex(),
+            );
+            if data_bytes.capacity() <= 256 * 1024 {
+                *b.borrow_mut() = data_bytes;
+            }
+        }
     }
     Ok(Value::Undefined)
 }

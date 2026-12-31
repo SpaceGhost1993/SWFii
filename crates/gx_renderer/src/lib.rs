@@ -17,11 +17,18 @@ pub mod m113;
 pub mod m114;
 pub mod s3d;
 pub mod s3dgx;
+pub mod s3djit;
 pub mod overlay;
 #[cfg(target_os = "rvl-ios")]
 pub mod ogc;
 pub mod soft;
 pub mod texels;
+pub mod texfmt;
+pub mod m1552parts; // Mission 155.2 (F/G): refused cells in small pieces
+pub mod m142tile; // Mission 142 (B2): lossless cold tiles of large BitmapData
+pub mod m154; // Mission 154 (A2): attribution of slow BitmapData.draw calls
+pub mod m143tex; // Mission 143 (B2): exact compressed backing of evicted bitmap textures
+pub mod rtpack; // Mission 156 (E): idle Stage3D render targets, packed without loss
 #[cfg(test)]
 mod m95_tests;
 

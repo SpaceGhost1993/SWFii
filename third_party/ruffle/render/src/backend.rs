@@ -25,6 +25,36 @@ pub struct BitmapCacheEntry {
     pub filters: Vec<Filter>,
 }
 
+/// WiiFlash Mission 152 (B4, switch m152-shapes-off.txt; PC WIIFLASH_M152_SHAPES_OFF): a BitmapData.draw keeps its result
+/// for ever, but a shape whose geometry was refused (memory) was only completed one or more frames later: the draw left it
+/// out of the level picture (PC memory model, FPAW2 level 1: grass missing). While a draw's source is collected this
+/// holds the draw's number (0 = none) and the backend reports such a shape as due at once (at most M152_TRIES per draw).
+pub static WIIFLASH_M152_SHAPES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// WiiFlash Mission 154 (A2): the BitmapData.draw being done: [kind 1 clip / 2 bitmap | blend << 8 | clip rect 1<<16 | colour
+/// transform 1<<17 | smoothing 1<<18, character id, matrix a b c d tx ty as f32 bits]. Diagnostics only.
+pub static WIIFLASH_M154_SRC: [std::sync::atomic::AtomicU32; 8] = [const { std::sync::atomic::AtomicU32::new(0) }; 8];
+pub static WIIFLASH_M152_DRAW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WIIFLASH_M152_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub const WIIFLASH_M152_TRIES: u32 = 2;
+/// Marks "a BitmapData.draw collects its source" until dropped (restores the outer draw's number: draws can nest).
+pub struct WiiflashM152Draw(u32);
+impl WiiflashM152Draw {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = if WIIFLASH_M152_SHAPES.load(Relaxed) { WIIFLASH_M152_SEQ.fetch_add(1, Relaxed).wrapping_add(1).max(1) } else { 0 };
+        WiiflashM152Draw(WIIFLASH_M152_DRAW.swap(n, Relaxed))
+    }
+}
+impl Drop for WiiflashM152Draw {
+    fn drop(&mut self) {
+        WIIFLASH_M152_DRAW.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+pub fn wiiflash_m152_in_draw() -> bool {
+    WIIFLASH_M152_DRAW.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 pub trait RenderBackend: Any {
     fn viewport_dimensions(&self) -> ViewportDimensions;
     // Do not call this method directly - use `player.set_viewport_dimensions`,
@@ -84,6 +114,11 @@ pub trait RenderBackend: Any {
     /// resized then), followed by `submit_frame`. Default: nothing.
     fn wiiflash_begin_render(&mut self) {}
 
+    /// WiiFlash Mission 121 (C): called by BitmapData.draw right before `render_offscreen` with the region this draw
+    /// itself can change (`bounds` of render_offscreen may be larger: it also holds the target's earlier pending area,
+    /// whose pixels the returned sync handle must provide). Default: nothing.
+    fn wiiflash_m121_draw_region(&mut self, _own: PixelRegion) {}
+
     /// WiiFlash Mission 54: true when this backend's tessellation does not depend on the scale passed to
     /// `register_shape_with_scale` (so every scale variant would be an identical copy). Default: false.
     fn wiiflash_scale_independent_shapes(&self) -> bool {
@@ -99,6 +134,10 @@ pub trait RenderBackend: Any {
     /// WiiFlash Mission 54: rebuilds an evicted shape's geometry from the same source into the same handle.
     fn wiiflash_regenerate_shape(&mut self, _handle: &ShapeHandle, _shape: DistilledShape, _bitmap_source: &dyn BitmapSource) {}
 
+    /// WiiFlash Mission 147 (A3b): the owner could not build this shape's paths (memory refused while converting it):
+    /// the backend keeps what it has and schedules the next try (no rebuild before then). `bytes`: the refused request.
+    fn wiiflash_shape_build_refused(&mut self, _handle: &ShapeHandle, _bytes: usize) {}
+
     /// WiiFlash Mission 94: `source` decodes, again, exactly the pixels `handle` was registered with (an SWF bitmap
     /// character whose compressed bytes live in the movie data). A backend may then drop the texture while it is not
     /// used and rebuild it from the source. Backends that keep every texture ignore it.
@@ -113,6 +152,35 @@ pub trait RenderBackend: Any {
     /// WiiFlash Mission 95: register a bitmap from a row source, without its whole RGBA image. `None` = this backend
     /// (or this size) cannot: the caller decodes the whole image and calls `register_bitmap` (same texture either way).
     fn wiiflash_register_rows(&mut self, _rows: &mut dyn crate::bitmap::WiiflashRows) -> Option<Result<BitmapHandle, Error>> {
+        None
+    }
+
+    /// WiiFlash Mission 155.2 (F1): the last resort for a mutable bitmap whose texture stayed refused: register it as
+    /// small cells made from random-access rows. None = this backend cannot, or even the cells were refused.
+    fn wiiflash_register_cells(&mut self, _rows: &mut dyn crate::bitmap::WiiflashRows) -> Option<BitmapHandle> {
+        None
+    }
+
+    /// WiiFlash Mission 146 (E4): `key` names the exact image content of this immutable character bitmap (its SWF's
+    /// SHA-256 + character id): the backend may keep the image's exact texture code beyond the handle's life and give
+    /// it to the next handle with the same key. Default: ignored.
+    fn wiiflash_set_bitmap_content_key(&mut self, _handle: &BitmapHandle, _key: [u8; 36]) {}
+
+    /// WiiFlash Mission 137: `wiiflash_register_rows` for an immutable SWF character bitmap (never a draw target, never
+    /// updated, never read back): a backend may then skip what only mutable bitmaps need (a CPU backing copy).
+    fn wiiflash_register_rows_immutable(&mut self, rows: &mut dyn crate::bitmap::WiiflashRows) -> Option<Result<BitmapHandle, Error>> {
+        self.wiiflash_register_rows(rows)
+    }
+
+    /// WiiFlash Mission 144 (C20): true when `apply_filter` cannot filter between bitmaps of these sizes (larger than a
+    /// texture): the caller then filters the CPU pixels with `wiiflash_filter_cpu`.
+    fn wiiflash_filter_needs_cpu(&self, _sw: u32, _sh: u32, _dw: u32, _dh: u32) -> bool {
+        false
+    }
+
+    /// WiiFlash Mission 144 (C20): applies `filter` in place to premultiplied RGBA pixels (`w` x `h`), the same arithmetic
+    /// as this backend's `apply_filter`. None = not available; Some(false) = refused (memory or unsupported filter).
+    fn wiiflash_filter_cpu(&mut self, _rgba: &mut [u8], _w: u32, _h: u32, _filter: &Filter) -> Option<bool> {
         None
     }
 
@@ -141,12 +209,47 @@ pub trait RenderBackend: Any {
         0
     }
 
+    /// WiiFlash Mission 151R (C1): true once after a `render_offscreen` whose draw could not be done for want of memory
+    /// although it returned a sync handle (the target keeps exactly its pixels from before that draw, and the handle
+    /// keeps its earlier GPU results readable); the caller reports the draw as not done. Cleared by the call.
+    fn wiiflash_offscreen_lost(&mut self) -> bool {
+        false
+    }
+
     /// WiiFlash Mission 102: a handle for a `width` x `height` SWF bitmap whose texture could not be allocated now (memory
     /// refused), created without texture memory and marked evicted, so a shape that uses it as a fill keeps the fill and the
     /// backend builds the texture from the bitmap's source (set next with `wiiflash_set_bitmap_source`) at a later draw,
     /// exactly as after an eviction. `None` = not supported here (the caller reports the error as before).
+    /// WiiFlash Mission 128 (J): asks the backend to hold the only copy of this bitmap's pixels (width x height, RGBA,
+    /// exactly as last uploaded) from now on. true = the texture holds every pixel losslessly, is never evicted,
+    /// cropped or re-tiled while the core relies on it, and `wiiflash_m128_readback` can give them back.
+    fn wiiflash_m128_adopt(&mut self, _handle: &BitmapHandle, _width: u32, _height: u32) -> bool {
+        false
+    }
     fn wiiflash_register_deferred(&mut self, _width: u32, _height: u32) -> Option<BitmapHandle> {
         None
+    }
+
+    /// WiiFlash Mission 139 (A): `resolve_sync_handle` row by row: `rows(i, bytes)` gets row i (0 = the synced region's
+    /// top) as RGBA bytes, top to bottom, every row exactly once. A backend may read the rows without a buffer of the
+    /// whole region. Err = no row was delivered; the handle is given back when it can be resolved later (the caller
+    /// keeps its GPU-dirty state). Default: the whole-buffer resolve, split into rows.
+    fn wiiflash_resolve_rows(
+        &mut self,
+        handle: Box<dyn SyncHandle>,
+        rows: &mut dyn FnMut(u32, &[u8]),
+    ) -> Result<(), (Error, Option<Box<dyn SyncHandle>>)> {
+        self.resolve_sync_handle(
+            handle,
+            Box::new(move |buf: &[u8], stride: u32| {
+                if stride > 0 {
+                    for (i, r) in buf.chunks(stride as usize).enumerate() {
+                        rows(i as u32, r);
+                    }
+                }
+            }),
+        )
+        .map_err(|e| (e, None))
     }
 
     fn submit_frame(
@@ -338,6 +441,15 @@ impl FromWStr for ProgramType {
 }
 
 pub trait Context3D: Any {
+    /// WiiFlash Mission 155.2 (G): the texture has no texels because its memory was refused.
+    fn wiiflash_texture_refused(&self, _texture: &Rc<dyn Texture>) -> bool {
+        false
+    }
+    /// WiiFlash Mission 155.2 (H): `CopyBitmapToTexture` (layer 0) from random-access rows, for a source whose
+    /// whole-image block was refused. false = not supported here, or the texture's own memory was refused.
+    fn wiiflash_copy_rows_to_texture(&mut self, _rows: &dyn crate::bitmap::WiiflashRows, _dest: Rc<dyn Texture>) -> bool {
+        false
+    }
     fn profile(&self) -> Context3DProfile;
     // The BitmapHandle for the texture we're rendering to
     fn bitmap_handle(&self) -> BitmapHandle;
@@ -751,3 +863,11 @@ pub struct ViewportDimensions {
 /// cache has filters. The renderer refuses an over-size texture (object drawn without the cache) only for a cache without
 /// filters, where that draw is the same picture.
 pub static WIIFLASH_M104_CACHE_FILTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// WiiFlash Mission 128 (J): reads an adopted bitmap's pixels (RGBA, width x height) back from the backend's texture.
+/// Registered once by the backend that adopts bitmaps (`wiiflash_m128_adopt`); false = not possible (never expected
+/// for an adopted bitmap).
+pub static WIIFLASH_M128_READBACK: std::sync::OnceLock<fn(&BitmapHandle, u32, u32, &mut [u8]) -> bool> = std::sync::OnceLock::new();
+pub fn wiiflash_m128_readback(handle: &BitmapHandle, width: u32, height: u32, out: &mut [u8]) -> bool {
+    WIIFLASH_M128_READBACK.get().is_some_and(|f| f(handle, width, height, out))
+}

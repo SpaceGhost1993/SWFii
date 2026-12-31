@@ -82,6 +82,16 @@ impl fmt::Debug for ScopeChain<'_> {
 }
 
 impl<'gc> ScopeChain<'gc> {
+    /// WiiFlash Mission 155.2: the same chain object in the same domain.
+    pub fn m1552_same(self, o: Self) -> bool {
+        self.domain == o.domain
+            && match (self.scopes, o.scopes) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Gc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+
     /// Creates a brand new ScopeChain with a domain. The domain should be the current domain in use.
     pub fn new(domain: Domain<'gc>) -> Self {
         Self {

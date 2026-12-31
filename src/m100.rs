@@ -73,7 +73,7 @@ pub fn ovf_text(code: usize) -> &'static str {
         c if c == OVF_TIER_LARGE | 3 => "large: no region room",
         c if c == OVF_TIER_SMALL => "small: below minimum",
         c if c == OVF_TIER_SMALL | 1 => "small: over-aligned",
-        c if c == OVF_TIER_SMALL | 2 => "small: 2 MiB cap",
+        c if c == OVF_TIER_SMALL | 2 => "small: sharing limit",
         c if c == OVF_TIER_SMALL | 3 => "small: no gap",
         c if c == OVF_TIER_SMALL | 4 => "small: table full",
         c if c == OVF_TIER_SMALL | 5 => "small: last large gap",

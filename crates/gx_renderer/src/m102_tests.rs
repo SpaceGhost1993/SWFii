@@ -354,3 +354,59 @@ fn m102_critical_pass_releases_only_rebuilt_textures_and_the_margin_holds_their_
     assert_eq!(be.m102_critical_pass(u64::MAX), (0, 0));
     defaults();
 }
+
+/// Mission 156 (H1/I1): the load of the owner's export (Super Mario 63, beta 1.55.2): an animation of 300 pictures, each
+/// with its own radial gradient, three new ones per frame. The pressure rule in force until then (idle 120 frames) frees
+/// nothing: every texture was drawn within 100 frames. The trim bounds them, never takes one drawn in the last frame, and
+/// a texture that comes back has the same bytes.
+#[test]
+fn m156_gradient_animation_stays_bounded() {
+    let _l = lock();
+    defaults();
+    let mut rng = super::m97_tests::Rng(0x1560_9ad);
+    let run = |rng: &mut super::m97_tests::Rng, trim: bool| {
+        let mut be = GxRenderBackend::new(SoftDevice::new(1, 1));
+        let slots: Vec<Rc<GradSlot>> = (0..300u32).map(|i| {
+            let mut g = super::m97_tests::random_gradient(rng);
+            g.gradient_type = ruffle_render::shape_utils::GradientType::Radial;
+            g.repeat_mode = swf::GradientSpread::Pad;
+            let s = Rc::new(GradSlot {
+                tex: RefCell::new(None), gradient: g, domain: [0.0, 1.0, 0.0, 1.0], key: i.to_be_bytes().to_vec(), w: 128, h: 128,
+                last: Cell::new(0), rebuilds: Cell::new(0), m102_age: Cell::new(false), m136_evict_at: Cell::new(0), m136_gap: Cell::new(0),
+            });
+            be.grad_cache.insert(s.key.clone(), (Rc::downgrade(&s), 0, 0, false, [0.0, 1.0, 0.0, 1.0]));
+            s
+        }).collect();
+        let (mut most, mut bytes) = (0u64, Vec::new());
+        for f in 1..=250usize {
+            be.stats.frames = f as u64 + 1000;
+            let now: Vec<usize> = (0..3).map(|k| (f * 3 + k) % 300).collect();
+            for &i in &now {
+                let t = be.m94_grad_tex(&slots[i]).unwrap();
+                slots[i].last.set(be.stats.frames);
+                if f > 200 {
+                    bytes.push(t.buf.0.as_slice().to_vec());
+                }
+            }
+            most = most.max(be.m94_census()[1]);
+            if f % 8 == 0 {
+                if trim {
+                    be.m156_gradient_trim(m156g::KEEP);
+                    assert!(be.m94_census()[1] <= m156g::KEEP >> 10);
+                    assert!(now.iter().all(|&i| slots[i].tex.borrow().is_some()), "drawn in this frame: kept");
+                } else {
+                    be.m94_reclaim(2 << 20, 120);
+                }
+            }
+        }
+        (most, bytes)
+    };
+    let seed = rng.0;
+    let (old_kib, a) = run(&mut rng, false);
+    rng.0 = seed;
+    let (new_kib, b) = run(&mut rng, true);
+    assert!(a == b, "a texture that came back differs");
+    assert!(old_kib >= 300 * 64, "the old rule kept {old_kib} KiB");
+    assert!(new_kib <= (m156g::KEEP >> 10) + 8 * 3 * 65, "the trim let {new_kib} KiB pile up");
+    defaults();
+}

@@ -25,6 +25,14 @@ pub mod swf {
 mod mixer;
 #[cfg(feature = "audio")]
 pub use mixer::*;
+/// WiiFlash Mission 119 (S2-S5): external MP3 files streamed from the SD card.
+#[cfg(feature = "audio")]
+pub mod wiiflash_m119;
+
+/// WiiFlash Mission 142 (A2): the mixer's lazily made lock made at boot (see crate::wiiflash_m142::prewarm).
+pub fn wiiflash_m142_prewarm() {
+    mixer::m142_prewarm();
+}
 
 #[cfg(not(feature = "audio"))]
 mod decoders {
@@ -116,6 +124,18 @@ pub trait AudioBackend: Any {
 
     /// Registers MP3 audio from an external source.
     fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError>;
+
+    /// WiiFlash Mission 119 (S2): registers the MP3 in `len` bytes from `offset` of a local file, to be played from the
+    /// file without holding its bytes. None = this backend cannot (the caller loads the whole file as before).
+    fn wiiflash_register_mp3_file(
+        &mut self,
+        path: &std::path::Path,
+        offset: u64,
+        len: u64,
+    ) -> Option<Result<SoundHandle, DecodeError>> {
+        let _ = (path, offset, len);
+        None
+    }
 
     /// Plays a sound.
     fn start_sound(
@@ -599,6 +619,20 @@ impl<'gc> AudioManager<'gc> {
 
         // Update the position of sounds, and remove any completed sounds.
         context.audio_manager.sounds.retain(|sound| {
+            // WiiFlash Mission 139 (A): a silent stand-in (null handle) for a Sound.start refused for want of memory plays
+            // "silently" for its expected length (frames at the movie's rate), then completes like a real sound.
+            if sound.instance == SoundInstanceHandle::default() && sound.avm1_object.is_some() {
+                let elapsed_ms = (m95_now.wrapping_sub(sound.wiiflash_m95.0) as f64 * 1000.0 / m95_fps) as u32;
+                if elapsed_ms < sound.wiiflash_m95.2 {
+                    if let Some(object) = sound.avm1_object
+                        && let NativeObject::Sound(s) = object.native()
+                    {
+                        s.set_position(elapsed_ms);
+                    }
+                    return true;
+                }
+                crate::wiiflash_m139::SILENT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(pos) = context.audio.get_sound_position(sound.instance) {
                 // Sounds still playing; update position for AVM1 sounds.
                 // AVM2 sounds do not update position and instead grab the position on demand.
@@ -622,6 +656,7 @@ impl<'gc> AudioManager<'gc> {
                     }
 
                     // Fire soundComplete event.
+                    crate::wiiflash_m139::PROGRESS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed); // WiiFlash M139 G3
                     if let Some(root) = context.stage.root_clip() {
                         let method_name = AvmString::new_ascii_static(mc, b"onSoundComplete");
 
@@ -696,8 +731,33 @@ impl<'gc> AudioManager<'gc> {
             ((to - from).max(0.0) * settings.num_loops.max(1) as f64).round() as u32
         };
         if self.sounds.len() < Self::MAX_SOUNDS {
+            let m139_refused = crate::wiiflash_m138::SOUND_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
             let handle = match audio.start_sound(sound, settings) {
                 Ok(h) => h,
+                // WiiFlash Mission 139 (A): refused for want of memory (M138 decoder probe) on an AVM1 Sound object: Flash
+                // would have played it, and games chain on onSoundComplete (music intro -> loop, cut-scenes). A silent
+                // stand-in with the expected length keeps that timing (audio missing, events exact) instead of a
+                // Sound that never completes. Timeline sounds and AVM2 keep the M138 behaviour (nothing waits on them /
+                // AVM2 gets null as when no channel is free).
+                Err(_) if avm1_object.is_some()
+                    && crate::wiiflash_m139::silent_on()
+                    && crate::wiiflash_m138::SOUND_REFUSED.load(std::sync::atomic::Ordering::Relaxed) != m139_refused =>
+                {
+                    wiiflash_m93_sound::bump(&wiiflash_m93_sound::BACKEND_FAILS);
+                    crate::wiiflash_m139::SILENT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.sounds.push(SoundInstance {
+                        sound: Some(sound),
+                        instance: SoundInstanceHandle::default(),
+                        display_object,
+                        transform: transform.unwrap_or_default(),
+                        avm1_object,
+                        avm2_object: None,
+                        stream_start_frame: None,
+                        wiiflash_m95: (wiiflash_m95_voice::frame(), std::time::Instant::now(), m95_expect),
+                    });
+                    wiiflash_m93_sound::live(self.sounds.len());
+                    return Some(SoundInstanceHandle::default());
+                }
                 Err(e) => {
                     wiiflash_m93_sound::bump(&wiiflash_m93_sound::BACKEND_FAILS);
                     wiiflash_m95_voice::request(m95_key, m95_ms, 2, settings.num_loops, settings.envelope.is_some(), false);

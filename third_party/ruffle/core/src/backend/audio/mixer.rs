@@ -686,7 +686,15 @@ impl PcmRec {
         let data = if self.is_mono {
             PcmData::Mono(std::mem::take(&mut self.mono).into_boxed_slice())
         } else if self.stereo.iter().all(|f| f[0] == f[1]) {
-            PcmData::Mono(self.stereo.iter().map(|f| f[0]).collect())
+            // Mission 138 (B): the mono copy is optional (the stereo frames are the same samples): fallible
+            let mut m: Vec<i16> = Vec::new();
+            if crate::wiiflash_m138::OPTIONAL_ON.load(Relaxed) && m.try_reserve_exact(self.stereo.len()).is_err() {
+                crate::wiiflash_m138::optional_declined(self.stereo.len() * 2);
+                PcmData::Stereo(std::mem::take(&mut self.stereo).into_boxed_slice())
+            } else {
+                m.extend(self.stereo.iter().map(|f| f[0]));
+                PcmData::Mono(m.into_boxed_slice())
+            }
         } else {
             PcmData::Stereo(std::mem::take(&mut self.stereo).into_boxed_slice())
         };
@@ -715,14 +723,26 @@ struct Recorder<S: Stream> {
 impl<S: Stream> Recorder<S> {
     fn new(inner: S, key: PcmKey, cache: Arc<Mutex<PcmCache>>, tok: Arc<PcmToken>, cap: usize, mono: bool) -> Self {
         let reserved = (cap * if mono { 2 } else { 4 }) as u32;
+        // Mission 138 (B): the recording is an optional cache. Its whole-sound buffer (SM63 level 2 intro: 580,490 B,
+        // beta 1.37 FATAL on a fragmented heap) is reserved fallibly: refused = this voice plays without recording,
+        // and the sound is never recorded again (the token fails, as after an overflow): plain decoding, as in Ruffle.
+        let (mut v_mono, mut v_stereo): (Vec<i16>, Vec<[i16; 2]>) = (Vec::new(), Vec::new());
+        if !crate::wiiflash_m138::OPTIONAL_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            if mono { v_mono = Vec::with_capacity(cap) } else { v_stereo = Vec::with_capacity(cap) }
+        } else if (if mono { v_mono.try_reserve_exact(cap).is_err() } else { v_stereo.try_reserve_exact(cap).is_err() }) {
+            crate::wiiflash_m138::optional_declined(reserved as usize);
+            tok.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            wiiflash_m40::bump(&wiiflash_m40::ABORTED);
+            return Recorder { inner, rec: None };
+        }
         wiiflash_m40::PENDING_BYTES.fetch_add(reserved, std::sync::atomic::Ordering::Relaxed);
         let (pos0, exh0, rate) = (inner.source_position(), inner.is_exhausted(), inner.source_sample_rate());
         let rec = PcmRec {
             key,
             cache,
             tok,
-            mono: if mono { Vec::with_capacity(cap) } else { Vec::new() },
-            stereo: if mono { Vec::new() } else { Vec::with_capacity(cap) },
+            mono: v_mono,
+            stereo: v_stereo,
             is_mono: mono,
             cap,
             breaks: Vec::new(),
@@ -768,12 +788,19 @@ impl<S: Stream> dasp::signal::Signal for Recorder<S> {
                         r.mono.push(f[0]);
                     } else {
                         // A "mono" source gave a stereo frame: continue in stereo (rare; allocates once).
-                        let mut s: Vec<[i16; 2]> = Vec::with_capacity(r.cap);
-                        s.extend(r.mono.iter().map(|&v| [v, v]));
-                        s.push(f);
-                        r.stereo = s;
-                        r.mono = Vec::new();
-                        r.is_mono = false;
+                        // Mission 138 (B): fallibly (optional cache): refused = the recording ends here.
+                        let mut s: Vec<[i16; 2]> = Vec::new();
+                        if crate::wiiflash_m138::OPTIONAL_ON.load(std::sync::atomic::Ordering::Relaxed) && s.try_reserve_exact(r.cap).is_err() {
+                            crate::wiiflash_m138::optional_declined(r.cap * 4);
+                            abort = true;
+                        } else {
+                            s.reserve_exact(r.cap);
+                            s.extend(r.mono.iter().map(|&v| [v, v]));
+                            s.push(f);
+                            r.stereo = s;
+                            r.mono = Vec::new();
+                            r.is_mono = false;
+                        }
                     }
                     if pos != r.last_pos.wrapping_add(1) {
                         r.breaks.push((r.calls, pos));
@@ -1285,6 +1312,9 @@ struct Sound {
     /// `skip_sample_frames` indicates how many sample frames to skip to bypass the delay.
     /// This is `0` unless `format.compression` is `AudioCompression::Mp3`.
     skip_sample_frames: u16,
+
+    /// WiiFlash Mission 119 (S2): an external MP3 played from the SD card; `data` is then empty.
+    wiiflash_file: Option<(Arc<super::wiiflash_m119::FileRef>, u8)>,
 }
 
 /// An actively playing instance of a sound.
@@ -1894,6 +1924,7 @@ impl AudioMixer {
             },
             num_sample_frames: swf_sound.num_samples,
             skip_sample_frames,
+            wiiflash_file: None,
         };
         Ok(self.sounds.insert(sound))
     }
@@ -1918,8 +1949,106 @@ impl AudioMixer {
             data,
             num_sample_frames: metadata.num_sample_frames,
             skip_sample_frames: 0,
+            wiiflash_file: None,
         };
         Ok(self.sounds.insert(sound))
+    }
+
+    /// WiiFlash Mission 119 (S2): registers the external MP3 in `len` bytes from `offset` of the file at `path` without
+    /// reading it into memory: only its first frame headers are read now (length and sample rate, exactly as
+    /// `register_mp3` computes them); playing streams it from the file. The format is `register_mp3`'s.
+    #[cfg(feature = "mp3")]
+    pub fn wiiflash_register_mp3_file(
+        &mut self,
+        path: &std::path::Path,
+        offset: u64,
+        len: u64,
+    ) -> Result<SoundHandle, DecodeError> {
+        use super::wiiflash_m119 as m119;
+        let r = Arc::new(m119::FileRef { path: path.to_path_buf(), offset, len: len.min(m119::MAX_FILE) });
+        let (sample_rate, num_sample_frames, channels) = m119::metadata(&r)?;
+        crate::memtag::counters::add(&crate::memtag::counters::SOUNDS, 1);
+        m119::STATS.registered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sound = Sound {
+            format: swf::SoundFormat {
+                compression: AudioCompression::Mp3,
+                sample_rate,
+                is_stereo: true,
+                is_16_bit: true,
+            },
+            data: SoundBytes::Owned(Arc::new([])),
+            num_sample_frames,
+            skip_sample_frames: 0,
+            wiiflash_file: Some((r, channels)),
+        };
+        Ok(self.sounds.insert(sound))
+    }
+
+    #[cfg(not(feature = "mp3"))]
+    pub fn wiiflash_register_mp3_file(
+        &mut self,
+        _path: &std::path::Path,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<SoundHandle, DecodeError> {
+        Err(decoders::Error::UnhandledCompression(AudioCompression::Mp3))
+    }
+
+    /// WiiFlash Mission 119 (S2/S5): the stream of a file sound (`start_sound`'s two paths with a lazily opened file
+    /// decoder; never the Mission 40 PCM cache). Refused when MAX_STREAMS file sounds are playing.
+    #[cfg(feature = "mp3")]
+    fn wiiflash_m119_start(
+        &self,
+        sound: &Sound,
+        settings: &swf::SoundInfo,
+    ) -> Result<Box<dyn Stream>, DecodeError> {
+        use super::wiiflash_m119 as m119;
+        let (r, channels) = sound.wiiflash_file.as_ref().expect("file sound");
+        if m119::STATS.open.load(std::sync::atomic::Ordering::Relaxed) >= m119::MAX_STREAMS {
+            // S5: MAX_STREAMS files are open: this play reads its file whole into memory (as before Mission 119; the
+            // bytes live only as long as this sound plays). Refused only when that memory is not there.
+            let bytes = m119::read_whole(r).map_err(|e| {
+                m119::STATS.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                m119::log(format!("M119 stream {}: {} streams playing and {e}; not played", r.name(), m119::MAX_STREAMS));
+                decoders::Error::WiiflashMedia("M119 stream limit".into())
+            })?;
+            m119::STATS.in_memory.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let data = Cursor::new(ArcAsRef(SoundBytes::wiiflash_read(bytes)));
+            return if sound.skip_sample_frames == 0
+                && settings.in_sample.is_none()
+                && settings.out_sample.is_none()
+                && settings.num_loops <= 1
+                && settings.envelope.is_none()
+            {
+                self.make_stream_from_simple_event_sound(&sound.format, data)
+            } else {
+                self.make_stream_from_event_sound(sound, settings, data)
+            };
+        }
+        let mut dec = m119::LazyMp3::new(r.clone(), sound.format.sample_rate, *channels);
+        dec.prepare();
+        if sound.skip_sample_frames == 0
+            && settings.in_sample.is_none()
+            && settings.out_sample.is_none()
+            && settings.num_loops <= 1
+            && settings.envelope.is_none()
+        {
+            let stream = DecoderStream::new(Box::new(dec) as Box<dyn Decoder>);
+            return Ok(Box::new(self.make_resampler(stream)));
+        }
+        let stream = EventSoundStream::new_with_settings(
+            Box::new(dec),
+            settings,
+            sound.num_sample_frames,
+            sound.skip_sample_frames,
+        );
+        let stream = self.make_resampler(stream);
+        if let Some(envelope) = &settings.envelope {
+            let envelope_signal = EnvelopeSignal::new(&envelope[..], self.output_sample_rate);
+            Ok(Box::new(MulAmpStream::new(stream, envelope_signal)) as Box<dyn Stream>)
+        } else {
+            Ok(Box::new(stream) as Box<dyn Stream>)
+        }
     }
 
     #[cfg(not(feature = "mp3"))]
@@ -1955,6 +2084,16 @@ impl AudioMixer {
         settings: &swf::SoundInfo,
     ) -> Result<SoundInstanceHandle, DecodeError> {
         let sound = &self.sounds[sound_handle];
+        #[cfg(feature = "mp3")]
+        if sound.wiiflash_file.is_some() {
+            // WiiFlash Mission 119 (S2): played from the SD card.
+            let stream = self.wiiflash_m119_start(sound, settings)?;
+            let mut sound_instances = self
+                .sound_instances
+                .lock()
+                .expect("Cannot be called reentrant");
+            return Ok(sound_instances.insert(SoundInstance::new_sound(sound_handle, stream)));
+        }
         let data = Cursor::new(ArcAsRef(sound.data.wiiflash_real()?));
         let mut wiiflash_kind = 0;
         // Create a stream that decodes and resamples the sound.
@@ -2108,11 +2247,13 @@ impl AudioMixer {
                 let max_out = (cap as u64 + 16) * (self.output_sample_rate as u64 / 5000 + 1) + 64;
                 if simple {
                     let src = DecoderStream::new(decoders::make_decoder(&sound.format, data.clone())?);
-                    wiiflash_m93_drain(self.make_resampler(Recorder::new(src, key, cache, tok, cap, mono)), max_out);
+                    let r = Recorder::new(src, key, cache, tok, cap, mono);
+                    if r.rec.is_some() { wiiflash_m93_drain(self.make_resampler(r), max_out); } // M138: declined = no decode
                 } else {
                     let decoder = Self::make_seekable_decoder(&sound.format, data.clone())?;
                     let src = EventSoundStream::new_with_settings(decoder, settings, sound.num_sample_frames, sound.skip_sample_frames);
-                    wiiflash_m93_drain(self.make_resampler(Recorder::new(src, key, cache, tok, cap, mono)), max_out);
+                    let r = Recorder::new(src, key, cache, tok, cap, mono);
+                    if r.rec.is_some() { wiiflash_m93_drain(self.make_resampler(r), max_out); } // M138: declined = no decode
                 }
                 let hit = {
                     let mut cache = self.pcm_cache.lock().expect("pcm cache");
@@ -2189,6 +2330,11 @@ impl AudioMixer {
 
 /// WiiFlash Mission 40: the newest mixer's cache, for diagnostics (`wiiflash_m40_last_table`).
 static M40_LAST: Mutex<Option<std::sync::Weak<Mutex<PcmCache>>>> = Mutex::new(None);
+
+/// WiiFlash Mission 142 (A2): see crate::wiiflash_m142::prewarm.
+pub fn m142_prewarm() {
+    drop(M40_LAST.lock());
+}
 
 /// WiiFlash Mission 96: game-session boundaries. Nothing allocated while a game is loaded may stay allocated after its
 /// unload: a surviving block placed above that game's SWF body keeps the freed body (often the largest block in the
@@ -2367,7 +2513,11 @@ impl AudioMixer {
 
     pub fn get_sound_size(&self, sound: SoundHandle) -> Option<u32> {
         // WiiFlash Mission 118 (R4): a media marker reports the length of the real payload
-        self.sounds.get(sound).map(|s| swf::wiiflash_spill::marker(s.data.as_ref()).map_or(s.data.as_ref().len() as u32, |(_, len)| len))
+        // WiiFlash Mission 119 (S2): a file sound reports its file length
+        self.sounds.get(sound).map(|s| match &s.wiiflash_file {
+            Some((r, _)) => r.len as u32,
+            None => swf::wiiflash_spill::marker(s.data.as_ref()).map_or(s.data.as_ref().len() as u32, |(_, len)| len),
+        })
     }
 
     pub fn get_sound_format(&self, sound: SoundHandle) -> Option<&swf::SoundFormat> {
@@ -2488,6 +2638,21 @@ struct ArcAsRef(SoundBytes);
 enum SoundBytes {
     Owned(Arc<[u8]>),
     Body(SwfSlice),
+    /// WiiFlash Mission 121: bytes read from the SD card (M118 media marker, M119 whole-file read), kept in the Vec they
+    /// were read into. `Arc::from(Vec)` would copy them into a new allocation of the same size while the Vec is still
+    /// alive (a 2x peak: Run 3's 1,008,640 B music start failed on that copy in Dolphin). Same bytes, no copy.
+    Read(Arc<Vec<u8>>),
+}
+
+impl SoundBytes {
+    /// Mission 121: wraps bytes read into a Vec (no copy unless m121-nocopy-off).
+    fn wiiflash_read(v: Vec<u8>) -> SoundBytes {
+        if super::wiiflash_m119::M121_NOCOPY.load(std::sync::atomic::Ordering::Relaxed) {
+            SoundBytes::Read(Arc::new(v))
+        } else {
+            SoundBytes::Owned(Arc::from(v))
+        }
+    }
 }
 
 impl SoundBytes {
@@ -2496,7 +2661,7 @@ impl SoundBytes {
     fn wiiflash_real(&self) -> Result<SoundBytes, decoders::Error> {
         match swf::wiiflash_spill::resolve(self.as_ref()) {
             Ok(std::borrow::Cow::Borrowed(_)) => Ok(self.clone()),
-            Ok(std::borrow::Cow::Owned(v)) => Ok(SoundBytes::Owned(Arc::from(v))),
+            Ok(std::borrow::Cow::Owned(v)) => Ok(SoundBytes::wiiflash_read(v)),
             Err(e) => Err(decoders::Error::WiiflashMedia(e)),
         }
     }
@@ -2508,6 +2673,7 @@ impl AsRef<[u8]> for SoundBytes {
         match self {
             SoundBytes::Owned(a) => a,
             SoundBytes::Body(s) => s.data(),
+            SoundBytes::Read(v) => v,
         }
     }
 }
@@ -2882,6 +3048,16 @@ macro_rules! impl_audio_mixer_backend {
         #[inline]
         fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError> {
             self.$mixer.register_mp3(data)
+        }
+
+        #[inline]
+        fn wiiflash_register_mp3_file(
+            &mut self,
+            path: &std::path::Path,
+            offset: u64,
+            len: u64,
+        ) -> Option<Result<SoundHandle, DecodeError>> {
+            Some(self.$mixer.wiiflash_register_mp3_file(path, offset, len))
         }
 
         #[inline]

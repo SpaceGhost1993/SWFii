@@ -926,6 +926,244 @@ impl<'gc> Object<'gc> {
     }
 }
 
+/// WiiFlash Mission 130 (B3): an `Object` as (variant index, GC pointer) and back, for packed slot values.
+/// WiiFlash Mission 130 (B4): probed layout of `Object`: 0 not probed, 1 | tag offset << 8 | pointer offset << 16 =
+/// fast, 2 = use the match.
+static M130_OBJ_LAYOUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const M130_KINDS: u16 = 52;
+
+impl<'gc> Object<'gc> {
+    /// Mission 130 (B4): the bytes of `o` (buffer zeroed first).
+    fn m130_bytes(o: Object<'_>) -> [u8; 16] {
+        let mut m = std::mem::MaybeUninit::<[u8; 16]>::zeroed();
+        // SAFETY: Object fits (checked by the caller), Copy, written into a zeroed buffer
+        unsafe {
+            std::ptr::write(m.as_mut_ptr() as *mut Object<'_>, o);
+            m.assume_init()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn m130_probe() -> u32 {
+        let sz = std::mem::size_of::<Object<'static>>();
+        let pw = std::mem::size_of::<usize>();
+        let fail = 2u32;
+        if sz > 16 || sz < pw + 1 {
+            return fail;
+        }
+        let (p1, p2) = (0x0100_1000usize, 0x0234_5670usize);
+        // SAFETY: the dummy objects are only written to byte buffers (never used as objects)
+        let make = |k: u16, p: usize| Self::m130_bytes(unsafe { Self::m130_unpack_slow(k, p as *const ()) });
+        let word = |b: &[u8; 16], at: usize| {
+            let mut w = [0u8; 8];
+            w[..pw].copy_from_slice(&b[at..at + pw]);
+            if pw == 4 {
+                u32::from_ne_bytes([w[0], w[1], w[2], w[3]]) as usize
+            } else {
+                u64::from_ne_bytes(w) as usize
+            }
+        };
+        let b0 = make(0, p1);
+        let Some(ptr_off) = (0..=sz - pw).step_by(pw).find(|&at| word(&b0, at) == p1) else { return fail };
+        let mut tag_off = None;
+        for at in 0..sz {
+            if (ptr_off..ptr_off + pw).contains(&at) {
+                continue;
+            }
+            if (0..M130_KINDS).all(|k| make(k, p1)[at] as u16 == k) {
+                tag_off = Some(at);
+                break;
+            }
+        }
+        let Some(tag_off) = tag_off else { return fail };
+        for k in 0..M130_KINDS {
+            for p in [p1, p2] {
+                let b = make(k, p);
+                if word(&b, ptr_off) != p {
+                    return fail;
+                }
+                for (at, &x) in b.iter().enumerate().take(sz) {
+                    let expect = if at == tag_off { k as u8 } else { 0 };
+                    if !(ptr_off..ptr_off + pw).contains(&at) && x != expect {
+                        return fail;
+                    }
+                }
+                // round trip through the fast form
+                let mut m = [0u8; 16];
+                m[tag_off] = k as u8;
+                m[ptr_off..ptr_off + pw].copy_from_slice(&b[ptr_off..ptr_off + pw]);
+                if m[..sz] != b[..sz] {
+                    return fail;
+                }
+            }
+        }
+        1 | (tag_off as u32) << 8 | (ptr_off as u32) << 16
+    }
+
+    #[inline(always)]
+    fn m130_layout() -> u32 {
+        let l = M130_OBJ_LAYOUT.load(std::sync::atomic::Ordering::Relaxed);
+        if l != 0 {
+            return l;
+        }
+        let l = Self::m130_probe();
+        M130_OBJ_LAYOUT.store(l, std::sync::atomic::Ordering::Relaxed);
+        l
+    }
+
+    /// (variant index, GC pointer)
+    #[inline]
+    pub fn m130_pack(self) -> (u16, *const ()) {
+        let l = Self::m130_layout();
+        if l & 3 == 1 {
+            let b = &self as *const Self as *const u8;
+            // SAFETY: offsets probed for this build's layout: the tag byte and the pointer word of every variant
+            return unsafe {
+                (*b.add((l >> 8 & 0xff) as usize) as u16, std::ptr::read_unaligned(b.add((l >> 16 & 0xff) as usize) as *const *const ()))
+            };
+        }
+        self.m130_pack_slow()
+    }
+
+    /// # Safety
+    /// As `m130_unpack_slow`.
+    #[inline]
+    pub unsafe fn m130_unpack(kind: u16, p: *const ()) -> Self {
+        let l = Self::m130_layout();
+        if l & 3 == 1 && kind < M130_KINDS {
+            let mut m = std::mem::MaybeUninit::<Self>::zeroed();
+            let b = m.as_mut_ptr() as *mut u8;
+            // SAFETY: the probe checked that these bytes (tag, pointer, zeros) are exactly the value the match builds
+            unsafe {
+                *b.add((l >> 8 & 0xff) as usize) = kind as u8;
+                std::ptr::write_unaligned(b.add((l >> 16 & 0xff) as usize) as *mut *const (), p);
+                return m.assume_init();
+            }
+        }
+        unsafe { Self::m130_unpack_slow(kind, p) }
+    }
+
+    #[inline(never)]
+    pub fn m130_pack_slow(self) -> (u16, *const ()) {
+        match self {
+            Object::ScriptObject(o) => (0, Gc::as_ptr(o.0) as *const ()),
+            Object::FunctionObject(o) => (1, Gc::as_ptr(o.0) as *const ()),
+            Object::NamespaceObject(o) => (2, Gc::as_ptr(o.0) as *const ()),
+            Object::ArrayObject(o) => (3, Gc::as_ptr(o.0) as *const ()),
+            Object::StageObject(o) => (4, Gc::as_ptr(o.0) as *const ()),
+            Object::DomainObject(o) => (5, Gc::as_ptr(o.0) as *const ()),
+            Object::EventObject(o) => (6, Gc::as_ptr(o.0) as *const ()),
+            Object::DispatchObject(o) => (7, Gc::as_ptr(o.0) as *const ()),
+            Object::XmlObject(o) => (8, Gc::as_ptr(o.0) as *const ()),
+            Object::XmlListObject(o) => (9, Gc::as_ptr(o.0) as *const ()),
+            Object::RegExpObject(o) => (10, Gc::as_ptr(o.0) as *const ()),
+            Object::ByteArrayObject(o) => (11, Gc::as_ptr(o.0) as *const ()),
+            Object::LoaderInfoObject(o) => (12, Gc::as_ptr(o.0) as *const ()),
+            Object::ClassObject(o) => (13, Gc::as_ptr(o.0) as *const ()),
+            Object::VectorObject(o) => (14, Gc::as_ptr(o.0) as *const ()),
+            Object::SoundObject(o) => (15, Gc::as_ptr(o.0) as *const ()),
+            Object::SoundChannelObject(o) => (16, Gc::as_ptr(o.0) as *const ()),
+            Object::BitmapDataObject(o) => (17, Gc::as_ptr(o.0) as *const ()),
+            Object::DateObject(o) => (18, Gc::as_ptr(o.0) as *const ()),
+            Object::DictionaryObject(o) => (19, Gc::as_ptr(o.0) as *const ()),
+            Object::QNameObject(o) => (20, Gc::as_ptr(o.0) as *const ()),
+            Object::TextFormatObject(o) => (21, Gc::as_ptr(o.0) as *const ()),
+            Object::ProxyObject(o) => (22, Gc::as_ptr(o.0) as *const ()),
+            Object::ErrorObject(o) => (23, Gc::as_ptr(o.0) as *const ()),
+            Object::Stage3DObject(o) => (24, Gc::as_ptr(o.0) as *const ()),
+            Object::Context3DObject(o) => (25, Gc::as_ptr(o.0) as *const ()),
+            Object::IndexBuffer3DObject(o) => (26, Gc::as_ptr(o.0) as *const ()),
+            Object::VertexBuffer3DObject(o) => (27, Gc::as_ptr(o.0) as *const ()),
+            Object::TextureObject(o) => (28, Gc::as_ptr(o.0) as *const ()),
+            Object::Program3DObject(o) => (29, Gc::as_ptr(o.0) as *const ()),
+            Object::NetStreamObject(o) => (30, Gc::as_ptr(o.0) as *const ()),
+            Object::NetConnectionObject(o) => (31, Gc::as_ptr(o.0) as *const ()),
+            Object::ResponderObject(o) => (32, Gc::as_ptr(o.0) as *const ()),
+            Object::ShaderDataObject(o) => (33, Gc::as_ptr(o.0) as *const ()),
+            Object::SocketObject(o) => (34, Gc::as_ptr(o.0) as *const ()),
+            Object::FileReferenceObject(o) => (35, Gc::as_ptr(o.0) as *const ()),
+            Object::ContentElementObject(o) => (36, Gc::as_ptr(o.0) as *const ()),
+            Object::ElementFormatObject(o) => (37, Gc::as_ptr(o.0) as *const ()),
+            Object::FontDescriptionObject(o) => (38, Gc::as_ptr(o.0) as *const ()),
+            Object::TabStopObject(o) => (39, Gc::as_ptr(o.0) as *const ()),
+            Object::TextBlockObject(o) => (40, Gc::as_ptr(o.0) as *const ()),
+            Object::FontObject(o) => (41, Gc::as_ptr(o.0) as *const ()),
+            Object::LocalConnectionObject(o) => (42, Gc::as_ptr(o.0) as *const ()),
+            Object::SharedObjectObject(o) => (43, Gc::as_ptr(o.0) as *const ()),
+            Object::SoundTransformObject(o) => (44, Gc::as_ptr(o.0) as *const ()),
+            Object::StyleSheetObject(o) => (45, Gc::as_ptr(o.0) as *const ()),
+            Object::WorkerObject(o) => (46, Gc::as_ptr(o.0) as *const ()),
+            Object::WorkerDomainObject(o) => (47, Gc::as_ptr(o.0) as *const ()),
+            Object::MessageChannelObject(o) => (48, Gc::as_ptr(o.0) as *const ()),
+            Object::SecurityDomainObject(o) => (49, Gc::as_ptr(o.0) as *const ()),
+            Object::Matrix3DObject(o) => (50, Gc::as_ptr(o.0) as *const ()),
+            Object::CollatorObject(o) => (51, Gc::as_ptr(o.0) as *const ()),
+        }
+    }
+
+    /// # Safety
+    /// `(kind, p)` must come from `m130_pack` of an object that is still alive (reachable through a traced holder).
+    #[inline(never)]
+    pub unsafe fn m130_unpack_slow(kind: u16, p: *const ()) -> Self {
+        match kind {
+            0 => Object::ScriptObject(ScriptObject(unsafe { Gc::from_ptr(p.cast()) })),
+            1 => Object::FunctionObject(FunctionObject(unsafe { Gc::from_ptr(p.cast()) })),
+            2 => Object::NamespaceObject(NamespaceObject(unsafe { Gc::from_ptr(p.cast()) })),
+            3 => Object::ArrayObject(ArrayObject(unsafe { Gc::from_ptr(p.cast()) })),
+            4 => Object::StageObject(StageObject(unsafe { Gc::from_ptr(p.cast()) })),
+            5 => Object::DomainObject(DomainObject(unsafe { Gc::from_ptr(p.cast()) })),
+            6 => Object::EventObject(EventObject(unsafe { Gc::from_ptr(p.cast()) })),
+            7 => Object::DispatchObject(DispatchObject(unsafe { Gc::from_ptr(p.cast()) })),
+            8 => Object::XmlObject(XmlObject(unsafe { Gc::from_ptr(p.cast()) })),
+            9 => Object::XmlListObject(XmlListObject(unsafe { Gc::from_ptr(p.cast()) })),
+            10 => Object::RegExpObject(RegExpObject(unsafe { Gc::from_ptr(p.cast()) })),
+            11 => Object::ByteArrayObject(ByteArrayObject(unsafe { Gc::from_ptr(p.cast()) })),
+            12 => Object::LoaderInfoObject(LoaderInfoObject(unsafe { Gc::from_ptr(p.cast()) })),
+            13 => Object::ClassObject(ClassObject(unsafe { Gc::from_ptr(p.cast()) })),
+            14 => Object::VectorObject(VectorObject(unsafe { Gc::from_ptr(p.cast()) })),
+            15 => Object::SoundObject(SoundObject(unsafe { Gc::from_ptr(p.cast()) })),
+            16 => Object::SoundChannelObject(SoundChannelObject(unsafe { Gc::from_ptr(p.cast()) })),
+            17 => Object::BitmapDataObject(BitmapDataObject(unsafe { Gc::from_ptr(p.cast()) })),
+            18 => Object::DateObject(DateObject(unsafe { Gc::from_ptr(p.cast()) })),
+            19 => Object::DictionaryObject(DictionaryObject(unsafe { Gc::from_ptr(p.cast()) })),
+            20 => Object::QNameObject(QNameObject(unsafe { Gc::from_ptr(p.cast()) })),
+            21 => Object::TextFormatObject(TextFormatObject(unsafe { Gc::from_ptr(p.cast()) })),
+            22 => Object::ProxyObject(ProxyObject(unsafe { Gc::from_ptr(p.cast()) })),
+            23 => Object::ErrorObject(ErrorObject(unsafe { Gc::from_ptr(p.cast()) })),
+            24 => Object::Stage3DObject(Stage3DObject(unsafe { Gc::from_ptr(p.cast()) })),
+            25 => Object::Context3DObject(Context3DObject(unsafe { Gc::from_ptr(p.cast()) })),
+            26 => Object::IndexBuffer3DObject(IndexBuffer3DObject(unsafe { Gc::from_ptr(p.cast()) })),
+            27 => Object::VertexBuffer3DObject(VertexBuffer3DObject(unsafe { Gc::from_ptr(p.cast()) })),
+            28 => Object::TextureObject(TextureObject(unsafe { Gc::from_ptr(p.cast()) })),
+            29 => Object::Program3DObject(Program3DObject(unsafe { Gc::from_ptr(p.cast()) })),
+            30 => Object::NetStreamObject(NetStreamObject(unsafe { Gc::from_ptr(p.cast()) })),
+            31 => Object::NetConnectionObject(NetConnectionObject(unsafe { Gc::from_ptr(p.cast()) })),
+            32 => Object::ResponderObject(ResponderObject(unsafe { Gc::from_ptr(p.cast()) })),
+            33 => Object::ShaderDataObject(ShaderDataObject(unsafe { Gc::from_ptr(p.cast()) })),
+            34 => Object::SocketObject(SocketObject(unsafe { Gc::from_ptr(p.cast()) })),
+            35 => Object::FileReferenceObject(FileReferenceObject(unsafe { Gc::from_ptr(p.cast()) })),
+            36 => Object::ContentElementObject(ContentElementObject(unsafe { Gc::from_ptr(p.cast()) })),
+            37 => Object::ElementFormatObject(ElementFormatObject(unsafe { Gc::from_ptr(p.cast()) })),
+            38 => Object::FontDescriptionObject(FontDescriptionObject(unsafe { Gc::from_ptr(p.cast()) })),
+            39 => Object::TabStopObject(TabStopObject(unsafe { Gc::from_ptr(p.cast()) })),
+            40 => Object::TextBlockObject(TextBlockObject(unsafe { Gc::from_ptr(p.cast()) })),
+            41 => Object::FontObject(FontObject(unsafe { Gc::from_ptr(p.cast()) })),
+            42 => Object::LocalConnectionObject(LocalConnectionObject(unsafe { Gc::from_ptr(p.cast()) })),
+            43 => Object::SharedObjectObject(SharedObjectObject(unsafe { Gc::from_ptr(p.cast()) })),
+            44 => Object::SoundTransformObject(SoundTransformObject(unsafe { Gc::from_ptr(p.cast()) })),
+            45 => Object::StyleSheetObject(StyleSheetObject(unsafe { Gc::from_ptr(p.cast()) })),
+            46 => Object::WorkerObject(WorkerObject(unsafe { Gc::from_ptr(p.cast()) })),
+            47 => Object::WorkerDomainObject(WorkerDomainObject(unsafe { Gc::from_ptr(p.cast()) })),
+            48 => Object::MessageChannelObject(MessageChannelObject(unsafe { Gc::from_ptr(p.cast()) })),
+            49 => Object::SecurityDomainObject(SecurityDomainObject(unsafe { Gc::from_ptr(p.cast()) })),
+            50 => Object::Matrix3DObject(Matrix3DObject(unsafe { Gc::from_ptr(p.cast()) })),
+            51 => Object::CollatorObject(CollatorObject(unsafe { Gc::from_ptr(p.cast()) })),
+            _ => unreachable!("m130_unpack: bad object kind"),
+        }
+    }
+}
+
 impl PartialEq for Object<'_> {
     fn eq(&self, other: &Self) -> bool {
         Object::ptr_eq(*self, *other)
@@ -1058,4 +1296,55 @@ pub fn construct_call_handler<'gc>(
         .as_class_object()
         .unwrap()
         .construct_with_args(activation, args)
+}
+
+/// Mission 130 (A1, diagnostic census): bytes of one object slot.
+#[cfg(feature = "wiiflash_census")]
+pub fn m130_slot_size() -> usize {
+    ScriptObjectData::m129_slot_size()
+}
+
+/// Mission 130 (A1, diagnostic census): one GC allocation of the arena walk. Every AS3 object data type
+/// (`ruffle_core::avm2::object::*::*ObjectData`) starts with its `ScriptObjectData` (repr(C) + HasPrefixField, as the
+/// `TObject::gc_base` casts rely on), so it is read through that prefix; arrays and vectors also report their stores.
+///
+/// # Safety
+/// `ptr` must be the value pointer of a live GC allocation whose Rust type name is `name`, and the collector must be
+/// asleep (see `gc_arena::Mutation::wiiflash_walk`).
+#[cfg(feature = "wiiflash_census")]
+pub unsafe fn m130_census_visit<'gc>(c: &mut crate::wiiflash_m130_census::Census<'gc>, name: &'static str, ptr: *const (), size: usize) {
+    if name == core::any::type_name::<crate::avm2::property_map::FrozenTraits<'gc>>() {
+        let m = unsafe { &*(ptr as *const crate::avm2::property_map::FrozenTraits<'gc>) };
+        let (n, cap, bytes) = m.stats();
+        c.pmaps += 1;
+        c.pmap_names += n as u64;
+        c.pmap_cap += cap as u64;
+        c.pmap_bytes += bytes as u64;
+        return;
+    }
+    if name == crate::avm2::vtable::m130_vtable_type_name() {
+        let v = unsafe { crate::avm2::vtable::m130_vtable_stats(ptr) };
+        c.vt_count += 1;
+        c.vt_slots += v[0] as u64;
+        c.vt_slot_bytes += (v[0] * v[1]) as u64;
+        c.vt_methods += v[2] as u64;
+        c.vt_method_bytes += (v[2] * v[3]) as u64;
+        c.vt_meta_cap += (v[4] + v[5]) as u64;
+        c.vt_meta_bytes += ((v[4] + v[5]) * (v[6] + 1)) as u64;
+        return;
+    }
+    let short = name.trim_end_matches("<'_>");
+    if !name.starts_with("ruffle_core::avm2::object::") || !short.ends_with("ObjectData") {
+        return;
+    }
+    let kind = short.rsplit("::").next().unwrap_or(short);
+    let base = unsafe { &*(ptr as *const ScriptObjectData<'gc>) };
+    base.m130_census(c, size, kind);
+    if name == core::any::type_name::<array_object::ArrayObjectData<'gc>>() {
+        unsafe { array_object::m130_visit(ptr, c) };
+    } else if name == core::any::type_name::<vector_object::VectorObjectData<'gc>>() {
+        unsafe { vector_object::m130_visit(ptr, c) };
+    } else if kind == "FunctionObjectData" {
+        c.functions += 1;
+    }
 }

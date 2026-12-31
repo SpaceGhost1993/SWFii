@@ -1,0 +1,33 @@
+SWFii forwarder channel - credits and licensing
+================================================
+
+Contributed by cmyksoda (https://github.com/cmyksoda): the Wii and vWii System Menu
+forwarder channels for SWFii (banner, icon, banner sound, splash screens, the Python
+build and verification toolchain) and the Exit-to-HBC technical guidance used by
+SWFii's own (independently written) exit code.
+
+Source received as swfii-forwarder-source.zip
+(SHA-256 3525257b269444695a1c5083122f65150304cf10b93e2244dbbbad185296922a).
+Changes made in the SWFii repository (GPL section 5a notice):
+- README.md: the two placeholders were filled in (SWFii link and author), 2026-12-02.
+- build/tools/wiilib.py: the hard-coded Wii common key was removed, 2026-12-03; the build now
+  reads the builder's own copy from build/keys/common-key.bin or WII_COMMON_KEY (see
+  build/keys/README.txt). Nintendo's key is not distributed here. Nothing else changed.
+
+Licensing - kept separate from SWFii
+------------------------------------
+- The forwarder/ folder is the contributor's work under the GNU General Public License,
+  version 3 or later (forwarder/LICENSE), and contains or is built from other GPL works
+  (FCE Ultra GX forwarder, NAND loader and banner archive by Tantric and others; FIX94's
+  tiny vWii NAND loader, GPL-2.0). See forwarder/README.md and forwarder/BUILDING.md.
+- Nothing in forwarder/ is compiled into or linked with SWFii's boot.dol. SWFii itself
+  stays under its own licences (see the main README and LICENSES/).
+- SWFii's Exit-to-HBC code (host.c, src/m122.rs) is an independent implementation using
+  libogc's documented WII_Initialize / WII_LaunchTitle API; no forwarder or GodModeWii
+  (GPL-3.0) code was copied into SWFii. GodModeWii's exit_to_loader served as the reference
+  for the behaviour.
+- The Russo One font (build/fonts/) is under the SIL Open Font License 1.1.
+- The donor channel WADs, the Wii Radio Channel banner and Benzin are NOT included
+  (see BUILDING.md); no prebuilt forwarder WAD is included in this repository.
+- Game art in the banner tiles, the SWFii and Ruffle logos and the Run 2 banner music
+  remain the property of their owners (see forwarder/README.md).

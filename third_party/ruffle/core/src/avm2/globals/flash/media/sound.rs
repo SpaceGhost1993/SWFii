@@ -286,10 +286,26 @@ pub fn load_compressed_data_from_byte_array<'gc>(
         return Err(make_error_2084(activation));
     };
 
+    // WiiFlash Mission 119 (S4): large MP3 bytes go to the SD media cache and are streamed from there
+    #[cfg(feature = "audio")]
+    let spilled = crate::backend::audio::wiiflash_m119::spill_bytes(bytes).and_then(|p| {
+        match activation.context.audio.wiiflash_register_mp3_file(&p, 0, bytes.len() as u64)? {
+            Ok(h) => Some(h),
+            Err(e) => {
+                crate::backend::audio::wiiflash_m119::log(format!("M119 ByteArray sound: not streamed ({e}); kept in memory"));
+                None
+            }
+        }
+    });
+    #[cfg(not(feature = "audio"))]
+    let spilled = None;
     // FIXME - determine the actual error thrown by Flash Player
-    let handle = activation.context.audio.register_mp3(bytes).map_err(|e| {
-        Error::rust_error(format!("Failed to register sound from bytearray: {e:?}").into())
-    })?;
+    let handle = match spilled {
+        Some(h) => h,
+        None => activation.context.audio.register_mp3(bytes).map_err(|e| {
+            Error::rust_error(format!("Failed to register sound from bytearray: {e:?}").into())
+        })?,
+    };
 
     let progress_evt =
         EventObject::progress_event(activation, "progress", bytes.len(), bytes.len());

@@ -75,7 +75,15 @@ pub fn begin_bitmap_fill<'gc>(
         let is_repeating = args.get_bool(2);
         let is_smoothed = args.get_bool(3);
 
-        let handle = bitmap.bitmap_handle(activation.gc(), activation.context.renderer);
+        // WiiFlash Mission 138 (B): no texture even after the recovery = the fill is not set (counted), no panic
+        let Some(handle) = bitmap.wiiflash_try_handle(activation.gc(), activation.context.renderer) else {
+            // WiiFlash Mission 139 (A): not done for want of memory: Flash's Error #1000 (M138 returned silently)
+            crate::wiiflash_m139::not_done(crate::wiiflash_m139::FILL);
+            if crate::wiiflash_m139::A_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::avm2::error::make_error_1000(activation));
+            }
+            return Ok(Value::Undefined);
+        };
 
         let bitmap = ruffle_render::bitmap::BitmapInfo {
             handle,
@@ -1137,8 +1145,8 @@ impl TriangleData {
             .as_vector_storage()
             .expect("vertices is not a Vector");
 
-        let vertex_pairs = vertex_storage
-            .storage()
+        let vertex_values_m130 = vertex_storage.to_values(); // Mission 130 (B3b): packed store
+        let vertex_pairs = vertex_values_m130
             .as_chunks_exact::<2>()
             .ok_or_else(|| make_error_2004(activation, Error2004Type::ArgumentError))?;
 
@@ -1151,8 +1159,8 @@ impl TriangleData {
                 .as_vector_storage()
                 .expect("indices is not a Vector");
 
-            let index_triples = indices_storage
-                .storage()
+            let index_values_m130 = indices_storage.to_values(); // Mission 130 (B3b): packed store
+            let index_triples = index_values_m130
                 .as_chunks_exact::<3>()
                 .ok_or_else(|| make_error_2004(activation, Error2004Type::ArgumentError))?;
 
@@ -1327,7 +1335,15 @@ pub fn line_bitmap_style<'gc>(
         let is_repeating = args.get_bool(2);
         let is_smoothed = args.get_bool(3);
 
-        let handle = bitmap.bitmap_handle(activation.gc(), activation.context.renderer);
+        // WiiFlash Mission 138 (B): no texture even after the recovery = the fill is not set (counted), no panic
+        let Some(handle) = bitmap.wiiflash_try_handle(activation.gc(), activation.context.renderer) else {
+            // WiiFlash Mission 139 (A): not done for want of memory: Flash's Error #1000 (M138 returned silently)
+            crate::wiiflash_m139::not_done(crate::wiiflash_m139::FILL);
+            if crate::wiiflash_m139::A_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::avm2::error::make_error_1000(activation));
+            }
+            return Ok(Value::Undefined);
+        };
 
         let bitmap = ruffle_render::bitmap::BitmapInfo {
             handle,

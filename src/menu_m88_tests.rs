@@ -90,9 +90,11 @@ fn m88_unified_defaults_are_the_nunchuk_defaults_and_change_nothing_for_a_remote
     assert_eq!((v.map[16], v.map[17], v.sticks[0]), (Binding::key(225), Binding::key(44), 1), "C = Shift, Z = Space, stick = arrows");
     // Every Wii Remote button keeps the M87 Wiimote (Vertical) default.
     let m87 = Profile::default();
-    for b in (0..20).filter(|b| !crate::menu::NUNCHUK_BUTTONS.contains(b)) {
+    // Mission 132 (GitHub #2): except button 1 (index 14), now R by default.
+    for b in (0..20).filter(|b| !crate::menu::NUNCHUK_BUTTONS.contains(b) && *b != 14) {
         assert_eq!(v.map[b], m87.map[b], "button {b}");
     }
+    assert_eq!(v.map[14], Binding::key(21), "M132: button 1 = R");
     // The sideways Remote is untouched.
     let h = defaults_for(Choice::RemoteHorizontal, &remote());
     assert_eq!((h.map[10], h.map[11], h.map[12], h.map[13], h.map[15], h.map[14]), (Binding::key(80), Binding::key(79), Binding::key(81), Binding::key(82), Binding::key(44), Binding::key(29)));

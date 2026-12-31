@@ -29,12 +29,19 @@ pub struct CullTest {
     pub sent: [[u64; 5]; 2],
 }
 
-fn resolved<'a>(v: Verts<'a>, out: &mut Vec<GxVertex>) -> (&'a [GxVertex], Vec<usize>) {
+fn resolved<'a>(v: Verts<'a>, out: &'a mut Vec<GxVertex>) -> (&'a [GxVertex], Vec<usize>) {
     match v {
-        Verts::Indexed { buf, count, idx } => {
+        Verts::Indexed { buf, count, idx, uni: None } => {
             let all = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const GxVertex, count) };
             out.clear();
             (all, idx.iter().map(|&i| i as usize).collect())
+        }
+        Verts::Indexed { buf, count, idx, uni } => {
+            // Mission 144 (F2): compact layout expanded into `out` (directly indexed)
+            out.clear();
+            out.extend((0..count).map(|i| crate::device::indexed_vertex(buf, count, uni, i)));
+            let ix = idx.iter().map(|&i| i as usize).collect();
+            (&out[..], ix)
         }
         Verts::Direct(d) => (d, (0..d.len()).collect()),
     }

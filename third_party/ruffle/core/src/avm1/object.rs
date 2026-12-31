@@ -262,6 +262,10 @@ impl<'gc> Object<'gc> {
         if name.is_empty() {
             return Ok(());
         }
+        // WiiFlash Mission 140 (B): an existing plain key of a plain object: one lookup (m140-avm1-off.txt: off)
+        if crate::wiiflash_m140::set_on() && self.wiiflash_m140_set_own(name, value, activation) {
+            return Ok(());
+        }
 
         let (this, mut proto) = if let Some(super_object) = self.as_super_object() {
             (super_object.this(), super_object.proto(activation))

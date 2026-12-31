@@ -42,6 +42,11 @@ pub struct BitmapCharacter<'gc> {
     /// The bitmap class set by `SymbolClass` - this is used when we instantaite
     /// a `Bitmap` displayobject.
     avm2_class: Lock<BitmapClass<'gc>>,
+    /// WiiFlash Mission 146 (E4): content key (SHA-256 of the defining SWF's body + character id + key version) when
+    /// the SWF was hashed: the renderer may keep this image's exact texture code beyond this load (see
+    /// `RenderBackend::wiiflash_set_bitmap_content_key`).
+    #[collect(require_static)]
+    wiiflash_key: Option<[u8; 36]>,
 }
 
 impl<'gc> BitmapCharacter<'gc> {
@@ -50,7 +55,13 @@ impl<'gc> BitmapCharacter<'gc> {
             compressed,
             handle: OnceCell::default(),
             avm2_class: Lock::new(BitmapClass::NoSubclass),
+            wiiflash_key: None,
         }
+    }
+
+    /// Mission 146 (E4): `new` with a content key.
+    pub fn wiiflash_keyed(compressed: CompressedBitmap, key: Option<[u8; 36]>) -> Self {
+        Self { wiiflash_key: key, ..Self::new(compressed) }
     }
 
     pub fn compressed(&self) -> &CompressedBitmap {
@@ -102,7 +113,7 @@ impl<'gc> BitmapCharacter<'gc> {
             && let Some(mut rows) = ruffle_render::utils::M95LosslessRows::new(l.version, l.format, l.width, l.height, real)
         {
             let _tag = crate::memtag::scope(crate::memtag::TEXTURE);
-            let r = backend.wiiflash_register_rows(&mut rows);
+            let r = backend.wiiflash_register_rows_immutable(&mut rows); // Mission 137: character bitmap
             if r.is_none() {
                 ruffle_render::utils::m95_direct_stats::FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -133,7 +144,29 @@ impl<'gc> BitmapCharacter<'gc> {
                 h
             }
             None => {
-                let decoded = self.compressed.wiiflash_decode_recovering(backend)?;
+                // Mission 137 (A2): a whole decode still refused after the renderer released memory becomes a deferred
+                // handle (built at a later draw from the exact source) instead of the must-succeed decode (FATAL).
+                let decoded = if m102 && ruffle_render::utils::WIIFLASH_M137_DEFER_DECODE.load(std::sync::atomic::Ordering::Relaxed) {
+                    match self.compressed.wiiflash_decode_soft(backend) {
+                        Err(e) if ruffle_render::utils::m95_is_refusal(&e) => {
+                            let s = self.compressed.size();
+                            match backend.wiiflash_register_deferred(s.width.into(), s.height.into()) {
+                                Some(h) => {
+                                    ruffle_render::utils::m137_stats::DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    crate::wiiflash_profile::M102_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    return self.m137_finish(backend, h);
+                                }
+                                None => {
+                                    ruffle_render::utils::m137_stats::MUST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    ruffle_render::utils::m95_must(|| self.compressed.wiiflash_decode_once())?
+                                }
+                            }
+                        }
+                        r => r?,
+                    }
+                } else {
+                    self.compressed.wiiflash_decode_recovering(backend)?
+                };
                 crate::memtag::counters::add(&crate::memtag::counters::BITMAP_DECODES, 1);
                 crate::memtag::counters::add(
                     &crate::memtag::counters::BITMAP_DECODE_BYTES,
@@ -146,6 +179,11 @@ impl<'gc> BitmapCharacter<'gc> {
                 }
             }
         } };
+        self.m137_finish(backend, new_handle)
+    }
+
+    /// Mission 137: the end of a registration (rebuild sources, handle kept), shared by the deferred path (A2).
+    fn m137_finish(&self, backend: &mut dyn RenderBackend, new_handle: BitmapHandle) -> Result<BitmapHandle, RenderError> {
         // WiiFlash Mission 94: a texture made from bytes inside the movie data can be rebuilt from them (same decode),
         // so the backend may release it while it is idle. Owned (copied) bytes are not given: no second copy is made.
         if crate::wiiflash_profile::m94_bitmap_sources() && self.compressed.wiiflash_zero_copy() {
@@ -162,6 +200,55 @@ impl<'gc> BitmapCharacter<'gc> {
                         .map(|r| Box::new(r) as Box<dyn ruffle_render::bitmap::WiiflashRows>)
                 }));
             }
+            // Mission 133 (M5): a JPEG's texture is built from rows too (no RGB24 + RGBA whole images: JFC's 2400x750
+            // JPEG3 arena backgrounds needed ~14 MB at once for a texture downscaled to 1024 wide).
+            if let CompressedBitmap::Jpeg { data, alpha, .. } = &self.compressed
+                && ruffle_render::utils::WIIFLASH_M133_JPEG_ROWS.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let (data, alpha) = (data.clone(), alpha.clone());
+                // Mission 142 (D3): shared by this bitmap's sources (see M133JpegRows::new_owned)
+                let no_stream = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // Mission 144 (E3): the alpha channel's one-time size check, shared by this bitmap's sources
+                let alpha_state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(ruffle_render::utils::M144_ALPHA_UNKNOWN));
+                backend.wiiflash_set_bitmap_rows_source(&new_handle, Box::new(move || {
+                    let _tag = crate::memtag::scope(crate::memtag::BITMAP_DECODE);
+                    if ruffle_render::utils::WIIFLASH_M142_JPEG_STREAM.load(std::sync::atomic::Ordering::Relaxed)
+                        && ruffle_render::utils::WIIFLASH_M144_ALPHA_STREAM.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        // Mission 144 (E3): the alpha bytes are owned too (a cheap clone of the movie reference; a card
+                        // copy is moved), so the alpha channel is inflated row by row with the JPEG rows
+                        let owner: std::sync::Arc<dyn AsRef<[u8]>> = std::sync::Arc::new(M95Bytes(data.wiiflash_real_owned()?));
+                        let a: Option<std::sync::Arc<dyn AsRef<[u8]>>> = match &alpha {
+                            Some(a) => Some(std::sync::Arc::new(M95Bytes(a.wiiflash_real_owned()?))),
+                            None => None,
+                        };
+                        return ruffle_render::utils::M133JpegRows::new_owned_m144(owner, a.map(ruffle_render::utils::M144AlphaIn::Owned),
+                                                                                    no_stream.clone(), Some(&alpha_state))
+                            .map(|r| Box::new(r) as Box<dyn ruffle_render::bitmap::WiiflashRows>);
+                    }
+                    let a = match &alpha {
+                        Some(a) => Some(a.wiiflash_real().ok()?),
+                        None => None,
+                    };
+                    if ruffle_render::utils::WIIFLASH_M142_JPEG_STREAM.load(std::sync::atomic::Ordering::Relaxed) {
+                        // the bytes stay with the source (a cheap clone of the movie reference; a card copy is moved)
+                        let owner: std::sync::Arc<dyn AsRef<[u8]>> = std::sync::Arc::new(M95Bytes(data.wiiflash_real_owned()?));
+                        return ruffle_render::utils::M133JpegRows::new_owned(owner, a.as_deref(), no_stream.clone())
+                            .map(|r| Box::new(r) as Box<dyn ruffle_render::bitmap::WiiflashRows>);
+                    }
+                    let d = data.wiiflash_real().ok()?;
+                    ruffle_render::utils::M133JpegRows::new(&d, a.as_deref())
+                        .map(|r| Box::new(r) as Box<dyn ruffle_render::bitmap::WiiflashRows>)
+                }));
+            }
+        }
+        // Mission 146 (E4): an immutable image with an exact rebuild source and a content key: the renderer may keep
+        // its texture code past this load and restore it at the first build of the same image in a later load.
+        if let Some(key) = self.wiiflash_key
+            && crate::wiiflash_profile::m94_bitmap_sources()
+            && self.compressed.wiiflash_zero_copy()
+        {
+            backend.wiiflash_set_bitmap_content_key(&new_handle, key);
         }
         // FIXME - do we ever want to release this handle, to avoid taking up GPU memory?
         self.handle.set(new_handle.clone()).unwrap();
@@ -182,6 +269,8 @@ pub enum CompressedBitmap {
         height: u32,
     },
     Lossless(LosslessBitmap),
+    /// WiiFlash Mission 128 (J): the pixels live only in this (adopted) texture; read back on use.
+    WiiflashGpu { handle: ruffle_render::bitmap::BitmapHandle, width: u32, height: u32 },
 }
 
 /// WiiFlash Mission 34 (from the Mission 33 prototype): the bytes of an embedded bitmap, either owned (as before) or a
@@ -258,6 +347,7 @@ impl CompressedBitmap {
                 matches!(data, AssetBytes::Body(_)) && alpha.as_ref().is_none_or(|a| matches!(a, AssetBytes::Body(_)))
             }
             CompressedBitmap::Lossless(l) => matches!(l.data, AssetBytes::Body(_)),
+            CompressedBitmap::WiiflashGpu { .. } => false,
         }
     }
     pub fn size(&self) -> BitmapSize {
@@ -270,6 +360,7 @@ impl CompressedBitmap {
                 width: define_bits_lossless.width.into(),
                 height: define_bits_lossless.height.into(),
             },
+            CompressedBitmap::WiiflashGpu { width, height, .. } => BitmapSize { width: *width, height: *height },
         }
     }
     /// WiiFlash Mission 95: `decode`; a refused whole-image reservation (lossless) is retried once with a
@@ -301,6 +392,23 @@ impl CompressedBitmap {
         }
     }
 
+    /// WiiFlash Mission 137 (A2): `wiiflash_decode_recovering` without the must-succeed last attempt: a reservation
+    /// still refused after the renderer released what it could returns the refusal error.
+    pub fn wiiflash_decode_soft(&self, backend: &mut dyn RenderBackend) -> Result<RenderBitmap<'static>, RenderError> {
+        match self.wiiflash_decode_once() {
+            Err(e) if ruffle_render::utils::m95_is_refusal(&e) => {
+                let s = self.size();
+                backend.wiiflash_reclaim(s.width as usize * s.height as usize * 4);
+                let r = self.wiiflash_decode_once();
+                if r.is_ok() {
+                    ruffle_render::utils::m95_direct_stats::RETRY_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                r
+            }
+            r => r,
+        }
+    }
+
     /// One decode (M94 `decode`); with M95 a refused lossless reservation returns the refusal error.
     pub fn wiiflash_decode_once(&self) -> Result<RenderBitmap<'static>, RenderError> {
         let _tag = crate::memtag::scope(crate::memtag::BITMAP_DECODE);
@@ -326,6 +434,17 @@ impl CompressedBitmap {
                 height: l.height,
                 data: l.data.wiiflash_real()?,
             }),
+            CompressedBitmap::WiiflashGpu { handle, width, height } => {
+                // Mission 155.2 (H): refused = the decoder's "memory refused" (TooLarge), not the end of the program
+                let mut v: Vec<u8> = Vec::new();
+                let n = *width as usize * *height as usize * 4;
+                v.try_reserve_exact(n).map_err(|_| RenderError::TooLarge)?;
+                v.resize(n, 0);
+                if !ruffle_render::backend::wiiflash_m128_readback(handle, *width, *height, &mut v) {
+                    return Err(RenderError::Unimplemented("Mission 128: texture readback failed".into()));
+                }
+                Ok(RenderBitmap::new(*width, *height, ruffle_render::bitmap::BitmapFormat::Rgba, v))
+            }
         }
     }
 }

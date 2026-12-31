@@ -28,7 +28,7 @@ pub fn apply_overlap() -> bool {
     want && ok
 }
 
-static PREV: Mutex<([u64; 12], [u32; 8], u32)> = Mutex::new(([0; 12], [0; 8], 0));
+pub(crate) static PREV: Mutex<([u64; 12], [u32; 8], u32)> = Mutex::new(([0; 12], [0; 8], 0));
 
 /// One Measure Gameplay line for this measurement window (differences since the previous call).
 pub fn line() -> String {

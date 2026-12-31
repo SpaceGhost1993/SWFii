@@ -13,7 +13,7 @@ use gc_arena::Collect;
 use swf::TagCode;
 
 mod __ruffle__;
-mod array;
+pub(crate) mod array; // Mission 155.2: qsort shared with wiiflash_m1552
 mod avmplus;
 mod boolean;
 mod class;
@@ -520,6 +520,8 @@ pub fn init_early_classes<'gc>(
 
     class_class.link_prototype(activation.context, class_proto);
     class_class.link_type(mc, class_proto);
+    object_class.m156_share_proto(mc); // Mission 156 (E1)
+    class_class.m156_share_proto(mc);
 
     // At this point, we need both early classes to be available in `SystemClasses`
     // in order to call `into_finished_class` on both ClassObjects.

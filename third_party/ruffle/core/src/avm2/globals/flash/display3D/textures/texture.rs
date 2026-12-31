@@ -60,8 +60,10 @@ pub fn do_copy<'gc>(
             return Ok(());
         }
     };
-    texture.context3d().copy_bitmapdata_to_texture(
-        &bitmap_data.sync(activation.context.renderer).borrow(),
+    let m1552_src = bitmap_data.sync(activation.context.renderer);
+    texture.context3d().m1552_upload(
+        &mut *activation.context.renderer,
+        &m1552_src.borrow(),
         texture.handle(),
         side,
     );
@@ -126,8 +128,10 @@ pub fn upload_from_bitmap_data<'gc>(
         if let Some(source) = source_obj.as_bitmap_data() {
             let mip_level = args.get_u32(1);
             if mip_level == 0 {
-                texture.context3d().copy_bitmapdata_to_texture(
-                    &source.sync(activation.context.renderer).borrow(),
+                let m1552_src = source.sync(activation.context.renderer);
+                texture.context3d().m1552_upload(
+                    &mut *activation.context.renderer,
+                    &m1552_src.borrow(),
                     texture.handle(),
                     0,
                 );

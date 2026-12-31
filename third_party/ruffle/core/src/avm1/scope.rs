@@ -161,6 +161,27 @@ impl<'gc> Scope<'gc> {
     /// Because scopes are object chains, the same rules for `Object::get`
     /// still apply here. This function is allowed to yield `None` to indicate
     /// that the result will be calculated on the AVM stack.
+    /// WiiFlash Mission 146 (B3): the object of the first level `resolve` tests for an own value (`wiiflash_m75_own`),
+    /// after its empty-locals skips (M71); None when `resolve` would not test one that way first (removed clip, the
+    /// M36/M75 switches off, end of chain).
+    pub fn wiiflash_m146_first_level(&self) -> Option<Object<'gc>> {
+        if !(crate::wiiflash_profile::m36_scope_fast() && crate::wiiflash_profile::m75_on(2)) {
+            return None;
+        }
+        let mut scope = self;
+        loop {
+            let values = scope.values;
+            if let Some(clip) = values.as_display_object() {
+                return (!clip.avm1_removed()).then_some(values);
+            }
+            if crate::wiiflash_profile::m71_on(4) && values.wiiflash_m71_empty_plain() {
+                scope = Gc::as_ref(scope.parent?);
+                continue;
+            }
+            return Some(values);
+        }
+    }
+
     pub fn resolve(
         &self,
         name: AvmString<'gc>,

@@ -66,6 +66,20 @@ pub struct VectorObjectData<'gc> {
 }
 
 impl<'gc> VectorObject<'gc> {
+    /// WiiFlash Mission 131 (G1): address of the object's data and its element store (see VectorStorage::m131_wide_raw).
+    pub fn m131_raw(self) -> (usize, Option<(usize, usize, usize, usize)>) {
+        (Gc::as_ptr(self.0) as usize, self.0.vector.borrow().m131_wide_raw())
+    }
+    /// WiiFlash Mission 156 (E1): where the element store stands in this object's data (bytes from its start).
+    pub fn m156_store_at(self) -> usize {
+        self.0.vector.borrow().m156_store_addr() - Gc::as_ptr(self.0) as usize
+    }
+
+    /// WiiFlash Mission 131 (G1): size of the object's data (the probe reads words only inside it).
+    pub fn m131_data_size() -> usize {
+        std::mem::size_of::<VectorObjectData<'static>>()
+    }
+
     /// Wrap an existing vector in an object.
     pub fn from_vector(
         vector: VectorStorage<'gc>,
@@ -320,5 +334,23 @@ impl<'gc> TObject<'gc> for VectorObject<'gc> {
         } else {
             Ok(Value::Null)
         }
+    }
+}
+
+/// Mission 130 (A1, diagnostic census): length/capacity and element tags of one Vector (reads only).
+#[cfg(feature = "wiiflash_census")]
+pub(super) unsafe fn m130_visit<'gc>(ptr: *const (), c: &mut crate::wiiflash_m130_census::Census<'gc>) {
+    let d = unsafe { &*(ptr as *const VectorObjectData<'gc>) };
+    let Ok(v) = d.vector.try_borrow() else { return };
+    let (len, cap, _elem) = v.m130_storage();
+    c.vectors += 1;
+    c.vector_len += len as u64;
+    c.vector_cap += cap as u64;
+    c.vector_cap_bytes += (cap * _elem) as u64;
+    if _elem == std::mem::size_of::<crate::avm2::Value<'gc>>() && std::mem::size_of::<crate::avm2::Value<'gc>>() != std::mem::size_of::<crate::avm2::packed_value::PackedValue<'gc>>() {
+        c.vectors_wide += 1;
+    }
+    for x in v.iter() {
+        c.vector_tags.add(&x);
     }
 }

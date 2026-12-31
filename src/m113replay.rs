@@ -13,14 +13,85 @@
 //! Optional second line `measure_at=<update>`: Measure Gameplay starts by itself when that recorded update is reached
 //! (same starting point in every run). When the recording ends the game continues live (controllers, real clock).
 use crate::inputrec::{self, Step};
-use std::collections::VecDeque;
+
+/// Mission 156 (A1): the recorded steps in a few bytes each. The list of a 19,000-update recording took 768 KiB (24 bytes
+/// per step) during the whole replay: memory a player's game has, so a replay ran out earlier than the game it repeats.
+/// Tick: the tick length and frame count only when they change, the clock as a difference. Exact (bit for bit).
+#[derive(Default)]
+struct Steps {
+    b: Vec<u8>,
+    at: usize,
+    dt: u64,
+    frames: u32,
+    timer: u32,
+}
+impl Steps {
+    fn new(steps: Vec<Step>) -> Self {
+        let mut s = Steps::default();
+        for st in &steps {
+            match st {
+                Step::Frame => s.b.push(0),
+                Step::MouseInStage(v) => s.b.push(1 + *v as u8),
+                Step::Event(e) => {
+                    s.b.push(3);
+                    s.b.extend_from_slice(&(e.len() as u32).to_le_bytes());
+                    s.b.extend_from_slice(e.as_bytes());
+                }
+                Step::Tick { dt, timer, frames } => {
+                    let d = timer.wrapping_sub(s.timer);
+                    if dt.to_bits() == s.dt && *frames == s.frames && d < 0xFFFF {
+                        s.b.push(4);
+                        s.b.extend_from_slice(&(d as u16).to_le_bytes());
+                    } else {
+                        s.b.push(5);
+                        s.b.extend_from_slice(&dt.to_bits().to_le_bytes());
+                        s.b.extend_from_slice(&frames.to_le_bytes());
+                        s.b.extend_from_slice(&timer.to_le_bytes());
+                    }
+                    (s.dt, s.frames, s.timer) = (dt.to_bits(), *frames, *timer);
+                }
+            }
+        }
+        s.b.shrink_to_fit();
+        (s.dt, s.frames, s.timer) = (0, 0, 0);
+        s
+    }
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let v = self.b.get(self.at..self.at + N)?.try_into().ok()?;
+        self.at += N;
+        Some(v)
+    }
+    fn pop_front(&mut self) -> Option<Step> {
+        let [k] = self.take::<1>()?;
+        Some(match k {
+            0 => Step::Frame,
+            1 | 2 => Step::MouseInStage(k == 2),
+            3 => {
+                let n = u32::from_le_bytes(self.take()?) as usize;
+                let t = std::str::from_utf8(self.b.get(self.at..self.at + n)?).ok()?.to_string();
+                self.at += n;
+                Step::Event(t)
+            }
+            4 => {
+                self.timer = self.timer.wrapping_add(u16::from_le_bytes(self.take()?) as u32);
+                Step::Tick { dt: f64::from_bits(self.dt), timer: self.timer, frames: self.frames }
+            }
+            _ => {
+                self.dt = u64::from_le_bytes(self.take()?);
+                self.frames = u32::from_le_bytes(self.take()?);
+                self.timer = u32::from_le_bytes(self.take()?);
+                Step::Tick { dt: f64::from_bits(self.dt), timer: self.timer, frames: self.frames }
+            }
+        })
+    }
+}
 
 pub const SWITCH: &str = "sd:/wiiflash/m113-replay.txt";
 const DIR: &str = "sd:/wiiflash/";
 
 pub struct Replay {
     pub file: String,
-    steps: VecDeque<Step>,
+    steps: Steps,
     keys: Vec<ruffle_core::events::KeyDescriptor>,
     /// Recorded updates (T and F steps) in all / replayed so far.
     pub total: u32,
@@ -77,7 +148,7 @@ pub fn from_text(file: &str, text: &str, swf_name: &str, measure_at: Option<u32>
         }
     }
     let notes = format!("{} bad lines{}", sc.bad_lines, sc.ended.as_ref().map(|e| format!(", recording ended: {e}")).unwrap_or_default());
-    Ok(Replay { file: file.trim_start_matches(DIR).to_string(), steps: sc.steps.into(), keys: inputrec::key_table(), total, done: 0,
+    Ok(Replay { file: file.trim_start_matches(DIR).to_string(), steps: Steps::new(sc.steps), keys: inputrec::key_table(), total, done: 0,
         frames_total, frames_done: 0, bad_events: 0, finished: false, seed: sc.seed, caps: sc.caps, saves: sc.saves,
         header: sc.header, notes, measure_at })
 }
@@ -147,7 +218,7 @@ impl Replay {
             ruffle_core::wiiflash_profile::M113_REPLAY_TIME.store(u32::MAX, Relaxed);
             ruffle_core::wiiflash_inputlog::set_forced_frames(None);
             ruffle_core::wiiflash_inputlog::clear_replay();
-            self.steps = VecDeque::new();
+            self.steps = Steps::default();
         }
     }
 
@@ -174,6 +245,20 @@ impl Drop for Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn m156_packed_steps_are_the_recorded_ones() {
+        let t = |dt, timer, frames| Step::Tick { dt, timer, frames };
+        let v = vec![Step::Frame, t(16.6667, 40, 1), t(16.6667, 80, 1), Step::Event("mm 1 2".into()), t(16.6667, 65_615, 1), t(16.6667, 131_149, 1),
+            t(16.6667, 131_100, 1), t(33.3, 131_140, 2), Step::MouseInStage(true), Step::MouseInStage(false), Step::Event(String::new()),
+            t(-0.0, u32::MAX, 0), t(0.0, 5, 0), Step::Event("kd \u{e9}".into())];
+        let mut p = Steps::new(v.clone());
+        let mut got = Vec::new();
+        while let Some(s) = p.pop_front() {
+            got.push(s);
+        }
+        assert_eq!(format!("{got:?}"), format!("{v:?}"));
+        assert!(p.b.len() < v.len() * 12);
+    }
     #[test]
     fn switch_file_names_and_measure_point() {
         assert_eq!(named_file(""), inputrec::LOG);

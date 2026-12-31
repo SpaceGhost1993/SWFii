@@ -12,6 +12,21 @@ use std::ops::Deref;
 pub struct AvmString<'gc>(Gc<'gc, AvmStringRepr<'gc>>);
 
 impl<'gc> AvmString<'gc> {
+    /// WiiFlash Mission 130 (B3): the GC pointer (for packed slot values).
+    #[inline(always)]
+    pub fn m130_raw(self) -> *const () {
+        Gc::as_ptr(self.0) as *const ()
+    }
+
+    /// WiiFlash Mission 130 (B3): rebuilds the string from `m130_raw`.
+    ///
+    /// # Safety
+    /// `p` must come from `m130_raw` of a string that is still alive (reachable through a traced holder).
+    #[inline(always)]
+    pub unsafe fn m130_from_raw(p: *const ()) -> Self {
+        Self(unsafe { Gc::from_ptr(p as *const AvmStringRepr<'gc>) })
+    }
+
     /// Turns a string to a fully owned (non-dependent) managed string.
     #[cfg_attr(feature="wiiflash_alloc_origins",track_caller)]
     pub(super) fn to_fully_owned(self, mc: &Mutation<'gc>) -> Gc<'gc, AvmStringRepr<'gc>> {
@@ -96,7 +111,23 @@ impl<'gc> AvmString<'gc> {
         left: AvmString<'gc>,
         right: AvmString<'gc>,
     ) -> AvmString<'gc> {
-        if left.is_empty() {
+        Self::wiiflash_try_concat(mc, left, right).unwrap_or_else(|| {
+            let mut out = WString::with_capacity(left.len() + right.len(), left.is_wide() || right.is_wide());
+            out.push_str(&left);
+            out.push_str(&right);
+            Self::new(mc, out)
+        })
+    }
+
+    /// WiiFlash Mission 156 (J1): `concat`, but the room to grow (as much again as the text) is only taken when it can be
+    /// had, else the exact size; None = not even that (nothing done). Texts below 4 KiB are not checked.
+    #[cfg_attr(feature="wiiflash_alloc_origins",track_caller)]
+    pub fn wiiflash_try_concat(
+        mc: &Mutation<'gc>,
+        left: AvmString<'gc>,
+        right: AvmString<'gc>,
+    ) -> Option<AvmString<'gc>> {
+        Some(if left.is_empty() {
             right
         } else if right.is_empty() {
             left
@@ -116,12 +147,24 @@ impl<'gc> AvmString<'gc> {
             } else {
                 new_size * 2
             };
+            let wide = left.is_wide() || right.is_wide();
+            let room = |n: usize| {
+                let bytes = n << wide as usize;
+                bytes < 4096 || Vec::<u8>::new().try_reserve_exact(bytes).is_ok()
+            };
+            let new_capacity = if room(new_capacity) {
+                new_capacity
+            } else if room(new_size) {
+                new_size
+            } else {
+                return None;
+            };
 
-            let mut out = WString::with_capacity(new_capacity, left.is_wide() || right.is_wide());
+            let mut out = WString::with_capacity(new_capacity, wide);
             out.push_str(&left);
             out.push_str(&right);
             Self::new(mc, out)
-        }
+        })
     }
 
     #[inline]

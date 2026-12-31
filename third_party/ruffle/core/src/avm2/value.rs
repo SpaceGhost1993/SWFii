@@ -39,8 +39,10 @@ pub enum Hint {
 }
 
 /// An AVM2 value.
+/// WiiFlash Mission 156 (F1): with split slots on a 32-bit target the layout is fixed: type byte at 0, payload at 8..16.
 #[derive(Clone, Copy, Collect, Debug)]
 #[collect(no_drop)]
+#[cfg_attr(all(feature = "wiiflash_split_slots", target_pointer_width = "32"), repr(C, u8))]
 pub enum Value<'gc> {
     Undefined,
     Null,
@@ -60,6 +62,7 @@ pub enum Value<'gc> {
 
 // This type is used very frequently, so make sure it doesn't unexpectedly grow.
 const _: () = assert!(size_of::<Value<'_>>() <= 16);
+const _: () = assert!(size_of::<Option<Value<'_>>>() <= 16); // WiiFlash Mission 156: also with the fixed layout
 
 impl<'gc> From<AvmString<'gc>> for Value<'gc> {
     #[inline(always)]
@@ -1564,6 +1567,15 @@ impl<'gc> Value<'gc> {
         activation: &mut Activation<'_, 'gc>,
         class: Class<'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
+        // WiiFlash Mission 155 (D7): the usual case (an object or null, a class that is no builtin type) first; for such a
+        // class none of the builtin rules below apply.
+        if class.m129_not_builtin() {
+            match self {
+                Value::Object(o) if o.is_of_type(class) => return Ok(*self),
+                Value::Undefined | Value::Null => return Ok(Value::Null),
+                _ => {}
+            }
+        }
         if class.is_builtin_int() {
             return Ok(self.coerce_to_i32(activation)?.into());
         }
@@ -1636,6 +1648,10 @@ impl<'gc> Value<'gc> {
     /// example, 5 is simultaneously an instance of `int`, `uint`, and
     /// `Number`.
     pub fn is_of_type(&self, type_class: Class<'gc>) -> bool {
+        // WiiFlash Mission 155 (D7): as in coerce_to_type
+        if type_class.m129_not_builtin() {
+            return self.as_object().is_some_and(|o| o.is_of_type(type_class));
+        }
         if type_class.is_builtin_number() {
             return self.is_number();
         }
@@ -1751,7 +1767,7 @@ impl<'gc> Value<'gc> {
         let type_proto = if let Some(class_object) = class_or_function_object.as_class_object() {
             Some(class_object.prototype())
         } else if let Some(function_object) = class_or_function_object.as_function_object() {
-            function_object.prototype()
+            function_object.prototype(activation.context)
         } else {
             panic!("Object must be either ClassObject or FunctionObject")
         };
@@ -1796,6 +1812,25 @@ impl<'gc> Value<'gc> {
             }
             _ => false,
         }
+    }
+
+    /// WiiFlash Mission 155 (D13): `abstract_eq` for the pairs it decides without conversions or ActionScript; None = ask it.
+    #[inline]
+    pub fn m155_simple_eq(self, other: Value<'gc>) -> Option<bool> {
+        let plain = |o: Object<'gc>| {
+            !matches!(
+                o,
+                Object::XmlObject(_) | Object::XmlListObject(_) | Object::QNameObject(_) | Object::NamespaceObject(_)
+            )
+        };
+        Some(match (self, other) {
+            (Value::Object(a), Value::Object(b)) if plain(a) && plain(b) => Object::ptr_eq(a, b),
+            (Value::Object(o), Value::Null | Value::Undefined) | (Value::Null | Value::Undefined, Value::Object(o)) if plain(o) => false,
+            (Value::Null | Value::Undefined, Value::Null | Value::Undefined) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            _ => return None,
+        })
     }
 
     /// Determine if two values are abstractly equal to each other.

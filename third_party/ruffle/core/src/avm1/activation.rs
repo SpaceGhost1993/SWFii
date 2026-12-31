@@ -30,6 +30,10 @@ use web_time::Instant;
 
 use super::object_reference::MovieClipReference;
 
+/// WiiFlash Mission 143 (A2/A3): executor of predecoded action streams (a child module: same private handlers).
+#[path = "wiiflash_m143_exec.rs"]
+mod wiiflash_m143_exec;
+
 macro_rules! avm_debug {
     ($avm: expr, $($arg:tt)*) => (
         if $avm.show_debug_output() {
@@ -551,10 +555,37 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     pub fn run_actions(&mut self, code: SwfSlice) -> Result<ReturnType<'gc>, Error<'gc>> {
+        self.run_actions_ref(&code)
+    }
+
+    /// WiiFlash Mission 140 (B): `run_actions` without taking the slice (a function call no longer clones its body's
+    /// `SwfSlice`: an Arc increment + decrement, atomic read-modify-writes with barriers on the Wii, per call).
+    pub fn run_actions_ref(&mut self, code: &SwfSlice) -> Result<ReturnType<'gc>, Error<'gc>> {
         let _cpu_profile = crate::wiiflash_profile::scope(crate::wiiflash_profile::AVM1);
-        let mut read = Reader::new(&code.entire_data()[code.start..], self.swf_version());
         // WiiFlash Mission 66: `code` does not change while it runs, so its end is computed once here.
         let code_end = code.as_ref().as_ptr_range().end as usize;
+        // WiiFlash Mission 143 (A2): a block that has a predecoded stream runs through it (plain mode only: no opcode
+        // sampler, no debug output; m143-pcode-off.txt = M142).
+        #[cfg(all(feature = "wiiflash_push_fast", feature = "wiiflash_fast_dispatch"))]
+        if crate::avm1::wiiflash_m143::on()
+            && crate::wiiflash_profile::m74_plain()
+            && !self.context.avm1.show_debug_output()
+            && let Some(stream) = self.context.avm1.wiiflash_m143_lookup(code)
+        {
+            return self.wiiflash_m143_run(code, &stream, code_end);
+        }
+        #[cfg(not(target_os = "rvl-ios"))]
+        if crate::avm1::wiiflash_m146_census::on() {
+            crate::avm1::wiiflash_m146_census::leave();
+        }
+        let read = Reader::new(&code.entire_data()[code.start..], self.swf_version());
+        self.wiiflash_m143_bytes_from(code, read, code_end)
+    }
+
+    /// The byte interpreter's loop from `read` on (WiiFlash Mission 143: out of line, shared by `run_actions_ref` and
+    /// the predecoded executor when a run leaves its stream).
+    #[inline(never)]
+    fn wiiflash_m143_bytes_from<'b>(&mut self, code: &'b SwfSlice, mut read: Reader<'b>, code_end: usize) -> Result<ReturnType<'gc>, Error<'gc>> {
 
         // WiiFlash Mission 74: the step returns true to continue; a Return or an error is written to `exit` (by a cold
         // function) and ends the loop. Without a detailed recording (and with m74 on) the step is the copy compiled
@@ -623,6 +654,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         *since_check += 1;
         if *since_check >= 2000 {
             *since_check = 0;
+            crate::wiiflash_m121::point(); // Mission 121 (B1): escape safe point for loops without calls
             if self.context.update_start.elapsed() >= self.context.max_execution_duration {
                 *out = Err(Error::ExecutionTimeout);
                 return false;
@@ -741,7 +773,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                         0x0c => fast!(self.context.avm1.wiiflash_m70_num2(|b, a| Some(Value::Number(b * a))), action_multiply),
                         0x0d => fast!(self.context.avm1.wiiflash_m70_num2(|b, a| (a != 0.0 || swf_v >= 5).then(|| Value::Number(b / a))), action_divide),
                         0x48 => fast!(self.context.avm1.wiiflash_m70_num2(|b, a| lt(b, a)), action_less_2),
-                        0x49 => simple!(action_equals_2),
+                        // Mission 144 (H5): two Numbers: abstract_eq is a == b || both NaN (value.rs; SWF 5 to_primitive_num
+                        // of a Number is itself), no user code, so the M70 path is exact
+                        0x49 => fast!(crate::wiiflash_m143_pcode::m144_eq_on() && self.context.avm1.wiiflash_m70_num2(|b, a| Some(Value::Bool(a == b || (a.is_nan() && b.is_nan())))), action_equals_2),
                         0x4c => fast!(self.context.avm1.wiiflash_m70_dup(), action_push_duplicate),
                         0x52 => simple!(action_call_method),
                         0x3d => simple!(action_call_function),
@@ -1469,6 +1503,154 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let name_val = self.context.avm1.pop();
         // WiiFlash Mission 63 (tools/patch_m63_getmember.py): popping the object first is the same (no effects).
         let object_val = self.context.avm1.pop();
+        self.wiiflash_m143_get_member_vals(name_val, object_val)
+    }
+
+    /// WiiFlash Mission 146 (B2): `wiiflash_m143_get_member_vals` with the op's site hint (a string name on an object
+    /// tries the hint; everything else is exactly the shared path).
+    #[inline(always)]
+    pub(super) fn wiiflash_m146_get_member_vals_site(&mut self, name_val: Value<'gc>, object_val: Value<'gc>, hint: Option<&crate::wiiflash_m146::Hint>) -> Result<FrameControl<'gc>, Error<'gc>> {
+        if let Some(h) = hint
+            && let (Value::String(name), Value::Object(object)) = (name_val, object_val)
+            && crate::wiiflash_profile::m66_fast()
+        {
+            return self.wiiflash_m146_get_member_site(object, name, Some(h));
+        }
+        self.wiiflash_m143_get_member_vals(name_val, object_val)
+    }
+
+    /// WiiFlash Mission 146 (B2): `wiiflash_m109_get_member_tail` through the site hint (`crate::wiiflash_m146::SITE`).
+    #[inline(always)]
+    pub(super) fn wiiflash_m146_get_member_site(&mut self, object: Object<'gc>, name: AvmString<'gc>, hint: Option<&crate::wiiflash_m146::Hint>) -> Result<FrameControl<'gc>, Error<'gc>> {
+        use crate::wiiflash_m146 as h;
+        let Some(cell) = hint else { return self.wiiflash_m109_get_member_tail(object, name) };
+        let st = cell.get();
+        let index1 = st & h::IDX;
+        let fails = st >> h::SHIFT;
+        if fails >= h::REST_AT {
+            // Resting: count down, then allow REST_AT - 2 more failures.
+            h::count(h::H_REST);
+            cell.set(if index1 <= 1 { (h::REST_AT - 2) << h::SHIFT } else { st - 1 });
+            return self.wiiflash_m109_get_member_tail(object, name);
+        }
+        let swf_v = self.swf_version();
+        if !self.is_case_sensitive() {
+            h::count(h::H_REFUSED);
+            cell.set(h::REST_AT << h::SHIFT | h::REST_RUNS);
+            return self.wiiflash_m109_get_member_tail(object, name);
+        }
+        if index1 != 0 {
+            if let Some(value) = object.wiiflash_m146_hint_get::<false>(name, index1 as usize - 1, swf_v) {
+                h::diag(h::H_HIT);
+                if fails != 0 {
+                    cell.set(index1);
+                }
+                if crate::wiiflash_m109::verify() {
+                    self.wiiflash_m109_verify_get(object, name, value);
+                }
+                self.stack_push(value);
+                return Ok(FrameControl::Continue);
+            }
+            h::count(h::H_FAIL);
+        }
+        // Miss: the normal path, then (no failure streak reached) the index for the next run.
+        let r = self.wiiflash_m109_get_member_tail(object, name);
+        // A failed check or a name that is not an own key both count; REST_AT in a row = rest REST_RUNS runs.
+        let found = match object.wiiflash_m146_hint_index::<false>(name, swf_v) {
+            Some(i) if i < h::IDX as usize => Some(i as u16 + 1),
+            _ => None,
+        };
+        let fails = fails + u16::from(index1 != 0) + u16::from(found.is_none());
+        if fails >= h::REST_AT {
+            cell.set(h::REST_AT << h::SHIFT | h::REST_RUNS);
+        } else {
+            h::count(if found.is_some() { h::H_FILL } else { h::H_NOT_OWN });
+            cell.set(fails << h::SHIFT | found.unwrap_or(0));
+        }
+        r
+    }
+
+    /// WiiFlash Mission 146 (B3): GetVariable of `path` with the op's site hint: a plain name (no `:`, `.`, `/`) whose
+    /// first scope level that the resolve loop examines (`Scope::wiiflash_m146_first_level`) has it as a plain own
+    /// key at the hinted index returns that value, exactly what `resolve` returns there; anything else is `get_variable`.
+    #[inline(always)]
+    pub(super) fn wiiflash_m146_get_variable_site(&mut self, path: AvmString<'gc>, hint: Option<&crate::wiiflash_m146::Hint>) -> Result<Value<'gc>, Error<'gc>> {
+        use crate::wiiflash_m146 as h;
+        if let Some(cell) = hint
+            && crate::wiiflash_profile::m75_on(0)
+            && self.swf_version() >= 7
+        {
+            let st = cell.get();
+            let index1 = st & h::IDX;
+            let fails = st >> h::SHIFT;
+            if fails >= h::REST_AT {
+                h::count(h::V_REST);
+                cell.set(if index1 <= 1 { (h::REST_AT - 2) << h::SHIFT } else { st - 1 });
+                return self.wiiflash_m109_get_variable_tail(path);
+            }
+            // `resolve`'s own first test (`this`, case-sensitive in SWF 7+) comes before any scope level.
+            if path.eq_with_case(b"this", true) || !wiiflash_m75_plain_name(&path) || !self.is_case_sensitive() {
+                h::count(h::V_REFUSED);
+                cell.set(h::REST_AT << h::SHIFT | h::REST_RUNS);
+                return self.wiiflash_m109_get_variable_tail(path);
+            }
+            let swf_v = self.swf_version();
+            let level = self.scope().wiiflash_m146_first_level();
+            if index1 != 0 {
+                if let Some(level) = level
+                    && let Some(value) = level.wiiflash_m146_hint_get::<true>(path, index1 as usize - 1, swf_v)
+                {
+                    h::diag(h::V_HIT);
+                    if fails != 0 {
+                        cell.set(index1);
+                    }
+                    if crate::wiiflash_m109::verify() {
+                        self.wiiflash_m146_verify_var(path, value);
+                    }
+                    return Ok(value);
+                }
+                h::count(h::V_FAIL);
+            }
+            let r = self.wiiflash_m109_get_variable_tail(path);
+            // The level is looked up again: the lookup may have run code.
+            let found = match self.scope().wiiflash_m146_first_level().and_then(|o| o.wiiflash_m146_hint_index::<true>(path, swf_v)) {
+                Some(i) if i < h::IDX as usize => Some(i as u16 + 1),
+                _ => None,
+            };
+            let fails = fails + u16::from(index1 != 0) + u16::from(found.is_none());
+            if fails >= h::REST_AT {
+                cell.set(h::REST_AT << h::SHIFT | h::REST_RUNS);
+            } else {
+                h::count(if found.is_some() { h::V_FILL } else { h::V_NOT_OWN });
+                cell.set(fails << h::SHIFT | found.unwrap_or(0));
+            }
+            return r;
+        }
+        self.wiiflash_m109_get_variable_tail(path)
+    }
+
+    /// WiiFlash Mission 146 (B3) verify mode (PC): `get_variable` must give the hinted value.
+    #[cold]
+    #[inline(never)]
+    fn wiiflash_m146_verify_var(&mut self, path: AvmString<'gc>, fast: Value<'gc>) {
+        let slow = self.wiiflash_m109_get_variable_tail(path);
+        crate::wiiflash_m146::count(crate::wiiflash_m146::V_VERIFY);
+        let same = match (&slow, &fast) {
+            (Ok(Value::Number(a)), Value::Number(b)) => a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+            (Ok(a), b) => a == b,
+            _ => false,
+        };
+        if !same {
+            crate::wiiflash_m146::count(crate::wiiflash_m146::V_DIFF);
+            #[cfg(not(target_os = "rvl-ios"))]
+            println!("m146 verify: GetVariable {path} differs: slow {slow:?} fast {fast:?}");
+        }
+    }
+
+    /// WiiFlash Mission 143 (A3): GetMember once its two operands are popped (shared with the fused Push + GetMember
+    /// head of predecoded streams, so both run exactly this code).
+    #[inline(always)]
+    fn wiiflash_m143_get_member_vals(&mut self, name_val: Value<'gc>, object_val: Value<'gc>) -> Result<FrameControl<'gc>, Error<'gc>> {
         if crate::wiiflash_profile::m63_fast() {
             // undefined/null coerce to a fresh empty object without prototype, whose `get` is always undefined;
             // a primitive name's string conversion has no effects either.
@@ -1512,6 +1694,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     #[inline(always)]
     fn wiiflash_m109_get_member_tail(&mut self, object: Object<'gc>, name: AvmString<'gc>) -> Result<FrameControl<'gc>, Error<'gc>> {
         crate::wiiflash_m109::diag(crate::wiiflash_m109::GM_TOTAL);
+        #[cfg(not(target_os = "rvl-ios"))]
+        if crate::avm1::wiiflash_m146_census::on() {
+            let own = object.wiiflash_m146_own_index(name, self.is_case_sensitive());
+            crate::avm1::wiiflash_m146_census::record(0, object.wiiflash_m112_raw(), own, 0);
+        }
         // WiiFlash Mission 112 (m112-ic-off.txt): the same lookup through the lookup cache.
         if crate::wiiflash_profile::m69_fast()
             && let Some(result) = if crate::wiiflash_m112::ic_on() { object.wiiflash_m112_get(name, self) } else { object.wiiflash_m69_get(name, self) }
@@ -1620,6 +1807,23 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let value = self.wiiflash_m109_get_variable_tail(path)?;
         self.stack_push(value);
 
+        Ok(FrameControl::Continue)
+    }
+
+    /// WiiFlash Mission 146 (B3): `action_get_variable` with the op's site hint.
+    #[inline(always)]
+    pub(super) fn wiiflash_m146_action_get_variable_site(&mut self, hint: Option<&crate::wiiflash_m146::Hint>) -> Result<FrameControl<'gc>, Error<'gc>> {
+        if hint.is_none() {
+            return self.action_get_variable();
+        }
+        let var_path = self.context.avm1.pop();
+        crate::wiiflash_m109::diag(crate::wiiflash_m109::GV_TOTAL);
+        let path = match var_path {
+            Value::String(path) if crate::wiiflash_m109::member_on() => path,
+            _ => var_path.coerce_to_string(self)?,
+        };
+        let value = self.wiiflash_m146_get_variable_site(path, hint)?;
+        self.stack_push(value);
         Ok(FrameControl::Continue)
     }
 
@@ -2133,7 +2337,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         // TODO: Wrong operands?
         let a = self.context.avm1.pop().coerce_to_f64(self)?;
         let b = self.context.avm1.pop().coerce_to_f64(self)?;
-        let result = b % a;
+        let result = crate::ecma_conversions::wiiflash_rem(b, a); // WiiFlash Mission 155 (D5)
         self.context.avm1.push(result.into());
         Ok(FrameControl::Continue)
     }
@@ -2765,6 +2969,61 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let object = object_val.coerce_to_object_or_bare(self)?;
         object.set(name, value, self)?;
 
+        Ok(FrameControl::Continue)
+    }
+
+    /// WiiFlash Mission 146 (B4): SetMember with the op's site hint (a string name on an object, SWF 7+, M140 on);
+    /// anything else is `action_set_member`'s path on the same popped values.
+    #[inline(always)]
+    pub(super) fn wiiflash_m146_action_set_member_site(&mut self, hint: Option<&crate::wiiflash_m146::Hint>) -> Result<FrameControl<'gc>, Error<'gc>> {
+        use crate::wiiflash_m146 as h;
+        let Some(cell) = hint else { return self.action_set_member() };
+        let len = self.context.avm1.wiiflash_m73_len();
+        if len < 3 || self.swf_version() < 7 || !crate::wiiflash_m140::set_on() {
+            return self.action_set_member();
+        }
+        let value = self.context.avm1.pop();
+        let name_val = self.context.avm1.pop();
+        let object_val = self.context.avm1.pop();
+        let (Value::String(name), Value::Object(object)) = (name_val, object_val) else {
+            // Put them back: the general path pops (and coerces) them in its own order.
+            self.context.avm1.push(object_val);
+            self.context.avm1.push(name_val);
+            self.context.avm1.push(value);
+            return self.action_set_member();
+        };
+        let st = cell.get();
+        let index1 = st & h::IDX;
+        let fails = st >> h::SHIFT;
+        if fails >= h::REST_AT {
+            h::count(h::W_REST);
+            cell.set(if index1 <= 1 { (h::REST_AT - 2) << h::SHIFT } else { st - 1 });
+            object.set(name, value, self)?;
+            return Ok(FrameControl::Continue);
+        }
+        if index1 != 0 {
+            if object.wiiflash_m146_set_hint(name, value, index1 as usize - 1, self) {
+                h::diag(h::W_HIT);
+                if fails != 0 {
+                    cell.set(index1);
+                }
+                return Ok(FrameControl::Continue);
+            }
+            h::count(h::W_FAIL);
+        }
+        let r = object.set(name, value, self);
+        let found = match object.wiiflash_m146_set_index(name) {
+            Some(i) if i < h::IDX as usize => Some(i as u16 + 1),
+            _ => None,
+        };
+        let fails = fails + u16::from(index1 != 0) + u16::from(found.is_none());
+        if fails >= h::REST_AT {
+            cell.set(h::REST_AT << h::SHIFT | h::REST_RUNS);
+        } else {
+            h::count(if found.is_some() { h::W_FILL } else { h::W_NOT_OWN });
+            cell.set(fails << h::SHIFT | found.unwrap_or(0));
+        }
+        r?;
         Ok(FrameControl::Continue)
     }
 
@@ -3837,6 +4096,24 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         if name.eq_with_case(b"this", this_case_sensitive) && self.swf_version() >= 5 {
             return Ok(CallableValue::UnCallable(self.this_cell()));
+        }
+
+        #[cfg(not(target_os = "rvl-ios"))]
+        if crate::avm1::wiiflash_m146_census::on() {
+            // The first scope level (empty plain locals included) whose object has `name` as an own key.
+            let cs = self.is_case_sensitive();
+            let mut found = None;
+            for (level, scope) in crate::avm1::scope::Scope::ancestors(self.scope()).enumerate() {
+                let o = *scope.locals();
+                if let Some(i) = o.wiiflash_m146_own_index(name, cs) {
+                    found = Some((level, o.wiiflash_m112_raw(), i));
+                    break;
+                }
+            }
+            match found {
+                Some((level, obj, i)) => crate::avm1::wiiflash_m146_census::record(1, obj, Some(i), level),
+                None => crate::avm1::wiiflash_m146_census::record(1, 0, None, 0),
+            }
         }
 
         self.scope().resolve(name, self)

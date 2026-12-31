@@ -1,6 +1,7 @@
 //! Special handling for AVM2 orphan objects
 
 use crate::context::UpdateContext;
+use crate::display_object::m155_walk::roots;
 use crate::display_object::{DisplayObject, DisplayObjectWeak, TDisplayObject};
 use gc_arena::{Collect, Mutation};
 use std::rc::Rc;
@@ -40,6 +41,15 @@ impl<'gc> OrphanManager<'gc> {
         {
             self.orphans_mut().push(dobj.downgrade());
         }
+        roots::listed(dobj); // WiiFlash Mission 155.1
+    }
+
+    /// WiiFlash Mission 155.1: identity of this list / the list as it is now (as in `each_orphan_obj`).
+    pub(crate) fn wiiflash_id(&self) -> usize {
+        self as *const Self as usize
+    }
+    pub(crate) fn wiiflash_list(&self) -> Rc<Vec<DisplayObjectWeak<'gc>>> {
+        self.orphans.clone()
     }
 
     pub fn each_orphan_obj(
@@ -63,6 +73,14 @@ impl<'gc> OrphanManager<'gc> {
     /// that have been garbage collected, or are no longer orphans
     /// (they've since acquired a parent).
     pub fn cleanup_dead_orphans(&mut self, mc: &Mutation<'gc>) {
+        // WiiFlash Mission 155.1: nothing happened that could make an entry removable
+        if !roots::take_stale(self.wiiflash_id()) {
+            #[cfg(not(target_os = "rvl-ios"))]
+            if crate::wiiflash_m155::WALK_VERIFY.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(self.orphans.iter().all(|d| valid_orphan(*d, mc).is_some_and(|o| o.placed_by_avm2_script())), "m155.1: orphan cleanup skipped");
+            }
+            return;
+        }
         self.orphans_mut().retain(|d| {
             if let Some(dobj) = valid_orphan(*d, mc) {
                 // All clips that become orphaned (have their parent removed, or start out with no parent)

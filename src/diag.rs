@@ -115,7 +115,9 @@ impl LogBackend for DiagLog {
         if let Some(e) = self.echo {
             e(&format!("  ! {message}"));
         }
-        trace_log_once(&format!("AVM WARN {message}")); // Mission 118 (see DiagSubscriber::event)
+        if crate::m117::trace_log_on() {
+            trace_log_once(&format!("AVM WARN {message}")); // Mission 118 (see DiagSubscriber::event; M150: only when on)
+        }
         with(|d| d.warn.push(message));
     }
 }
@@ -126,13 +128,42 @@ impl LogBackend for DiagLog {
 pub struct DiagSubscriber {
     pub echo: Option<fn(&str)>,
 }
-struct Msg(String);
+/// Mission 150 (D1): the formatted WARN/ERROR text is bounded (MSG_CAP bytes, then "~"): the rings keep 160 characters,
+/// but before M150 the whole message was formatted first (and copied twice more), so a warning that carries a large
+/// string (e.g. a big ActionScript value) grew a String of tens of KiB in the middle of a game, possibly at an
+/// allocation failure (the beta 1.49 Raze 3 failure was such a String growth, 13 -> 26 KiB, inside core::fmt).
+/// Formatting stops at the cap (the writer returns an error, which ends the fmt call early).
+const MSG_CAP: usize = 512;
+struct Msg(String, bool);
+impl std::fmt::Write for Msg {
+    fn write_str(&mut self, t: &str) -> std::fmt::Result {
+        if self.1 {
+            return Err(std::fmt::Error);
+        }
+        let room = MSG_CAP.saturating_sub(self.0.len());
+        if t.len() <= room {
+            self.0.push_str(t);
+            return Ok(());
+        }
+        let mut end = room;
+        while end > 0 && !t.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.0.push_str(&t[..end]);
+        self.0.push('~');
+        self.1 = true;
+        crate::diag::MSG_CUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(std::fmt::Error)
+    }
+}
+/// Mission 150 (D1): WARN/ERROR messages cut at MSG_CAP since start-up.
+pub static MSG_CUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 impl tracing::field::Visit for Msg {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
-            let _ = write!(self.0, "{value:?}");
+            let _ = write!(self, "{value:?}");
         } else {
-            let _ = write!(self.0, " {}={value:?}", field.name());
+            let _ = write!(self, " {}={value:?}", field.name());
         }
     }
 }
@@ -152,14 +183,19 @@ impl tracing::Subscriber for DiagSubscriber {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, e: &tracing::Event<'_>) {
-        let mut m = Msg(String::new());
+        let mut m = Msg(String::new(), false);
         e.record(&mut m);
         let is_err = *e.metadata().level() == tracing::Level::ERROR;
         if let Some(echo) = self.echo {
             echo(&format!("  {} {}", if is_err { "ERROR" } else { "warn" }, m.0));
         }
-        // Mission 118: the opt-in SD trace log (m117-trace-log.txt) also gets Ruffle errors and warnings
-        trace_log_once(&format!("{} {}", if is_err { "ERROR" } else { "WARN" }, m.0));
+        // Mission 118: the opt-in SD trace log (m117-trace-log.txt) also gets Ruffle errors and warnings.
+        // Mission 150 (D1): formatted only when that log is on. Beta 1.49 formatted this copy for every warning (the
+        // Raze 3 fatal realloc's frames are exactly this format!: <&String as Display> -> str -> pad -> String
+        // write_str -> realloc, 13 -> 26 KiB, with the message then unbounded).
+        if crate::m117::trace_log_on() {
+            trace_log_once(&format!("{} {}", if is_err { "ERROR" } else { "WARN" }, m.0));
+        }
         with(|d| if is_err { d.error.push(&m.0) } else { d.warn.push(&m.0) });
     }
     fn enter(&self, _: &tracing::span::Id) {}
@@ -170,4 +206,20 @@ impl tracing::Subscriber for DiagSubscriber {
 pub fn install(echo: Option<fn(&str)>) {
     NET_ECHO.store(echo.is_some() && cfg!(not(target_os = "rvl-ios")), std::sync::atomic::Ordering::Relaxed);
     let _ = tracing::subscriber::set_global_default(DiagSubscriber { echo });
+}
+
+#[cfg(test)]
+mod m150_tests {
+    use super::*;
+    /// Mission 150 (D1): a long message is cut at MSG_CAP (+ '~') on a char boundary; a short one is kept whole.
+    #[test]
+    fn m150_message_bounded() {
+        let big = "\u{e9}".repeat(4000); // 8000 bytes of 2-byte chars
+        let mut m = Msg(String::new(), false);
+        let _ = write!(m, "{big:?}");
+        assert!(m.1 && m.0.len() <= MSG_CAP + 1 && m.0.ends_with('~'), "cut: {} bytes", m.0.len());
+        let mut s = Msg(String::new(), false);
+        let _ = write!(s, "{}", "short warning");
+        assert!(!s.1 && s.0 == "short warning");
+    }
 }

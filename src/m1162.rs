@@ -23,7 +23,7 @@ unsafe extern "C" {
 
 #[cfg(target_os = "rvl-ios")]
 fn sw(name: &str) -> bool {
-    std::fs::metadata(format!("sd:/wiiflash/{name}")).is_ok()
+    crate::devcfg::marker(&format!("{name}"))
 }
 
 #[cfg(target_os = "rvl-ios")]

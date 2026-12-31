@@ -9,13 +9,13 @@ needs about 8 GB of free disk space and 8 GB of RAM (`-j4`; use `-j2` on smaller
 
 ## 1. Install the tools (exact versions)
 
-| Tool | Version used for beta 1.18 | Notes |
+| Tool | Version used for beta 1.56 | Notes |
 |---|---|---|
 | Rust (rustup) | toolchain `nightly-2026-11-01-x86_64-pc-windows-gnu` = rustc 1.101.0-nightly (f9ceb4a4d 2026-10-31), with the `rust-src` component | Only this nightly: the Wii target spec (`wii.json`) and the std changes are made for it. The **GNU** host toolchain is needed (not MSVC). |
 | devkitPro | devkitPPC **r50** (gcc 16.1.0, binutils 2.46, newlib 4.6.0), **libogc 3.1.0**, libfat-ogc 2.1.0, gamecube-tools 1.0.7 (`elf2dol`) | Install with the devkitPro installer (https://devkitpro.org/wiki/Getting_Started), group "Wii development". Default folder `C:\devkitPro`. |
 | Python | 3.12 or newer (tested 3.14.4) | Standard library only for the build. Pillow is needed only by a few test-fixture generators. |
 | Java | any Java 8+ runtime (tested Eclipse Temurin 21) | `java` must be on PATH. Ruffle compiles its built-in ActionScript classes with its bundled `asc.jar` during the build. |
-| Git | any | Also provides `diff`, which `tools/make_tester_package_m118.py` uses. |
+| Git | any | Also provides `diff`, which `tools/make_release_package.py` uses. |
 
 Install the Rust toolchain:
 
@@ -41,56 +41,56 @@ from github.com (h263-rs, nellymoser, rust-flash-lso, regras3). Later builds wor
 From the repository folder, in **PowerShell**:
 
 ```powershell
-$env:WIIFLASH_VARIANT = 'tester'           # the release build ("SWFii beta 1.18", app folder SD:/apps/SWFii)
-python build.py release --lib -j4           # Rust staticlib for the Wii   -> target-tester\wii\release\
-python link.py                              # C host + link + elf2dol       -> out\tester\boot.dol
-python package.py                           # SD layout                     -> out\sd-tester\apps\SWFii\, out\sd-tester\wiiflash\
-python tools\thread_guard_m118.py out\tester\memory-player.elf --src . --lto
+$env:WIIFLASH_VARIANT = 'public'           # the release build ("SWFii beta 1.56", app folder SD:/apps/SWFii)
+python build.py release --lib -j4           # Rust staticlib for the Wii   -> target-public\wii\release\
+python link.py                              # C host + link + elf2dol       -> out\public\boot.dol
+python package.py                           # SD layout                     -> out\sd-public\apps\SWFii\, out\sd-public\wiiflash\
+python tools\thread_guard_m156.py out\public\memory-player.elf --src . --lto
 ```
 
-In **Git Bash** use `export WIIFLASH_VARIANT=tester` and forward slashes; in **cmd** `set WIIFLASH_VARIANT=tester`.
+In **Git Bash** use `export WIIFLASH_VARIANT=public` and forward slashes; in **cmd** `set WIIFLASH_VARIANT=public`.
 
 What you should see:
 
-- `build.py` prints `build profile: codegen-units 1, no LTO, opt-level 2, panic abort, debug 1`, `version: SWFii beta 1.18`,
+- `build.py` prints `build profile: codegen-units 1, no LTO, opt-level 2, panic abort, debug 1`, `version: SWFii beta 1.56`,
   the first time `preparing the Wii std source ...` and `overlay sources changed (or no stamp): full sysroot rebuild`,
   and ends with `exit=0 log=...\logs\release.txt`. The Cargo output is in that log, not on screen.
-- `link.py` prints the program size (`text data bss dec hex filename`), then `VERSION CHECK PASSED: SWFii beta 1.18`,
+- `link.py` prints the program size (`text data bss dec hex filename`), then `VERSION CHECK PASSED: SWFii beta 1.56 build #<stamp>`,
   `IRQ SAFETY CHECK PASSED`, `GX finish IRQ check PASSED`, `Mission 116.1 tick/broadcast IRQ checks PASSED`,
   `VI retrace IRQ check PASSED` and `Profiler sample IRQ check PASSED`.
 - `package.py` lists the packaged files with their hashes.
 - the thread guard ends with `THREAD GUARD PASSED`.
 
-The result is `out\tester\boot.dol` (about 11 MB) and a ready SD layout in `out\sd-tester\`: copy its `apps` and
-`wiiflash` folders to the root of an SD card. `out\sd-tester\wiiflash\` also gets diagnostics examples and PC tools.
+The result is `out\public\boot.dol` (about 11 MB) and a ready SD layout in `out\sd-public\`: copy its `apps` and
+`wiiflash` folders to the root of an SD card. `out\sd-public\wiiflash\` also gets diagnostics examples and PC tools.
 
-Your `boot.dol` will **not** be byte-identical to the published beta 1.18 `boot.dol` (SHA-256 `c54ebd76...`): Rust
-writes the source path of every crate into panic messages, and the published build was made from the developer's own
-folder layout. A build from this repository contains only relative or remapped paths (`src\...`, `third_party\...`,
-`build\...`, `/cargo/...`, `/rust/...`), never your own folders. The program code is the same: in the test build only
-the path strings (about 32 KiB smaller `.data`) and a few generic helper functions placed in a different crate (+480
-bytes of `.text`) differed. A clean build of this repository with the toolchain above gave
-`boot.dol` SHA-256 `3fceee3f65469cf1ffbe149d7268583e8c8d4ffac722300c464c9a436f5dd20e` (11,227,808 bytes).
+Your `boot.dol` will **not** have the same SHA-256 as the released one. The build stamp changes with the time of the build,
+and the compiler also puts the source folder into its internal names, which changes the order of the code. Two builds of
+beta 1.56 from clean copies in two different folders, with the same stamp (`SWFII_STAMP`), had the same functions and data
+size; 19 of about 20,000 functions differed by a few bytes in size. The files were not byte-identical.
 
 ## 3. The release zip (optional)
 
 ```powershell
-python tools\make_tester_package_m118.py
+python tools\make_release_package.py
 ```
 
-This makes `out\release\SWFii beta 1.18\` and `out\release\SWFii beta 1.18.zip` from `out\sd-tester\apps\SWFii`:
+This makes `out\release\SWFii beta 1.56\` and `out\release\SWFii beta 1.56.zip` from `out\sd-public\apps\SWFii`:
 only `apps\SWFii\` (boot.dol, meta.xml, icon.png, themes, mapping pictures, `LICENSES\`) and `wiiflash\` (README.txt,
 CHANGES.txt, empty `games\`, `music\`, `fonts\`). It regenerates `THIRD-PARTY-NOTICES.txt` (every crate in the Wii build)
-and `WII-LIBRARIES-NOTICES.txt` (every library `link.py` links), downloads the upstream symphonia-core 0.5.5 once from
-crates.io (checksum-checked) to put the modified MPL-2.0 source and its diff in `LICENSES\symphonia-core-m102-source.zip`,
+and `WII-LIBRARIES-NOTICES.txt` (every library `link.py` links), downloads four upstream crates once from
+crates.io (checksum-checked) to put the source of the modified crates and its diff in `LICENSES\*-source.zip`,
 and refuses to overwrite an existing output. It stops on unknown files, crates without licence information or
 GPL/LGPL code without a linking exception.
 
 ## 4. Other builds
 
-- Developer build (app folder `SD:/apps/SWFii-avm1-m118`, title "SWFii v1.18 (Mission 118)"): the same commands
+- Developer build (app folder `SD:/apps/SWFii-avm1-m156`, title "SWFii v1.56 (Mission 156)"): the same commands
   without `WIIFLASH_VARIANT`; outputs in `target\`, `out\boot.dol`, `out\sd\`. It runs side by side with the release
-  app. Thread guard: `python tools\thread_guard_m118.py out\memory-player.elf --src . --lto`.
+  app. Thread guard: `python tools\thread_guard_m156.py out\memory-player.elf --src . --lto`.
+- Tester build: `WIIFLASH_VARIANT=tester` (outputs in `out\tester\`). It is the same program with one difference: it writes
+  small diagnostic files by itself unless they are switched off. The public build writes none until the user turns
+  "Automatic diagnostics" on.
 - PC test harness (runs SWFii's player core on Windows with a software model of the Wii GPU; used for regression
   tests):
 
@@ -130,7 +130,7 @@ CC0) are produced by generators:
 | `assets/` | built-in layouts (`browser/`, `mapping/`), artwork (`themes/`, `mapping/art/`, `branding/`), release texts, licence texts |
 | `third_party/` | modified third-party code, each with its licence and `SWFII-CHANGES.md` / `UPSTREAM.md` |
 | `tools/` | build environment, packaging, licence notices, thread guard, test runners, fixture generators, PC diagnostics receiver |
-| `licenses/` | notices as shipped in beta 1.18 |
+| `licenses/` | notices as shipped in beta 1.56 |
 
 ## Troubleshooting
 

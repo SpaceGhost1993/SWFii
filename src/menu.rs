@@ -138,7 +138,7 @@ impl Choice {
     }
     pub fn help(self) -> &'static str {
         match self {
-            Choice::RemoteVertical => "Point at the screen to move the mouse. Press A to click. A Nunchuk is optional: its stick, C and Z work when connected.",
+            Choice::RemoteVertical => "Point at the screen to move the mouse. Press A to click; 1 = R (reload). A Nunchuk is optional: its stick, C and Z work when connected.",
             Choice::RemoteHorizontal => "Hold the Wii Remote sideways, D-pad on the left: D-pad = arrow keys, 2 = Space, 1 = Z. No pointer.",
             Choice::RemoteNunchuk => "Use the Wii Remote pointer and Nunchuk for additional controls.",
             Choice::UsbKeyboard => "Type on the keyboard. A Wii Remote can still point, click and open the menu.",
@@ -216,6 +216,9 @@ pub fn choice_defaults(profile: &mut Profile, choice: Choice) {
             profile.sticks = [1, 0];
             profile.map[17] = Binding::key(44);
             profile.map[16] = Binding::key(225);
+            // Mission 132 (community request, GitHub issue #2 by BenoitAdam): button 1 = R (USB HID 21, Flash keyCode
+            // 82), the usual reload key of Flash shooters. Defaults only: saved profiles keep what they hold.
+            profile.map[14] = Binding::key(21);
         }
         Choice::RemoteHorizontal => {
             // Held sideways with the D-pad on the left, the Remote's Up button points left, Down right, Left down and
@@ -616,6 +619,10 @@ pub trait MenuHost {
     fn sd_read_test(&mut self) -> String {
         "SD read test: not available here".into()
     }
+    /// Mission 155.1 (H1): writes the diagnostic bundle (src/bundle.rs) and says where, or why not.
+    fn export_bundle(&mut self) -> String {
+        "Diagnostic bundle: not available here".into()
+    }
     /// Mission 80: the graphical button-mapping screen (horizontal Wii Remote, 4:3 artwork). Ok(Some(p)): the user chose
     /// Save with these mappings (the menu then saves them for this game and applies them); Ok(None): left without
     /// saving; Err: the screen cannot open here (missing artwork, memory): the text list is used instead.
@@ -784,6 +791,8 @@ enum Row {
     Page(usize),
     CpuProfile,
     SdSpeed,
+    /// Mission 155.1 (H1)
+    Bundle,
     Back,
 }
 
@@ -957,6 +966,7 @@ impl PauseFlow {
                     (Row::Measure, "Measure Gameplay (10 Seconds)".into(), "Measures game speed for 10 seconds without the recording profiler. A short summary is shown and saved to the SD card."),
                     (Row::CaptureFrame, "Capture Screenshot".into(), "Resumes the game and saves its next frame to the SD card. Sends it if the bridge is on."),
                 ];
+                v.push((Row::Bundle, "Export Diagnostic Bundle".into(), "Copies all SWFii logs, crash reports and saved exports into one text file on the SD card. Nothing is changed or deleted."));
                 v.extend(DIAG_PAGES.iter().enumerate().map(|(i, n)| (Row::Page(i), (*n).to_string(), "")));
                 let label = if !host.cpu_compiled() { "Not compiled".to_string() } else { onoff(host.cpu_on()).to_string() };
                 v.push((Row::CpuProfile, format!("Detailed CPU profiling: {label}"), "Measures AVM, GC and renderer times; slightly slows the game while on."));
@@ -1192,6 +1202,7 @@ impl PauseFlow {
             }
             Row::Back => return self.back(),
             Row::SdSpeed => self.note = Some(host.sd_read_test()),
+            Row::Bundle => self.note = Some(host.export_bundle()),
             Row::Save => {
                 let edit = self.edit.clone();
                 self.commit(edit, host);
@@ -1423,7 +1434,7 @@ impl PauseFlow {
                 let mut out = vec![line(format!("{} ({} of {})", DIAG_PAGES[*page], page + 1, DIAG_PAGES.len()), Style::Title)];
                 out.push(line("Game is paused. Values were measured before the pause.", Style::Help));
                 out.extend(lines.iter().skip(*top).take(PAGE_ROWS).map(|l| line(l.clone(), Style::Normal)));
-                out.push(line("LEFT/RIGHT: Page  UP/DOWN: Scroll  A: Live in game (1+2+Down hides)  B: Back", Style::Help));
+                out.push(line("LEFT/RIGHT: Page  UP/DOWN: Scroll  A: Live in game (1+2+Down+B hides)  B: Back", Style::Help));
                 return out;
             }
             _ => {}
@@ -2519,6 +2530,10 @@ mod m88_tests;
 #[cfg(test)]
 #[path = "menu_m89_tests.rs"]
 mod m89_tests;
+
+#[cfg(test)]
+#[path = "menu_m132_tests.rs"]
+mod m132_tests;
 
 /// Mission 118: the controller list's extra row and the start-file list.
 #[cfg(test)]

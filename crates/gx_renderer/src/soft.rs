@@ -8,6 +8,8 @@
 
 use crate::device::{DrawParams, GxDevice, GxVertex, Verts, blend, prim, wrap, zmode};
 use crate::texels;
+#[path = "soft_m152.rs"]
+pub mod m152; // Mission 152: flat spans, per-cell culling
 
 pub struct SoftDevice {
     pub w: u32,
@@ -71,6 +73,17 @@ pub struct SoftDevice {
     /// Mission 90: set when a colour-writing draw might touch a pixel outside the window (inside the image). The
     /// caller then discards this render and renders the whole image instead, so the result never differs.
     pub window_overflow: bool,
+    /// Mission 141 (B): a band of a larger render: the rows [a, b) that the whole render covers (one band after another).
+    /// Overflow is then judged against those rows, not the band's own edges (the neighbouring bands draw those pixels).
+    pub m141_rows: Option<(u32, u32)>,
+    /// Mission 150 (C): flat-colour triangle fast path (see `tri`); from M150_FLAT at construction (tests set it).
+    pub m150_flat: bool,
+    /// Mission 152 (A4): one cell of a tiled BitmapData.draw: the triangle boxes shared by its cells.
+    pub m152_chunks: Option<Box<m152::Chunks>>,
+    /// Mission 152 (A5): the image rows [a, b) a triangle or line may have written since construction (a >= b: none).
+    pub m152_rows: [u32; 2],
+    /// Mission 152 (B3): address range [a, b) of the target's own texture; b = usize::MAX once a draw read from it.
+    pub m152_own: (usize, usize),
     /// Mission 110, PC simulated GPU (WIIFLASH_M110_SIM): while Some, a frame's begin/draws/end are recorded and only
     /// rasterised when the frame "completes" at the next `sync_gpu` (the most delayed GPU possible), reading vertex
     /// arrays and textures through the recorded pointers then. The bool: a recorded frame is waiting (in flight).
@@ -120,7 +133,7 @@ const AA_BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [1
 
 impl SoftDevice {
     pub fn new(w: u32, h: u32) -> Self {
-        Self { w, h, rgb: vec![[0; 3]; (w * h) as usize], z: vec![0; (w * h) as usize], frames: 0, alpha: None, rgba_buf: None, x_scale: 1.0, frame: None, normal: (w, 1.0), true_masks: false, aa: None, sample: None, rows: (0, u32::MAX), aa_vfilter: AA_VFILTER, aa_preset: 0, aa_probe: false, aa_no_dither: false, null_raster: false, audit: false, audit_hits: 0, rtt: None, efb6: false, ox: 0, oy: 0, fw: w, fh: h, windowed: false, window_overflow: false, m110_sim: None, s3d: None }
+        Self { w, h, rgb: vec![[0; 3]; (w * h) as usize], z: vec![0; (w * h) as usize], frames: 0, alpha: None, rgba_buf: None, x_scale: 1.0, frame: None, normal: (w, 1.0), true_masks: false, aa: None, sample: None, rows: (0, u32::MAX), aa_vfilter: AA_VFILTER, aa_preset: 0, aa_probe: false, aa_no_dither: false, null_raster: false, audit: false, audit_hits: 0, rtt: None, efb6: false, ox: 0, oy: 0, fw: w, fh: h, windowed: false, window_overflow: false, m110_sim: None, s3d: None, m141_rows: None, m150_flat: M150_FLAT.load(std::sync::atomic::Ordering::Relaxed), m152_chunks: None, m152_rows: [u32::MAX, 0], m152_own: (0, 0) }
     }
     /// A target initialised from premultiplied RGBA pixels (row-major, w*h*4).
     pub fn with_rgba(w: u32, h: u32, rgba: &[u8]) -> Self {
@@ -131,7 +144,9 @@ impl SoftDevice {
             rgb.push([px[0], px[1], px[2]]);
             alpha.push(px[3]);
         }
-        Self { w, h, rgb, z: vec![0; n], frames: 0, alpha: Some(alpha), rgba_buf: None, x_scale: 1.0, frame: None, normal: (w, 1.0), true_masks: false, aa: None, sample: None, rows: (0, u32::MAX), aa_vfilter: AA_VFILTER, aa_preset: 0, aa_probe: false, aa_no_dither: false, null_raster: false, audit: false, audit_hits: 0, rtt: None, efb6: false, ox: 0, oy: 0, fw: w, fh: h, windowed: false, window_overflow: false, m110_sim: None, s3d: None }
+        // Mission 141 (B): no eager zeroed depth plane (4 bytes per pixel; the beta 1.40 FPA2 FATAL was this 2,457,600 B
+        // vec): it stays empty ("all 0") until a mask writes it, as in with_rgba_reusing (see shade)
+        Self { w, h, rgb, z: Vec::new(), frames: 0, alpha: Some(alpha), rgba_buf: None, x_scale: 1.0, frame: None, normal: (w, 1.0), true_masks: false, aa: None, sample: None, rows: (0, u32::MAX), aa_vfilter: AA_VFILTER, aa_preset: 0, aa_probe: false, aa_no_dither: false, null_raster: false, audit: false, audit_hits: 0, rtt: None, efb6: false, ox: 0, oy: 0, fw: w, fh: h, windowed: false, window_overflow: false, m110_sim: None, s3d: None, m141_rows: None, m150_flat: M150_FLAT.load(std::sync::atomic::Ordering::Relaxed), m152_chunks: None, m152_rows: [u32::MAX, 0], m152_own: (0, 0) }
     }
     /// Mission 52: `with_rgba` built in reused vectors (cleared; their capacity is kept, see `m52_reserve`), so a
     /// cacheAsBitmap/filter render that repeats every frame allocates nothing. Same pixels and state as `with_rgba`.
@@ -150,7 +165,7 @@ impl SoftDevice {
         if z.capacity() < n {
             z = Vec::new();
         }
-        Self { w, h, rgb, z, frames: 0, alpha: Some(alpha), rgba_buf: None, x_scale: 1.0, frame: None, normal: (w, 1.0), true_masks: false, aa: None, sample: None, rows: (0, u32::MAX), aa_vfilter: AA_VFILTER, aa_preset: 0, aa_probe: false, aa_no_dither: false, null_raster: false, audit: false, audit_hits: 0, rtt: None, efb6: false, ox: 0, oy: 0, fw: w, fh: h, windowed: false, window_overflow: false, m110_sim: None, s3d: None }
+        Self { w, h, rgb, z, frames: 0, alpha: Some(alpha), rgba_buf: None, x_scale: 1.0, frame: None, normal: (w, 1.0), true_masks: false, aa: None, sample: None, rows: (0, u32::MAX), aa_vfilter: AA_VFILTER, aa_preset: 0, aa_probe: false, aa_no_dither: false, null_raster: false, audit: false, audit_hits: 0, rtt: None, efb6: false, ox: 0, oy: 0, fw: w, fh: h, windowed: false, window_overflow: false, m110_sim: None, s3d: None, m141_rows: None, m150_flat: M150_FLAT.load(std::sync::atomic::Ordering::Relaxed), m152_chunks: None, m152_rows: [u32::MAX, 0], m152_own: (0, 0) }
     }
     /// Mission 53: a CPU target drawing straight into `buf`, whose first w*h*4 bytes already hold the initial premultiplied
     /// RGBA pixels (row-major). Same pixels and state as `with_rgba_reusing` over those pixels; the depth plane `z`
@@ -162,7 +177,7 @@ impl SoftDevice {
         if z.capacity() < n {
             z = Vec::new();
         }
-        Self { w, h, rgb: Vec::new(), z, frames: 0, alpha: None, rgba_buf: Some(buf), x_scale: 1.0, frame: None, normal: (w, 1.0), true_masks: false, aa: None, sample: None, rows: (0, u32::MAX), aa_vfilter: AA_VFILTER, aa_preset: 0, aa_probe: false, aa_no_dither: false, null_raster: false, audit: false, audit_hits: 0, rtt: None, efb6: false, ox: 0, oy: 0, fw: w, fh: h, windowed: false, window_overflow: false, m110_sim: None, s3d: None }
+        Self { w, h, rgb: Vec::new(), z, frames: 0, alpha: None, rgba_buf: Some(buf), x_scale: 1.0, frame: None, normal: (w, 1.0), true_masks: false, aa: None, sample: None, rows: (0, u32::MAX), aa_vfilter: AA_VFILTER, aa_preset: 0, aa_probe: false, aa_no_dither: false, null_raster: false, audit: false, audit_hits: 0, rtt: None, efb6: false, ox: 0, oy: 0, fw: w, fh: h, windowed: false, window_overflow: false, m110_sim: None, s3d: None, m141_rows: None, m150_flat: M150_FLAT.load(std::sync::atomic::Ordering::Relaxed), m152_chunks: None, m152_rows: [u32::MAX, 0], m152_own: (0, 0) }
     }
     /// Mission 90: `with_rgba_reusing` for the window `r` = [x, y, w, h] of a full_w x full_h image; `rgba` holds the
     /// window's pixels (row-major, r[2] * 4 bytes per row). See `ox`.
@@ -175,9 +190,10 @@ impl SoftDevice {
     /// coordinates) might reach a pixel sample outside the window but inside the image. Pixel px's sample lies at
     /// px + 0.5 (+1/1024), so a range that stays within 0.25 of the window edge reaches no outside sample. NaN counts.
     fn m90_outside(&self, x0: f32, x1: f32, y0: f32, y1: f32) -> bool {
-        let (l, t, r, b) = (self.ox as f32, self.oy as f32, (self.ox + self.w) as f32, (self.oy + self.h) as f32);
+        let (ra, rb) = self.m141_rows.unwrap_or((self.oy, self.oy + self.h));
+        let (l, t, r, b) = (self.ox as f32, ra as f32, (self.ox + self.w) as f32, rb as f32);
         (self.ox > 0 && !(x0 >= l - 0.25)) || (self.ox + self.w < self.fw && !(x1 <= r + 0.25))
-            || (self.oy > 0 && !(y0 >= t - 0.25)) || (self.oy + self.h < self.fh && !(y1 <= b + 0.25))
+            || (ra > 0 && !(y0 >= t - 0.25)) || (rb < self.fh && !(y1 <= b + 0.25))
     }
     /// Mission 53: gives back the buffer of `over_rgba_buf` (now holding the result) and the depth vector for reuse.
     pub fn into_rgba_buf(mut self) -> (crate::device::AlignedBuf, Vec<u32>) {
@@ -238,6 +254,16 @@ fn pc_model<R>(f: impl FnOnce() -> R) -> R {
 /// Mission 52: makes `v` able to hold `n` items without reallocating. A vector that is too small is freed FIRST and
 /// then allocated once with 1/8 headroom (no realloc copy, no old+new overlap), so a cache whose size changes a little
 /// every frame reuses the same block. Contents are not kept; callers fill the vector afterwards.
+/// Mission 138 (B): `m52_reserve` that reports a refusal instead of ending the program (false = `v` is empty, nothing
+/// held). With headroom first, then the exact size.
+pub fn m138_try_reserve<T>(v: &mut Vec<T>, n: usize) -> bool {
+    if v.capacity() >= n {
+        return true;
+    }
+    *v = Vec::new();
+    v.try_reserve_exact(n + n / 8).is_ok() || v.try_reserve_exact(n).is_ok()
+}
+
 pub fn m52_reserve<T>(v: &mut Vec<T>, n: usize) {
     if v.capacity() < n {
         *v = Vec::new();
@@ -256,6 +282,10 @@ fn blend_channel(mode: u8, sc: i32, dc: i32, a: i32) -> u8 {
         blend::MULTIPLY => sc * dc / 255 + dc * (255 - a) / 255,
         blend::SCREEN => sc * (255 - dc) / 255 + dc,
         blend::SUBTRACT => dc - sc,
+        blend::INVERT => ((255 - dc) * a + dc * (255 - a)) / 255,
+        // Mission 144 (I1): |Cp - a*D| + (1-a)*D (opaque destination)
+        blend::DIFFERENCE => (sc * a / 255 - dc * a / 255).abs() + dc * (255 - a) / 255,
+        blend::DIFFERENCE_PREMULTIPLIED => (sc - dc * a / 255).abs() + dc * (255 - a) / 255,
         _ => (sc * a + dc * (255 - a)) / 255,
     })
     .clamp(0, 255) as u8
@@ -264,7 +294,7 @@ fn blend_channel(mode: u8, sc: i32, dc: i32, a: i32) -> u8 {
 #[inline(always)]
 fn blend_alpha(mode: u8, a: i32, da: i32) -> u8 {
     (match mode {
-        blend::SUBTRACT => da,
+        blend::SUBTRACT | blend::INVERT => da,
         blend::ADD | blend::ADD_PREMULTIPLIED => (da + a).min(255),
         _ => a + da * (255 - a) / 255,
     }) as u8
@@ -292,6 +322,11 @@ pub fn round_u8(x: f32) -> u8 {
     // (newlib roundf on the Wii gives 0; the PC toolchain's roundf gives 1), so the result is round() on each platform.
     if x.to_bits() == 0x3EFF_FFFF { x.round() as u8 } else if x >= 0.0 { ((x + 0.5) as u32).min(255) as u8 } else { 0 }
 }
+/// Mission 150 (C): untextured triangles whose three vertex colours are equal skip the three per-pixel divisions and
+/// the colour interpolation (same coverage test, same colour: see `tri`). Switch m150-flat-off.txt / m150-off.txt.
+pub static M150_FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Mission 150 (C): triangles drawn by the flat fast path / by the general path although flat (error bound too large).
+pub static M150_FLAT_N: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
 /// Mission 56: on by default; WIIFLASH_M56_OFF in the PC harness switches it off. Same pixels either way.
 pub static M56_ROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -341,10 +376,36 @@ fn wrap_coord(v: i32, n: u32, mode: u8) -> u32 {
     }) as u32
 }
 
+std::thread_local! {
+    /// Mission 119 (G3): crate::texfmt format of the Stage3D texture being sampled (0 = RGBA8, all 2D drawing).
+    static S3D_FMT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+pub fn m1551_prewarm() {
+    S3D_FMT.with(|_| ());
+}
+
+/// Mission 121 (C5, switch m121-raster-off.txt): per-pixel work of the software rasteriser without libm calls and
+/// without work whose result is not used. Same pixels: `floor_i32` = `x.floor() as i32` and `round_u8` = `x.round() as
+/// u8` for every f32 (unit tests below), and the vertex colour is not interpolated for a textured draw (shade() reads
+/// it only when there is no texture). Off = the M120 code.
+pub static M121_RASTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// `x.floor() as i32` (Rust's saturating cast, NaN = 0) without the floorf call (the Wii's CPU has no rounding
+/// instruction for it): truncation toward zero, one less when that is above x.
+#[inline(always)]
+pub fn floor_i32(x: f32) -> i32 {
+    let i = x as i32;
+    if (i as f32) > x && i != i32::MIN { i - 1 } else { i }
+}
+
 fn sample(p: &DrawParams, s: f32, t: f32) -> [u8; 4] {
+    if M121_RASTER.load(std::sync::atomic::Ordering::Relaxed) {
+        return sample_m121(p, s, t);
+    }
     let (w, h) = (p.tex_w as u32, p.tex_h as u32);
-    let data = unsafe { std::slice::from_raw_parts(p.tex, texels::tiled_size(w, h)) };
-    let fetch = |x: i32, y: i32| texels::tiled_texel(data, w, wrap_coord(x, w, p.wrap_s), wrap_coord(y, h, p.wrap_t));
+    let fmt = S3D_FMT.with(|f| f.get());
+    let data = unsafe { std::slice::from_raw_parts(p.tex, crate::texfmt::size(fmt, w, h)) };
+    let fetch = |x: i32, y: i32| crate::texfmt::texel(fmt, data, w, wrap_coord(x, w, p.wrap_s), wrap_coord(y, h, p.wrap_t));
     let (fx, fy) = (s * w as f32 - 0.5, t * h as f32 - 0.5);
     if p.linear == 0 {
         return fetch((s * w as f32).floor() as i32, (t * h as f32).floor() as i32);
@@ -356,6 +417,27 @@ fn sample(p: &DrawParams, s: f32, t: f32) -> [u8; 4] {
         let top = a[k] as f32 * (1.0 - ax) + b[k] as f32 * ax;
         let bot = c[k] as f32 * (1.0 - ax) + d[k] as f32 * ax;
         (top * (1.0 - ay) + bot * ay).round() as u8
+    })
+}
+
+/// Mission 121: `sample` with floor_i32 / round_u8 (same results, see M121_RASTER).
+#[inline]
+fn sample_m121(p: &DrawParams, s: f32, t: f32) -> [u8; 4] {
+    let (w, h) = (p.tex_w as u32, p.tex_h as u32);
+    let fmt = S3D_FMT.with(|f| f.get());
+    let data = unsafe { std::slice::from_raw_parts(p.tex, crate::texfmt::size(fmt, w, h)) };
+    let fetch = |x: i32, y: i32| crate::texfmt::texel(fmt, data, w, wrap_coord(x, w, p.wrap_s), wrap_coord(y, h, p.wrap_t));
+    let (fx, fy) = (s * w as f32 - 0.5, t * h as f32 - 0.5);
+    if p.linear == 0 {
+        return fetch(floor_i32(s * w as f32), floor_i32(t * h as f32));
+    }
+    let (x0, y0) = (floor_i32(fx), floor_i32(fy));
+    let (ax, ay) = (fx - x0 as f32, fy - y0 as f32);
+    let (a, b, c, d) = (fetch(x0, y0), fetch(x0 + 1, y0), fetch(x0, y0 + 1), fetch(x0 + 1, y0 + 1));
+    [0, 1, 2, 3].map(|k| {
+        let top = a[k] as f32 * (1.0 - ax) + b[k] as f32 * ax;
+        let bot = c[k] as f32 * (1.0 - ax) + d[k] as f32 * ax;
+        round_u8(top * (1.0 - ay) + bot * ay)
     })
 }
 
@@ -412,6 +494,30 @@ impl SoftDevice {
         [q(c[0], 5), q(c[1], 6), q(c[2], 5)]
     }
     fn shade(&mut self, p: &DrawParams, px: u32, py: u32, ox: f32, oy: f32, col: [u8; 4]) {
+        // Mission 150 (C): the source colour first (a pure function of p, ox, oy, col), then shade_s; same results as
+        // before (the early returns of shade_s change nothing that the colour depends on)
+        if py < self.rows.0 || py >= self.rows.1 {
+            return; // (as shade_s: no texture sampling for rows outside the current AA pass)
+        }
+        let src = if p.tex.is_null() {
+            col
+        } else {
+            let s = p.tm[0] * ox + p.tm[1] * oy + p.tm[2];
+            let t = p.tm[3] * ox + p.tm[4] * oy + p.tm[5];
+            sample(p, s, t)
+        };
+        let s: [u8; 4] = if p._pad == crate::device::PAD_PREMUL_CT && !p.tex.is_null() {
+            premul_ct_texel(src, p.mul, p.add)
+        } else {
+            [0, 1, 2, 3].map(|k| tev(src[k], p.mul[k], p.add[k]))
+        };
+        self.shade_s(p, px, py, s);
+    }
+
+    /// Mission 150 (C): `shade` after the source colour `s` (TEV output) is known; the flat triangle path computes `s`
+    /// once per triangle (untextured, equal vertex colours: the same value for every pixel).
+    #[inline]
+    fn shade_s(&mut self, p: &DrawParams, px: u32, py: u32, s: [u8; 4]) {
         if py < self.rows.0 || py >= self.rows.1 {
             return;
         }
@@ -443,18 +549,6 @@ impl SoftDevice {
                 return;
             }
         }
-        let src = if p.tex.is_null() {
-            col
-        } else {
-            let s = p.tm[0] * ox + p.tm[1] * oy + p.tm[2];
-            let t = p.tm[3] * ox + p.tm[4] * oy + p.tm[5];
-            sample(p, s, t)
-        };
-        let s: [u8; 4] = if p._pad == crate::device::PAD_PREMUL_CT && !p.tex.is_null() {
-            premul_ct_texel(src, p.mul, p.add)
-        } else {
-            [0, 1, 2, 3].map(|k| tev(src[k], p.mul[k], p.add[k]))
-        };
         let a = s[3] as i32;
         // Mission 60: the GX render-to-texture model (see `efb6`).
         if self.efb6 {
@@ -520,6 +614,10 @@ impl SoftDevice {
         let miny = sp.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor().max(self.oy as f32) as i32;
         let maxy = sp.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil().min((self.oy + self.h) as f32 - 1.0) as i32;
         let edge = |a: (f32, f32), b: (f32, f32), x: f32, y: f32| (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0);
+        if minx > maxx || miny > maxy {
+            return; // Mission 152 (A3): off the target: nothing below draws
+        }
+        self.m152_rows = [self.m152_rows[0].min(miny as u32), self.m152_rows[1].max(maxy as u32 + 1)];
         // Mission 50: reject pixels outside the triangle from the signs of the edge values, before the three divides.
         // M49 skips a pixel when any edge / area < 0. For |edge| > |area| * 2^-120 the quotient is a normal number
         // (no underflow to -0), so edge / area < 0 exactly when edge and area have opposite signs; such pixels are
@@ -532,6 +630,42 @@ impl SoftDevice {
             && maxx - minx >= 8 && area.is_finite() && sp.iter().all(|q| q.0.abs() < 1e18 && q.1.abs() < 1e18);
         let edges = [(sp[1], sp[2]), (sp[2], sp[0]), (sp[0], sp[1])];
         let fast_round = M56_ROUND.load(std::sync::atomic::Ordering::Relaxed);
+        // Mission 121: a textured draw never reads the interpolated vertex colour (shade() samples the texture).
+        let skip_col = !p.tex.is_null() && M121_RASTER.load(std::sync::atomic::Ordering::Relaxed);
+        // Mission 150 (C): flat fast path. Untextured (shade ignores ox/oy), equal vertex colours c: the general path
+        // computes w_i = e_i / area and round(w0*c + w1*c + w2*c). Coverage: after the sign test (kept as is) w_i < 0 is
+        // only possible for an e_i of the opposite sign that the sign test let through (|e_i| <= tiny): that division
+        // is kept, all others are not needed (same sign or zero gives a quotient >= +0 or a non-negative underflow).
+        // Colour: for an accepted pixel the weights sum to 1 up to the f32 errors of the edge functions, at most
+        // 16 * 2^-23 * (M*D + D^2 + 1) / |area| (M = largest coordinate, D = bounding-box extent + 2); when 255 times
+        // that is <= 0.4 the rounded value is c in every channel (round_u8 and round agree there), so the result equals
+        // the general path's exactly. Otherwise (and for non-finite input) the general path runs.
+        let one_colour = self.m150_flat && p.tex.is_null() && sign_reject && v[0].rgba == v[1].rgba && v[1].rgba == v[2].rgba
+            && area.is_finite() && sp.iter().all(|q| q.0.is_finite() && q.1.is_finite() && q.0.abs() < 1e18 && q.1.abs() < 1e18);
+        let flat = one_colour
+            && {
+                let mx = sp.iter().map(|q| q.0.abs().max(q.1.abs())).fold(0.0f32, f32::max).max((maxx.abs().max(maxy.abs()) + 2) as f32);
+                let d = ((maxx - minx).max(maxy - miny) + 2).max(0) as f32;
+                255.0 * 16.0 * f32::from_bits(0x3400_0000) * (mx * d + d * d + 1.0) <= 0.4 * area.abs()
+            };
+        if self.m150_flat && p.tex.is_null() && v[0].rgba == v[1].rgba && v[1].rgba == v[2].rgba {
+            M150_FLAT_N[if flat { 0 } else { 1 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let flat_s: [u8; 4] = [0, 1, 2, 3].map(|k| tev(v[0].rgba[k], p.mul[k], p.add[k])); // = shade's s for tex null
+        // Mission 152 (A3b): a triangle outside M150's rounding guard (thin, or far from the origin: 65 % of the FPAW2
+        // level's) is filled with its colour too: same coverage; the general path could be off by rounding noise of
+        // the weights there (GX, and exact arithmetic, give the constant). Switch m152-thin-off.txt.
+        if (flat || (one_colour && m152::THIN_ON.load(std::sync::atomic::Ordering::Relaxed))) && self.m152_target() {
+            return self.m152_flat(p, &sp, area, tiny, [minx, maxx, miny, maxy], flat_s); // Mission 152 (A3)
+        }
+        // Mission 152 (A3c): gradient and bitmap fills: the same per-pixel arithmetic over the row's span, the four texels
+        // kept while the sample stays between them. Switch m152-tex-off.txt.
+        if skip_col && sign_reject && area.is_finite() && sp.iter().all(|q| q.0.is_finite() && q.1.is_finite() && q.0.abs() < 1e18 && q.1.abs() < 1e18)
+            && m152::TEX_ON.load(std::sync::atomic::Ordering::Relaxed) && self.m152_target() && S3D_FMT.with(|f| f.get()) == 0
+            && p.tm.iter().chain(v.iter().flat_map(|q| [&q.x, &q.y])).all(|c| c.abs() < 1e15) // no NaN sample position
+        {
+            return self.m152_tex(p, &v, &sp, area, tiny, [minx, maxx, miny, maxy]);
+        }
         for py in miny..=maxy {
             let (mut lo, mut hi) = (minx, maxx);
             if spans {
@@ -587,6 +721,16 @@ impl SoftDevice {
                     M50_PIXELS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
+                if flat {
+                    let neg = |e: f32| (e < 0.0) != (area < 0.0) && e != 0.0 && e / area < 0.0;
+                    if neg(e0) || neg(e1) || neg(e2) {
+                        continue;
+                    }
+                    #[cfg(not(target_os = "rvl-ios"))]
+                    M56_RASTER[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.shade_s(p, px as u32, py as u32, flat_s);
+                    continue;
+                }
                 let w0 = e0 / area;
                 let w1 = e1 / area;
                 let w2 = e2 / area;
@@ -597,7 +741,9 @@ impl SoftDevice {
                 { M56_RASTER[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed); if !p.tex.is_null() { M56_RASTER[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed); } }
                 let ox = w0 * v[0].x + w1 * v[1].x + w2 * v[2].x;
                 let oy = w0 * v[0].y + w1 * v[1].y + w2 * v[2].y;
-                let col = if fast_round {
+                let col = if skip_col {
+                    [0; 4]
+                } else if fast_round {
                     let c = |k: usize| round_u8(w0 * v[0].rgba[k] as f32 + w1 * v[1].rgba[k] as f32 + w2 * v[2].rgba[k] as f32);
                     [c(0), c(1), c(2), c(3)]
                 } else {
@@ -618,17 +764,30 @@ impl SoftDevice {
         let (s, e) = (t(&a), t(&b));
         if self.windowed && p.color_write != 0 && !self.window_overflow {
             // Points are truncated to pixels (not sampled at centres): any endpoint outside the window may land there.
-            let (l, tp, r, bt) = (self.ox as f32, self.oy as f32, (self.ox + self.w) as f32, (self.oy + self.h) as f32);
-            let inside = |q: (f32, f32)| q.0 >= l && q.0 < r && q.1 >= tp && q.1 < bt;
+            let (ra, rb) = self.m141_rows.unwrap_or((self.oy, self.oy + self.h));
+            let (l, tp, r, bt) = (self.ox as f32, ra as f32, (self.ox + self.w) as f32, rb as f32);
+            // Mission 141 (bands only): an edge of the image itself is no overflow (nothing outside to reach)
+            let b = self.m141_rows.is_some();
+            let inside = |q: (f32, f32)| (q.0 >= l || (b && self.ox == 0)) && (q.0 < r || (b && self.ox + self.w >= self.fw)) && (q.1 >= tp || (b && ra == 0)) && (q.1 < bt || (b && rb >= self.fh));
             if !(inside(s) && inside(e)) {
                 self.window_overflow = true;
             }
+        }
+        // Mission 152 (A4): every point lies between the two ends (up to rounding, far below one pixel): a line whose box
+        // is a pixel or more off the target draws nothing (NaN: not skipped)
+        if m152::CULL_ON.load(std::sync::atomic::Ordering::Relaxed)
+            && (s.0.max(e.0) < self.ox as f32 - 1.0 || s.1.max(e.1) < self.oy as f32 - 1.0
+                || s.0.min(e.0) > (self.ox + self.w) as f32 + 1.0 || s.1.min(e.1) > (self.oy + self.h) as f32 + 1.0)
+            && [s.0, s.1, e.0, e.1].iter().all(|v| v.abs() < 1e6)
+        {
+            return;
         }
         let n = ((e.0 - s.0).abs().max((e.1 - s.1).abs()).ceil() as i32).max(1);
         for k in 0..=n {
             let f = k as f32 / n as f32;
             let (x, y) = (s.0 + (e.0 - s.0) * f, s.1 + (e.1 - s.1) * f);
             if x >= 0.0 && y >= 0.0 && (x as u32) >= self.ox && (x as u32) < self.ox + self.w && (y as u32) >= self.oy && (y as u32) < self.oy + self.h {
+                self.m152_rows = [self.m152_rows[0].min(y as u32), self.m152_rows[1].max(y as u32 + 1)];
                 self.shade(p, x as u32, y as u32, a.x, a.y, a.rgba);
             }
         }
@@ -718,8 +877,8 @@ impl GxDevice for SoftDevice {
         if let Some(m)=self.aa.as_mut() {for d in m.s.iter_mut() {d.draw(p,v);} return;}
         let owned: Vec<GxVertex>;
         let (verts, idx): (&[GxVertex], Vec<u16>) = match v {
-            Verts::Indexed { buf, count, idx } => {
-                owned = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const GxVertex, count) }.to_vec();
+            Verts::Indexed { buf, count, idx, uni } => {
+                owned = crate::device::indexed_vertices(buf, count, uni).into_owned(); // Mission 144 (F2)
                 (&owned, idx.to_vec())
             }
             Verts::Direct(d) => (d, (0..d.len() as u16).collect()),
@@ -745,14 +904,36 @@ impl GxDevice for SoftDevice {
     #[cfg(feature="offscreen-fast")]
     fn draw(&mut self,p:&DrawParams,v:Verts<'_>) {
         if let Some(t) = self.rtt.as_mut() { let _m = crate::memtag::scope(crate::memtag::PC_MODEL); return pc_model(|| t.0.draw(p, v)); }
+        #[cfg(not(target_os = "rvl-ios"))]
+        if m139_extent::on() { m139_extent::note(p, &v); }
         if self.m110_sim.is_some() && !self.null_raster { self.m110_record(p, v); return; }
         if self.null_raster {return;}
         if let Some(m)=self.aa.as_mut() {for d in m.s.iter_mut() {d.draw(p,v);} return;}
+        if self.m152_own.0 != 0 && (self.m152_own.0..self.m152_own.1).contains(&(p.tex as usize)) {
+            self.m152_own.1 = usize::MAX; // Mission 152 (B3): the draw reads its own target (see backend_m152.rs)
+        }
         match v {
-            Verts::Indexed{buf,count,idx}=>{
+            Verts::Indexed{buf,count,idx,uni}=>{
                 // Same aligned, registered vertex storage as before, borrowed
                 // only for this synchronous call. No vertex/index mutation.
-                let vertices=unsafe{std::slice::from_raw_parts(buf.as_ptr()as *const GxVertex,count)};
+                // Mission 144 (F2): the compact layout is expanded here (PC only).
+                // Mission 151R (r21, PC MODEL abort 131,064 B in a streamed tile draw): the compact layout is expanded
+                // vertex by vertex (indexed_vertex: the same values) instead of into an infallible Vec; this CPU target
+                // also draws BitmapData.draw on the Wii. The 12-byte layout is borrowed as before.
+                // Mission 152 (A4): a cell of a tiled draw skips the triangle groups that miss it
+                if self.m152_chunks.is_some() && matches!(p.prim, prim::TRIANGLES | prim::LINES)
+                    && self.m152_tris(p, buf.as_ptr() as usize, idx, |i| crate::device::indexed_vertex(buf, count, uni, i as usize)) { return; }
+                if uni.is_some() {
+                    let vx=|i:u16|crate::device::indexed_vertex(buf,count,uni,i as usize);
+                    match p.prim {
+                        prim::TRIANGLES=>for t in idx.chunks_exact(3){self.tri(p,[vx(t[0]),vx(t[1]),vx(t[2])]);},
+                        prim::LINES=>for l in idx.chunks_exact(2){self.line(p,vx(l[0]),vx(l[1]));},
+                        _=>for l in idx.windows(2){self.line(p,vx(l[0]),vx(l[1]));},
+                    }
+                    return;
+                }
+                let cow=crate::device::indexed_vertices(buf,count,uni);
+                let vertices:&[GxVertex]=&cow;
                 match p.prim {
                     prim::TRIANGLES=>for t in idx.chunks_exact(3){self.tri(p,[vertices[t[0]as usize],vertices[t[1]as usize],vertices[t[2]as usize]]);},
                     prim::LINES=>for l in idx.chunks_exact(2){self.line(p,vertices[l[0]as usize],vertices[l[1]as usize]);},
@@ -779,6 +960,7 @@ impl GxDevice for SoftDevice {
         if self.null_raster || self.rtt.is_some() { return; }
         if let Some(a) = self.aa.as_mut() { for d in a.s.iter_mut() { d.s3d_begin(m, w, h); } return; }
         let n = (self.w * self.h) as usize;
+        let _pc = PcDevice::new();
         // the depth the 2D frame leaves: mask level 0 (view z -1) everywhere
         self.s3d = Some(Box::new(S3dSoft { m: *m, w, h, depth: vec![d24(-1.0); n] }));
     }
@@ -846,6 +1028,15 @@ impl SoftDevice {
         let edge = |a: (f32, f32), b: (f32, f32), x: f32, y: f32| (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0);
         let dp = DrawParams { tex: p.tex, tex_w: p.tex_w, tex_h: p.tex_h, wrap_s: p.wrap_s, wrap_t: p.wrap_t, linear: p.linear, ..DrawParams::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]) };
         let textured = p.recipe == recipe::TEX && !p.tex.is_null();
+        // Mission 119 (G3): sample the texture in its own GX format (back to RGBA8 for 2D drawing afterwards)
+        struct FmtReset;
+        impl Drop for FmtReset {
+            fn drop(&mut self) {
+                S3D_FMT.with(|f| f.set(0));
+            }
+        }
+        S3D_FMT.with(|f| f.set(if textured { p.tex_fmt } else { 0 }));
+        let _fmt_reset = FmtReset;
         for py in miny..=maxy {
             for px in minx..=maxx {
                 let (x, y) = match self.sample {
@@ -919,7 +1110,7 @@ impl SoftDevice {
     fn m110_record(&mut self, p: &DrawParams, v: Verts<'_>) {
         use crate::m110::{SimCmd, SimVerts};
         let sv = match v {
-            Verts::Indexed { buf, count, idx } => SimVerts::Indexed { ptr: buf.as_ptr(), len: buf.len(), count, idx: idx.to_vec() },
+            Verts::Indexed { buf, count, idx, uni } => SimVerts::Indexed { ptr: buf.as_ptr(), len: buf.len(), count, idx: idx.to_vec(), uni },
             Verts::Direct(d) => SimVerts::Direct(d.to_vec()),
         };
         if let Some(q) = self.m110_sim.as_mut() {
@@ -935,9 +1126,9 @@ impl SoftDevice {
                 match c {
                     SimCmd::Begin(clear) => self.begin_frame(clear),
                     SimCmd::NextPass(clear) => self.next_pass(clear),
-                    SimCmd::Draw(p, SimVerts::Indexed { ptr, len, count, idx }) => {
+                    SimCmd::Draw(p, SimVerts::Indexed { ptr, len, count, idx, uni }) => {
                         let view = unsafe { crate::device::AlignedBuf::m110_view(ptr, len) };
-                        self.draw(&p, Verts::Indexed { buf: &view, count, idx: &idx });
+                        self.draw(&p, Verts::Indexed { buf: &view, count, idx: &idx, uni });
                     }
                     SimCmd::Draw(p, SimVerts::Direct(d)) => self.draw(&p, Verts::Direct(&d)),
                     SimCmd::End => self.end_frame(),
@@ -1089,6 +1280,48 @@ mod m52_tests {
         }
     }
 
+    /// Mission 150 (C): the flat fast path gives exactly the general path's bytes: random flat-colour triangles of all
+    /// sizes (slivers, huge, far translations), every blend, masks, alpha from 0 to 255; and the fast path really ran.
+    #[test]
+    fn m150_flat_path_matches_general_path() {
+        let (w, h) = (157u32, 103u32);
+        let n = (w * h) as usize;
+        let init: Vec<u8> = (0..n * 4).map(|i| (i * 29 % 253) as u8).collect();
+        let before = M150_FLAT_N[0].load(std::sync::atomic::Ordering::Relaxed);
+        for (case, (scale, tx, ty)) in [(1.0f32, 0.0f32, 0.0f32), (40.0, -2000.0, -1500.0), (0.05, 30.0, 20.0), (1.0, 2800.5, 1900.25)].into_iter().enumerate() {
+            let mut out = Vec::new();
+            for flat in [true, false] {
+                let mut d = SoftDevice::with_rgba(w, h, &init);
+                d.m150_flat = flat;
+                let mut seed = 0x9E37_79B9u32 ^ case as u32;
+                let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+                for i in 0..4000 {
+                    let c = rnd().to_le_bytes();
+                    let mut v = [GxVertex { x: 0.0, y: 0.0, rgba: c }; 3];
+                    for k in 0..3 {
+                        v[k].x = (rnd() % 2000) as f32 / 10.0 - 20.0;
+                        v[k].y = (rnd() % 1400) as f32 / 10.0 - 20.0;
+                    }
+                    if i % 7 == 0 { v[2].x = v[1].x + 0.01; v[2].y = v[1].y + 0.003; } // slivers
+                    // case 1: far translation; case 3: coordinates near (2800, 1900) moved back into the target (large M)
+                    let (mx, my) = match case { 1 => (tx, ty), 3 => (-tx + 60.0, -ty + 40.0), _ => (0.0, 0.0) };
+                    if case == 3 { for k in 0..3 { v[k].x += tx; v[k].y += ty; } }
+                    let mut p = DrawParams::new([scale, 0.0, 0.0, scale, mx, my]);
+                    p.blend = [blend::NORMAL, blend::PREMULTIPLIED, blend::ADD][i % 3];
+                    match i % 5 {
+                        0 => { p.zmode = zmode::WRITE; p.zlevel = 1 + (i as u32 / 5) % 2; p.color_write = 0; }
+                        1 => { p.zmode = zmode::TEST_EQUAL; p.zlevel = (i as u32 / 5) % 3; }
+                        _ => {}
+                    }
+                    d.draw(&p, Verts::Direct(&v[..]));
+                }
+                out.push(d.rgba_bytes());
+            }
+            assert!(out[0] == out[1], "case {case}: flat path differs");
+        }
+        assert!(M150_FLAT_N[0].load(std::sync::atomic::Ordering::Relaxed) > before.wrapping_add(1000), "fast path not taken");
+    }
+
     /// Mission 52: the reused CPU target gives exactly the M51 bytes (with_rgba + rgba_bytes), with and without
     /// masks, whatever the reused vectors held before (too small, larger, dirty), and makes no depth plane unless a
     /// mask writes depth.
@@ -1127,7 +1360,7 @@ mod m52_tests {
         let (w, h) = (97u32, 53u32);
         let n = (w * h) as usize;
         let init: Vec<u8> = (0..n * 4).map(|i| (i * 29 % 253) as u8).collect();
-        let modes = [blend::NORMAL, blend::PREMULTIPLIED, blend::ADD, blend::ADD_PREMULTIPLIED, blend::MULTIPLY, blend::SCREEN, blend::SUBTRACT];
+        let modes = [blend::NORMAL, blend::PREMULTIPLIED, blend::ADD, blend::ADD_PREMULTIPLIED, blend::MULTIPLY, blend::SCREEN, blend::SUBTRACT, blend::INVERT];
         let draw = |d: &mut SoftDevice, masks: bool| {
             let mut seed = 0x53_5353u32 + masks as u32;
             let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
@@ -1166,6 +1399,18 @@ mod m52_tests {
             }
             assert_ne!(want, init, "the triangles must have drawn something");
         }
+    }
+
+    #[test]
+    fn m138_try_reserve_reports_refusal_and_keeps_capacity() {
+        let mut v: Vec<u8> = Vec::with_capacity(100);
+        assert!(m138_try_reserve(&mut v, 80));
+        assert!(v.capacity() >= 100);
+        assert!(m138_try_reserve(&mut v, 800));
+        assert!(v.capacity() >= 800);
+        let mut w: Vec<u64> = Vec::new();
+        assert!(!m138_try_reserve(&mut w, usize::MAX / 4));
+        assert_eq!(w.capacity(), 0);
     }
 
     #[test]
@@ -1251,6 +1496,46 @@ mod m50_tests {
             }
         }
         assert_eq!(bad, 0);
+    }
+
+    /// Mission 121: floor_i32 equals `floor() as i32` for all 2^32 f32 bit patterns.
+    #[test]
+    fn m121_floor_i32_matches_floor_as_i32_for_every_f32() {
+        let mut bad = 0u64;
+        for b in 0..=u32::MAX {
+            let x = f32::from_bits(b);
+            if floor_i32(x) != x.floor() as i32 {
+                bad += 1;
+            }
+        }
+        assert_eq!(bad, 0);
+    }
+
+    /// Mission 121: sample_m121 equals the M120 sample for random coordinates, sizes, filters and wrap modes.
+    #[test]
+    fn m121_sample_matches_m120_sample() {
+        let mut seed = 0x5eed_1210u32;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        for case in 0..400 {
+            let (w, h) = (1 + rnd() % 40, 1 + rnd() % 40);
+            let rgba: Vec<u8> = (0..w * h * 4).map(|_| rnd() as u8).collect();
+            let mut tex = vec![0u8; crate::texels::tiled_size(w, h)];
+            crate::texels::tile_rgba8(&rgba, w, h, w as usize * 4, &mut tex);
+            let mut p = DrawParams::new([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            p.tex = tex.as_ptr();
+            (p.tex_w, p.tex_h) = (w as u16, h as u16);
+            p.linear = (case % 2) as u8;
+            p.wrap_s = [wrap::CLAMP, wrap::REPEAT, wrap::MIRROR][case % 3];
+            p.wrap_t = [wrap::CLAMP, wrap::REPEAT, wrap::MIRROR][(case / 3) % 3];
+            for _ in 0..200 {
+                let f = |r: u32| (r % 4000) as f32 / 1000.0 - 1.5 + (r % 7) as f32 * 1e-7;
+                let (s, t) = (f(rnd()), f(rnd()));
+                M121_RASTER.store(false, std::sync::atomic::Ordering::Relaxed);
+                let a = sample(&p, s, t);
+                assert_eq!(sample_m121(&p, s, t), a, "case {case} s {s} t {t}");
+            }
+        }
+        M121_RASTER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Mission 56: the pixels with round_u8 are those of the M54 colour code (random triangles, both switches).
@@ -1404,5 +1689,99 @@ mod m90_window_tests {
             }
         }
         assert!(exact > 100 && overflowed > 50, "exact {exact} overflowed {overflowed}");
+    }
+}
+
+/// Mission 126 (B): the PC model of a Stage3D render-to-texture session on the GPU (crate::s3d::RttGpu): an RGB8 EFB of
+/// the target's size (this file's GX Stage3D draw model), copied into GX RGBA8 tiles with alpha 255. A model: the
+/// hardware's rasterisation and texture-coordinate precision may differ.
+#[derive(Default)]
+pub struct SoftRtt {
+    dev: Option<SoftDevice>,
+}
+/// Mission 155.2: set while the PC stand-in for the GPU (EFB, depth) allocates; the console has no such block, so the
+/// harness's forced refusals (m138_fault) leave it alone.
+pub static PC_DEVICE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+struct PcDevice;
+impl PcDevice {
+    fn new() -> Self {
+        PC_DEVICE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PcDevice
+    }
+}
+impl Drop for PcDevice {
+    fn drop(&mut self) {
+        PC_DEVICE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+impl crate::s3d::RttGpu for SoftRtt {
+    fn begin(&mut self, w: u32, h: u32, clear: [u8; 4]) -> bool {
+        if w == 0 || h == 0 || w % 4 != 0 || h % 4 != 0 || w > 640 || h > 528 || self.dev.is_some() {
+            return false;
+        }
+        let _m = crate::memtag::scope(crate::memtag::PC_MODEL);
+        let _pc = PcDevice::new();
+        let mut d = SoftDevice::new(w, h);
+        d.s3d_begin(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], w, h);
+        d.s3d_clear([clear[0], clear[1], clear[2], 255], true, None);
+        self.dev = Some(d);
+        true
+    }
+    fn draw(&mut self, p: &crate::s3dgx::P3d, v: &[crate::s3dgx::V3d]) {
+        if let Some(d) = self.dev.as_mut() {
+            d.s3d_draw(p, v);
+        }
+    }
+    fn end(&mut self, dst: &mut [u8], w: u32, h: u32) {
+        let Some(d) = self.dev.take() else { return };
+        if d.w != w || d.h != h || dst.len() < texels::tiled_size(w, h) {
+            return;
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let c = d.rgb[(y * w + x) as usize];
+                crate::s3dgx::tiled_put(dst, w, x, y, [c[0], c[1], c[2], 255]);
+            }
+        }
+    }
+    fn flush(&mut self, _b: &crate::device::AlignedBuf) {}
+}
+
+/// Mission 139 (E, PC diagnostic, WIIFLASH_M139_EXTENT=1): main-frame draws by the largest |screen coordinate| of their
+/// vertices after the GX position matrix (the Wii's GX transforms on the GPU; Flipper's clipper/setup works in fixed
+/// point, so extreme coordinates are a Wii-only risk the PC rasterizer and Dolphin's host GPU do not show).
+#[cfg(not(target_os = "rvl-ios"))]
+pub mod m139_extent {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    /// buckets: <=1024, <=2048, <=4096, <=8192, <=16384, <=32768, more (draws, vertices)
+    pub static DRAWS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    pub static VERTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    pub static MAX: AtomicU64 = AtomicU64::new(0);
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("WIIFLASH_M139_EXTENT").is_some())
+    }
+    pub fn note(p: &DrawParams, v: &Verts<'_>) {
+        let cow; // Mission 144 (F2)
+        let vs: &[GxVertex] = match v {
+            Verts::Indexed { buf, count, uni, .. } => { cow = crate::device::indexed_vertices(buf, *count, *uni); &cow }
+            Verts::Direct(d) => d,
+        };
+        let m = p.m;
+        let mut e = 0f32;
+        for q in vs {
+            let x = m[0] * q.x + m[2] * q.y + m[4];
+            let y = m[1] * q.x + m[3] * q.y + m[5];
+            e = e.max(x.abs()).max(y.abs());
+        }
+        let b = [1024f32, 2048., 4096., 8192., 16384., 32768.].iter().position(|&l| e <= l).unwrap_or(6);
+        DRAWS[b].fetch_add(1, Relaxed);
+        VERTS[b].fetch_add(vs.len() as u64, Relaxed);
+        MAX.fetch_max(e as u64, Relaxed);
+    }
+    pub fn line() -> String {
+        let d: Vec<String> = (0..7).map(|i| format!("{}/{}", DRAWS[i].load(Relaxed), VERTS[i].load(Relaxed))).collect();
+        format!("M139 extent (draws/vertices by max |screen coord| <=1K <=2K <=4K <=8K <=16K <=32K more): {} | max {}", d.join(" "), MAX.load(Relaxed))
     }
 }

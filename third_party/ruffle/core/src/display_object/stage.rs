@@ -10,6 +10,7 @@ use crate::backend::ui::MouseCursor;
 use crate::config::Letterbox;
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::container::ChildContainer;
+use crate::display_object::m155_walk;
 use crate::display_object::interactive::{InteractiveObjectBase, TInteractiveObject};
 use crate::display_object::{BoundsMode, DisplayObjectBase};
 use crate::events::{ClipEvent, ClipEventResult};
@@ -895,16 +896,16 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
     }
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
-        for child in self.iter_render_list() {
-            child.enter_frame(context);
+        for child in m155_walk::pending(self.into(), m155_walk::Phase::Enter, false).into_iter().flatten() {
+            m155_walk::enter(child, context);
         }
 
         broadcast_frame_entered(context);
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
-        for child in self.iter_render_list() {
-            child.construct_frame(context);
+        for child in m155_walk::pending(self.into(), m155_walk::Phase::Construct, false).into_iter().flatten() {
+            m155_walk::construct(child, context);
         }
     }
 
@@ -945,7 +946,7 @@ impl<'gc> TDisplayObjectContainer<'gc> for Stage<'gc> {
     }
 
     fn raw_container_mut(&self, gc_context: &Mutation<'gc>) -> RefMut<'_, ChildContainer<'gc>> {
-        crate::wiiflash_m112::bump_dl(); // Mission 112: display-list epoch (lookup cache)
+        crate::wiiflash_m146::other_container_changed(); // Mission 146 (A): global M112 epoch (no AVM1 side)
         unlock!(Gc::write(gc_context, self.0), StageData, child).borrow_mut()
     }
 }

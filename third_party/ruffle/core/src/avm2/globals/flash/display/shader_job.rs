@@ -185,7 +185,8 @@ pub fn get_shader_args<'gc>(
                                 input_channels,
                             )?
                         } else if let Some(vector) = input.as_vector_storage() {
-                            let values: &[Value<'gc>] = vector.storage().as_ref();
+                            let values_m130 = vector.to_values(); // Mission 130 (B3b): packed store
+                            let values: &[Value<'gc>] = values_m130.as_ref();
 
                             make_float_texture(
                                 activation,

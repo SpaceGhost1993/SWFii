@@ -8,6 +8,7 @@
 #[macro_use]
 mod display_object;
 pub use display_object::{StageAlign, StageDisplayState, StageScaleMode};
+pub use display_object::morph_shape::{M133_MORPH_DROP as WIIFLASH_M133_MORPH_DROP, M133_MORPH_LAZY as WIIFLASH_M133_MORPH_LAZY}; // WiiFlash Mission 133 (M2)
 
 #[macro_use]
 extern crate num_derive;
@@ -15,6 +16,7 @@ extern crate num_derive;
 #[macro_use]
 mod avm1;
 mod avm2;
+pub use avm2::bytearray::{wiiflash_m149_compress, WIIFLASH_M149_ZLIB, WIIFLASH_M149_ZLIB_REFUSED}; // WiiFlash Mission 149 (E4)
 pub use avm2::{WIIFLASH_M116_LAZY_ABC, WIIFLASH_M116_LAZY_COUNTS, WIIFLASH_M117_CLASS_DOMAIN}; // WiiFlash Missions 116 (R3), 117 (C3)
 mod avm_rng;
 mod binary_data;
@@ -23,6 +25,7 @@ pub mod bitmap;
 pub mod memtag;
 /// WiiFlash Mission #7: bounded cache of parsed DefineShape records (overlay addition).
 pub mod shape_cache;
+pub mod wiiflash_m133_tree; // WiiFlash Mission 133: display-list text dump (PC harness diagnostics)
 mod character;
 pub mod context;
 pub mod context_menu;
@@ -36,6 +39,7 @@ pub mod fte;
 mod html;
 mod input;
 mod library;
+pub use library::{WIIFLASH_M149_LIBRARY, WIIFLASH_M149_LIBRARY_N}; // WiiFlash Mission 149 (E4) switch + counter
 pub mod limits;
 pub mod loader;
 mod local_connection;
@@ -73,6 +77,8 @@ pub use player::WIIFLASH_M118_PICK_LOG; // WiiFlash Mission 118 (diagnostic)
 pub use regress::WIIFLASH_M118_NATIVE_ORDER as WIIFLASH_M118_REGEX; // WiiFlash Mission 118 (regress-m118 patch)
 pub use avm2::dynamic_map::WIIFLASH_M118_HASH_ORDER; // WiiFlash Mission 118 (platform-independent for..in order)
 pub use avm1::{WIIFLASH_M100_AVM1, WIIFLASH_M100_STR_COUNTS}; // WiiFlash Mission 100
+pub use avm1::wiiflash_m143 as wiiflash_m143_pcode; // WiiFlash Mission 143 (A2): predecoded AVM1 streams
+pub use avm1::wiiflash_m145_native; // WiiFlash Mission 145 (B): native PowerPC AVM1
 pub use ruffle_common::duration::FloatDuration;
 pub use ruffle_render::backend::ViewportDimensions;
 pub use swf;
@@ -202,6 +208,29 @@ pub const DEFAULT_PLAYER_VERSION: u8 = 32;
 pub const PLAYERGLOBAL_ABC_PATH: &str = env!("RUFFLE_PLAYERGLOBAL_ABC_PATH");
 
 pub mod wiiflash_profile;
+pub mod wiiflash_m138; // Mission 138 (B): allocation-failure resilience (switches + counters)
+pub mod wiiflash_m139; // Mission 139 (A): exact allocation recovery (switches + counters)
+pub mod wiiflash_m155; // Mission 155: switches + counters (quiet walks, ...)
+#[cfg(not(target_os = "rvl-ios"))]
+pub mod wiiflash_m156_probe; // Mission 156: read-only AVM2 look for the PC gameplay tests
+pub mod wiiflash_m1552; // Mission 155.2 (A/H): AVM2 lists on a broken-up heap
+pub mod wiiflash_m156;
+pub mod wiiflash_m150; // Mission 150: switches + counters (draw sync, ...)
+pub mod wiiflash_m151r; // Mission 151 continuation: draw failure reporting
+pub mod wiiflash_m142; // Mission 142 (E): verifier + PNG rows (switches + counters)
+pub mod wiiflash_m140; // Mission 140
+pub mod wiiflash_m146; // Mission 146 (A): localized display-list invalidation (M112 lookup cache)
+pub mod wiiflash_m127; // Mission 127 (C3): moderated growth of large Vector/Array stores
+pub mod wiiflash_m128; // Mission 128: AVM2 execution (stack-cached fast run)
+pub mod wiiflash_m129; // Mission 129: AVM2 execution switches
+#[cfg(feature = "wiiflash_census")]
+pub mod wiiflash_m130_census; // Mission 130 (A1): diagnostic object census
+pub mod wiiflash_ppc; // Mission 128 (E1): PowerPC encoder + interpreter for the AVM2 JIT
+pub use avm2::wiiflash_m128_jit; // Mission 128 (E): experimental AVM2 JIT (switches, stats)
+/// WiiFlash Mission 123: the library-image types, for the player crate's band tests.
+pub mod wiiflash_m123 {
+    pub use crate::character::{AssetBytes, CompressedBitmap, LosslessBitmap};
+}
 pub mod wiiflash_inputlog;
 
 /// WiiFlash Mission 60: PC-only cache invalidation trace (M60_CACHE_TRACE=1); see display_object.rs.
@@ -239,5 +268,7 @@ pub use crate::display_object::wiiflash_m97_path;
 /// WiiFlash Mission 109: AVM1 interpreter-core switches and counters (README, Mission 109).
 pub mod wiiflash_m109;
 pub mod wiiflash_m110;
+pub mod wiiflash_m120; // Mission 120: AS3 memory diet switches
+pub mod wiiflash_m121; // Mission 121: cooperative escape from long work (HOME on STILL LOADING)
 pub mod wiiflash_m111;
 pub mod wiiflash_m112;

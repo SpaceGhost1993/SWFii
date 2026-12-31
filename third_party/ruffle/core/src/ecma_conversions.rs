@@ -3,6 +3,9 @@
 /// Converts an `f64` to a `u8` with ECMAScript `ToUInt8` wrapping behavior.
 /// The value will be wrapped modulo 2^8.
 pub fn f64_to_wrapping_u8(n: f64) -> u8 {
+    if n > -2147483649.0 && n < 2147483648.0 {
+        return n as i32 as u8; // Mission 155 (D5): see f64_to_wrapping_u32
+    }
     if !n.is_finite() {
         0
     } else {
@@ -13,6 +16,9 @@ pub fn f64_to_wrapping_u8(n: f64) -> u8 {
 /// Converts an `f64` to a `u16` with ECMAScript `ToUInt16` wrapping behavior.
 /// The value will be wrapped modulo 2^16.
 pub fn f64_to_wrapping_u16(n: f64) -> u16 {
+    if n > -2147483649.0 && n < 2147483648.0 {
+        return n as i32 as u16; // Mission 155 (D5): see f64_to_wrapping_u32
+    }
     if !n.is_finite() {
         0
     } else {
@@ -30,6 +36,11 @@ pub fn f64_to_wrapping_i16(n: f64) -> i16 {
 /// The value will be wrapped modulo 2^32.
 #[expect(clippy::unreadable_literal)]
 pub fn f64_to_wrapping_u32(n: f64) -> u32 {
+    // WiiFlash Mission 155 (D5): in i32 range wrapping is plain truncation (NaN fails the test). `trunc` and
+    // `rem_euclid` are library calls on the Wii (no such instructions).
+    if n > -2147483649.0 && n < 2147483648.0 {
+        return n as i32 as u32;
+    }
     if !n.is_finite() {
         0
     } else {
@@ -165,5 +176,94 @@ mod test {
         assert_eq!(round_to_even(-2247483648f64), i32::MIN);
         assert_eq!(round_to_even(2147483647f64), i32::MAX);
         assert_eq!(round_to_even(2247483647f64), i32::MIN);
+    }
+}
+
+/// `a % b` (IEEE remainder as `fmod`). WiiFlash Mission 155 (D5): whole positive numbers by an integer division; `fmod`
+/// is a bit-by-bit library loop on the Wii. (0 and negative dividends keep the library: the sign of a zero result.)
+#[inline]
+pub fn wiiflash_rem(a: f64, b: f64) -> f64 {
+    if a > 0.0 && a < 2147483648.0 && b >= 1.0 && b < 2147483648.0 {
+        let (x, y) = (a as i32, b as i32);
+        if x as f64 == a && y as f64 == b {
+            return (x % y) as f64;
+        }
+    }
+    a % b
+}
+
+/// `x.floor()` (WiiFlash Mission 155, D5): through an i32 when it fits, without the library call.
+#[inline]
+pub fn wiiflash_floor(x: f64) -> f64 {
+    if x != 0.0 && x > -2147483648.0 && x < 2147483648.0 {
+        let t = x as i32 as f64; // towards zero
+        return if t > x { t - 1.0 } else { t };
+    }
+    x.floor()
+}
+
+#[cfg(test)]
+mod wiiflash_m155_tests {
+    use super::*;
+    #[test]
+    fn m155_same_floor() {
+        let mut v = vec![0.0, -0.0, 0.3, -0.3, 1.0, -1.0, 1.5, -1.5, 2147483647.5, -2147483647.5, 2147483648.0, -2147483648.0, -2147483648.5, 1e300,
+            -1e300, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE, -f64::MIN_POSITIVE, 0.49999999999999994, 0.5];
+        let mut x = 0x1234_5678_9abc_def1u64;
+        for _ in 0..500_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.push(f64::from_bits(x));
+            v.push((x as i64 >> 24) as f64 / 256.0);
+        }
+        for x in v {
+            assert_eq!(wiiflash_floor(x).to_bits(), x.floor().to_bits(), "{x:?}");
+        }
+    }
+    #[test]
+    fn m155_same_remainder() {
+        let v = [0.0, -0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 7.0, 360.0, 1e9, 2147483647.0, 2147483648.0, 4294967296.0, 1e300,
+            f64::NAN, f64::INFINITY, f64::MIN_POSITIVE, 2147483646.5];
+        for a in v {
+            for b in v {
+                for (a, b) in [(a, b), (-a, b), (a, -b), (-a, -b)] {
+                    assert_eq!(wiiflash_rem(a, b).to_bits(), (a % b).to_bits(), "{a:?} {b:?}");
+                }
+            }
+        }
+    }
+    /// The conversions before Mission 155 (D5).
+    fn old(n: f64, m: f64) -> f64 {
+        if n.is_finite() { n.trunc().rem_euclid(m) } else { 0.0 }
+    }
+    #[test]
+    fn m155_same_conversions() {
+        let mut v = vec![0.0, -0.0, 0.5, -0.5, 0.99999, -0.99999, 1.0, -1.0, 255.5, -255.5, 256.0, 65535.9, -65536.0];
+        for b in [2147483647.0f64, 2147483648.0, 2147483649.0, 4294967295.0, 4294967296.0, 1e10, 1e15, 9007199254740993.0, 1e300] {
+            for d in [-1.0, -0.5, -0.0001, 0.0, 0.0001, 0.5, 1.0] {
+                v.push(b + d);
+                v.push(-(b + d));
+            }
+            v.push(b.next_up());
+            v.push(b.next_down());
+            v.push((-b).next_up());
+            v.push((-b).next_down());
+        }
+        v.extend([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE]);
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..2_000_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.push(f64::from_bits(x));
+            v.push((x as i64 >> 20) as f64 / 4096.0);
+        }
+        for n in v {
+            assert_eq!(f64_to_wrapping_u32(n), old(n, 4294967296.0) as u32, "{n:?}");
+            assert_eq!(f64_to_wrapping_i32(n), old(n, 4294967296.0) as u32 as i32, "{n:?}");
+            assert_eq!(f64_to_wrapping_u16(n), old(n, 65536.0) as u16, "{n:?}");
+            assert_eq!(f64_to_wrapping_u8(n), old(n, 256.0) as u8, "{n:?}");
+        }
     }
 }

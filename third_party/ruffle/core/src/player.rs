@@ -313,6 +313,10 @@ pub static WIIFLASH_M59_GC_PACING: std::sync::atomic::AtomicBool = std::sync::at
 
 /// WiiFlash Mission 59: gc-arena's default pacing with a shorter sleep and every work factor divided by 4, so each
 /// incremental cycle finishes about 4 times sooner (per-update work stays proportional to the allocation rate).
+/// WiiFlash Mission 124 (K): work units per bounded GC slice (pacing credits: with the M59 pacing about 2,000 objects
+/// marked or 500 traced); the time budget is checked between slices.
+pub const WIIFLASH_M124_SLICE: f64 = 50.0;
+
 pub const WIIFLASH_M59_PACING: gc_arena::metrics::Pacing = gc_arena::metrics::Pacing {
     sleep_factor: 0.25,
     min_sleep: 256,
@@ -2183,10 +2187,14 @@ impl Player {
         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
 
         if invalidated {
+            // Mission 155 (J1): this is ActionScript (and a GC step), not drawing: timed on its own
+            let m155_t = Instant::now();
             self.update(|context| {
                 let stage = context.stage;
                 stage.broadcast_render(context);
             });
+            crate::wiiflash_m155::RENDER_EVENTS.add(1);
+            crate::wiiflash_m155::RENDER_EVENT_US.add(m155_t.elapsed().as_micros() as u32);
         }
 
         let mut background_color = Color::WHITE;
@@ -2200,7 +2208,7 @@ impl Player {
             let mut cache_draws = vec![];
             let mut render_context = RenderContext {
                 renderer: this.renderer.deref_mut(),
-                commands: CommandList::new(),
+                commands: CommandList::wiiflash_reused(), // WiiFlash Mission 138: reused vector
                 cache_draws: &mut cache_draws,
                 gc_context,
                 library: &mut gc_root.library,
@@ -2380,6 +2388,91 @@ impl Player {
         }
     }
 
+    /// Mission 127 (gameplay test framework, PC harness only): the text of every visible text field on the stage, in
+    /// render order, as (instance name, text). Read-only: reads Ruffle's own display list and text buffers directly, runs
+    /// no ActionScript (no getters) and changes nothing. Unused by the Wii build (removed by the linker).
+    pub fn wiiflash_visible_texts(&mut self) -> Vec<(String, String)> {
+        fn walk<'gc>(o: DisplayObject<'gc>, depth: u32, out: &mut Vec<(String, String)>) {
+            if !o.visible() || depth > 64 || out.len() >= 512 {
+                return;
+            }
+            if let Some(t) = o.as_edit_text() {
+                let name = o.name().map(|n| n.to_string()).unwrap_or_default();
+                out.push((name, t.text().to_string()));
+            }
+            if let Some(c) = o.as_container() {
+                for ch in c.iter_render_list() {
+                    walk(ch, depth + 1, out);
+                }
+            }
+        }
+        self.mutate_with_update_context(|context| {
+            let mut out = Vec::new();
+            walk(context.stage.into(), 0, &mut out);
+            out
+        })
+    }
+
+    /// WiiFlash Mission 144 (I3, development diagnostic): every visible text field with what decides how it is drawn
+    /// (name, variable, text, colour, device font, filters, bitmap cache in use, alpha, stage position, depth).
+    /// Read-only; bounded (256 lines, text cut at 24 chars). Called only when a dev switch asks for it.
+    pub fn wiiflash_m144_text_census(&mut self) -> Vec<String> {
+        fn walk<'gc>(o: DisplayObject<'gc>, depth: u32, out: &mut Vec<String>) {
+            if !o.visible() || depth > 64 || out.len() >= 256 {
+                return;
+            }
+            if let Some(t) = o.as_edit_text() {
+                let name = o.name().map(|n| n.to_string()).unwrap_or_default();
+                let var = t.variable().map(|n| n.to_string()).unwrap_or_default();
+                let mut text: String = t.text().to_string().replace(['\r', '\n'], "/");
+                if text.len() > 24 { let mut k = 24; while !text.is_char_boundary(k) { k -= 1; } text.truncate(k); }
+                let col = t.new_text_format().color.map(|c| format!("{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a)).unwrap_or_else(|| "-".into());
+                let m = o.local_to_global_matrix();
+                out.push(format!("text '{name}' var '{var}' = '{text}' | colour {col} device {} | filters {} cached {} pref {} | alpha {:.2} | at {:.0},{:.0} depth {} id {}",
+                    t.is_device_font(), o.filters().len(), o.is_bitmap_cached(), o.is_bitmap_cached_preference(), o.alpha(),
+                    m.tx.to_pixels(), m.ty.to_pixels(), o.depth(), o.id()));
+            }
+            if let Some(c) = o.as_container() {
+                for ch in c.iter_render_list() {
+                    walk(ch, depth + 1, out);
+                }
+            }
+        }
+        self.mutate_with_update_context(|context| {
+            let mut out = Vec::new();
+            walk(context.stage.into(), 0, &mut out);
+            out
+        })
+    }
+
+    /// WiiFlash Mission 144 (I3, development diagnostics): the visible cached EditText objects (at most 48) with their
+    /// cache texture handle and dirty flag, labelled as in wiiflash_m144_text_census.
+    pub fn wiiflash_m144_text_caches(&mut self) -> Vec<(String, ruffle_render::bitmap::BitmapHandle, bool)> {
+        fn walk<'gc>(o: DisplayObject<'gc>, depth: u32, out: &mut Vec<(String, ruffle_render::bitmap::BitmapHandle, bool)>) {
+            if !o.visible() || depth > 64 || out.len() >= 48 {
+                return;
+            }
+            if let Some(t) = o.as_edit_text() {
+                if let Some((h, dirty)) = o.base().wiiflash_m144_cache_handle() {
+                    let var = t.variable().map(|n| n.to_string()).unwrap_or_default();
+                    let mut text: String = t.text().to_string().replace(['\r', '\n'], "/");
+                    if text.len() > 24 { let mut k = 24; while !text.is_char_boundary(k) { k -= 1; } text.truncate(k); }
+                    out.push((format!("id {} depth {} var '{var}' = '{text}'", o.id(), o.depth()), h, dirty));
+                }
+            }
+            if let Some(c) = o.as_container() {
+                for ch in c.iter_render_list() {
+                    walk(ch, depth + 1, out);
+                }
+            }
+        }
+        self.mutate_with_update_context(|context| {
+            let mut out = Vec::new();
+            walk(context.stage.into(), 0, &mut out);
+            out
+        })
+    }
+
     /// Runs the closure `f` with an `UpdateContext`.
     /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
     pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
@@ -2540,6 +2633,8 @@ impl Player {
             // (decoded again from the image when used)
             let mc = context.gc_context;
             context.library.wiiflash_m118_frame(mc);
+            // WiiFlash Mission 128 (J): written bitmaps idle for a while keep their pixels only in the texture
+            context.library.wiiflash_m128_frame(mc, context.renderer);
         });
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
@@ -2551,7 +2646,13 @@ impl Player {
           self.gc_arena.borrow().metrics().set_pacing(pacing);
           let t_gc = crate::wiiflash_profile::scope_now_ns();
           let m112_live = self.gc_arena.borrow().metrics().total_gc_count();
+          let m124_phase0 = self.gc_arena.borrow().collection_phase();
+          crate::wiiflash_m155::before_collection(); // WiiFlash Mission 155 (D7)
           self.gc_arena.borrow_mut().collect_debt();
+          // Mission 124 (E2): a cycle that ended in this step (for the slow-loop attribution)
+          if m124_phase0 != gc_arena::arena::CollectionPhase::Sleeping && self.gc_arena.borrow().collection_phase() == gc_arena::arena::CollectionPhase::Sleeping {
+              crate::wiiflash_profile::m106_gc::M124_CYCLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+          }
           crate::wiiflash_m111::bump(); // Mission 111: bounds epoch (freed objects)
           // Mission 112: a step that freed objects ends the lookup cache's free epoch (ABSENT slots only; the other kinds
           // are protected by unique layout versions and name-text checks). The live count only drops by frees.
@@ -2574,9 +2675,67 @@ impl Player {
     /// to completion (everything unreachable is freed). Same collector, same
     /// semantics as `collect_debt`; only the timing differs.
     pub fn wiiflash_finish_gc_cycle(&mut self) {
+        let t0 = crate::wiiflash_profile::scope_now_ns();
+        crate::wiiflash_m155::before_collection(); // WiiFlash Mission 155 (D7)
         self.gc_arena.borrow_mut().finish_cycle();
+        // Mission 124 (E2/K): forced full cycles and their time (the memory step's pressure GC)
+        use crate::wiiflash_profile::m106_gc as g;
+        g::M124_FORCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        g::M124_FORCED_US.fetch_add((crate::wiiflash_profile::scope_now_ns().wrapping_sub(t0) / 1000) as u32, std::sync::atomic::Ordering::Relaxed);
         crate::wiiflash_m111::bump(); // Mission 111: bounds epoch (freed objects)
         crate::wiiflash_m112::freed(); // Mission 112: free epoch
+    }
+
+    /// WiiFlash Mission 130 (A1, diagnostic census builds only): finishes the GC cycle (everything unreachable is
+    /// freed), then walks every remaining GC allocation (read only) and returns the census text.
+    #[cfg(feature = "wiiflash_census")]
+    pub fn wiiflash_m130_census(&mut self, label: &str) -> String {
+        self.wiiflash_finish_gc_cycle();
+        let arena = self.gc_arena.borrow();
+        arena.mutate(|mc, _| crate::wiiflash_m130_census::run(mc, label))
+    }
+
+    /// WiiFlash Mission 124 (K): a bounded piece of the same incremental collector. Runs the current cycle (waking it
+    /// if it sleeps) in slices of WIIFLASH_M124_SLICE work units until `budget_ns` has passed or the cycle has ended.
+    /// Returns true when a cycle ended in this call. Nothing reachable is freed and nothing is moved: it is the work
+    /// `collect_debt` would do over the next updates, done earlier. Afterwards the artificial debt is put back (cycle
+    /// not ended: the work done counts as credit, so the regular steps idle until allocation catches up) or cleared
+    /// (cycle ended).
+    pub fn wiiflash_gc_slice(&mut self, budget_ns: u64) -> bool {
+        use crate::wiiflash_profile::m106_gc as g;
+        use gc_arena::arena::CollectionPhase as Ph;
+        let t0 = crate::wiiflash_profile::scope_now_ns();
+        let live0 = self.gc_arena.borrow().metrics().total_gc_count();
+        let mut done = false;
+        crate::wiiflash_m155::before_collection(); // WiiFlash Mission 155 (D7)
+        {
+            let mut a = self.gc_arena.borrow_mut();
+            let art0 = a.metrics().wiiflash_artificial();
+            loop {
+                a.metrics().wiiflash_force_debt(WIIFLASH_M124_SLICE);
+                a.cycle_debt();
+                g::M124_SLICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // with positive debt the collector always leaves Sleeping, and cycle_debt only stops in Sleeping when
+                // the cycle has ended
+                if a.collection_phase() == Ph::Sleeping {
+                    done = true;
+                    break;
+                }
+                if crate::wiiflash_profile::scope_now_ns().wrapping_sub(t0) >= budget_ns {
+                    break;
+                }
+            }
+            a.metrics().wiiflash_set_artificial(if done { 0.0 } else { art0 });
+        }
+        if done {
+            g::M124_CYCLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        g::M124_SLICE_US.fetch_add((crate::wiiflash_profile::scope_now_ns().wrapping_sub(t0) / 1000) as u32, std::sync::atomic::Ordering::Relaxed);
+        crate::wiiflash_m111::bump();
+        if self.gc_arena.borrow().metrics().total_gc_count() != live0 {
+            crate::wiiflash_m112::freed();
+        }
+        done
     }
 
     pub fn flush_shared_objects(&mut self) {
@@ -2753,6 +2912,7 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.flush_shared_objects();
         crate::wiiflash_m112::reset(); // Mission 112: every object of this player is freed after this
+        crate::wiiflash_m143_pcode::session_reset(); // Mission 144 (H2): no AVM1 stream hold carried to the next game
     }
 }
 
@@ -3164,6 +3324,7 @@ impl PlayerBuilder {
     /// Builds the player, wiring up the backends and configuring the specified settings.
     pub fn build(self) -> Arc<Mutex<Player>> {
         crate::wiiflash_m112::reset(); // Mission 112: a new arena (addresses of an earlier player may be reused)
+        crate::wiiflash_m143_pcode::session_reset(); // Mission 144 (H2)
         use crate::backend::*;
         use ruffle_video::null;
         let audio = self
@@ -3263,6 +3424,7 @@ impl PlayerBuilder {
 
                 // GC data
                 gc_arena: Rc::new(RefCell::new(GcArena::new(|gc_context| {
+                    crate::wiiflash_m155::before_collection(); // WiiFlash Mission 155 (D7): the last game's classes are gone
                     Self::create_gc_root(
                         gc_context,
                         player_version,

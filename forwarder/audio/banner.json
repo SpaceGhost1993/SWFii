@@ -1,0 +1,11 @@
+{
+ "rate": 22050,
+ "loop_start": 22050,
+ "total": 649248,
+ "lead_s": 1.0,
+ "loop_s": 28.444,
+ "seam_corr": null,
+ "lead_frames": 60,
+ "gain_db": 2.55,
+ "source": "Run 2 theme from 0:14.794, 16 bars at 135 BPM"
+}

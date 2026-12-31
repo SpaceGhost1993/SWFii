@@ -44,7 +44,17 @@ impl<'gc> MorphShape<'gc> {
         tag: swf::DefineMorphShape,
         movie: SwfMovie<'gc>,
     ) -> Self {
-        let shared = MorphShapeShared::from_swf_tag(&tag, movie);
+        Self::from_swf_tag_lazy(gc_context, tag, movie, None)
+    }
+
+    /// WiiFlash Mission 133 (M3): `slice` = the tag body and version, to re-parse the records on demand.
+    pub fn from_swf_tag_lazy(
+        gc_context: &Mutation<'gc>,
+        tag: swf::DefineMorphShape,
+        movie: SwfMovie<'gc>,
+        slice: Option<(crate::tag_utils::SwfSlice, u8)>,
+    ) -> Self {
+        let shared = MorphShapeShared::from_swf_tag_lazy(&tag, movie, slice);
         MorphShape(Gc::new(
             gc_context,
             MorphShapeData {
@@ -114,7 +124,9 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
         let ratio = self.ratio();
         let shared = self.0.shared.get();
-        let shape_handle = shared.get_shape(context, ratio);
+        // Mission 139 (B3): None = this ratio's records could not be made (memory refused): not drawn this frame,
+        // retried next frame (counted)
+        let Some(shape_handle) = shared.get_shape(context, ratio) else { return };
         context
             .commands
             .render_shape(shape_handle, context.transform_stack.transform());
@@ -127,8 +139,12 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
             // For engine bounds, use the actual interpolated ratio
             BoundsMode::Engine => {
                 let ratio = self.ratio();
-                let frame = shared.get_frame(ratio);
-                frame.bounds
+                match shared.get_frame(ratio) {
+                    Some(frame) => frame.bounds,
+                    // Mission 139 (B3): the records could not be read (memory refused; not cached, retried at the
+                    // next use): the union of the declared start and end bounds (contains every ratio's shape)
+                    None => shared.start.shape_bounds.union(&shared.end.shape_bounds),
+                }
             }
 
             // For getBounds() or hitTestObject(), use the `shape_bounds` that
@@ -150,12 +166,27 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
         if (!options.contains(HitTestOptions::SKIP_INVISIBLE) || self.visible())
             && self.world_bounds(BoundsMode::Engine).contains(point)
         {
-            if let Some(frame) = self.0.shared.get().frames.borrow().get(&self.ratio()) {
+            let shared = self.0.shared.get();
+            if let Some(frame) = shared.frames.borrow().get(&self.ratio()) {
                 let Some(local_matrix) = self.global_to_local_matrix() else {
                     return false;
                 };
+                // WiiFlash Mission 133 (M2): a tessellated frame no longer keeps its records; rebuild them for the test
+                // (deterministic: the same interpolation of the same start/end records).
+                let rebuilt;
+                let shape = match &frame.shape {
+                    Some(s) => s,
+                    None => match shared.build_morph_frame(self.ratio()) {
+                        Ok(f) => {
+                            rebuilt = f.shape.unwrap_or_else(empty_shape);
+                            &rebuilt
+                        }
+                        // Mission 139 (B3): no memory for the records now: no hit (counted)
+                        Err(_) => return false,
+                    },
+                };
                 return ruffle_render::shape_utils::shape_hit_test(
-                    &frame.shape,
+                    shape,
                     local_matrix * point,
                     &local_matrix,
                 );
@@ -185,10 +216,84 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
 }
 
 /// A precalculated intermediate frame for a morph shape.
+/// WiiFlash Mission 133 (M2): `shape` (the interpolated records) is dropped once the frame is tessellated
+/// (M133_MORPH_DROP); the records were kept for every ratio ever drawn for the whole session (an animated tween = one
+/// full copy of the shape's records per ratio). They are rebuilt on demand (hit tests, re-tessellation after an idle
+/// eviction) by the same deterministic interpolation, so geometry and hit results are unchanged.
 struct Frame {
     shape_handle: Option<ShapeHandle>,
-    shape: swf::Shape,
+    shape: Option<swf::Shape>,
     bounds: Rectangle<Twips>,
+}
+
+/// WiiFlash Mission 133 (M2): drop a morph frame's interpolated records after tessellation (switch m133-morph-off.txt).
+pub static M133_MORPH_DROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// WiiFlash Mission 133 (M3): morph shapes keep their tag instead of parsed start/end records (m133-morphlazy-off.txt).
+pub static M133_MORPH_LAZY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Mission 139 (B3): counters in crate::wiiflash_m139::MORPH.
+use crate::wiiflash_m139::MORPH as M139_MORPH;
+
+/// Mission 139 (B3): ruffle_render::shape_utils::calculate_shape_bounds over records given one at a time (same
+/// result for the same records).
+struct M139Bounds {
+    b: Rectangle<Twips>,
+    cursor: Point<Twips>,
+}
+
+impl M139Bounds {
+    fn new() -> Self {
+        Self {
+            b: Rectangle { x_min: Twips::new(i32::MAX), y_min: Twips::new(i32::MAX), x_max: Twips::new(i32::MIN), y_max: Twips::new(i32::MIN) },
+            cursor: Point::ZERO,
+        }
+    }
+    fn point(&mut self) {
+        let c = self.cursor;
+        self.b.x_min = self.b.x_min.min(c.x);
+        self.b.x_max = self.b.x_max.max(c.x);
+        self.b.y_min = self.b.y_min.min(c.y);
+        self.b.y_max = self.b.y_max.max(c.y);
+    }
+    fn add(&mut self, record: &swf::ShapeRecord) {
+        match record {
+            swf::ShapeRecord::StyleChange(style_change) => {
+                if let Some(move_to) = &style_change.move_to {
+                    self.cursor = *move_to;
+                    self.point();
+                }
+            }
+            swf::ShapeRecord::StraightEdge { delta } => {
+                self.cursor += *delta;
+                self.point();
+            }
+            swf::ShapeRecord::CurvedEdge { control_delta, anchor_delta } => {
+                self.cursor += *control_delta;
+                let control = self.cursor;
+                self.cursor += *anchor_delta;
+                let anchor = self.cursor;
+                self.b = self.b.union(&ruffle_render::shape_utils::quadratic_curve_bounds(self.cursor, Twips::ZERO, control, anchor));
+            }
+        }
+    }
+    fn finish(self) -> Rectangle<Twips> {
+        if self.b.x_max < self.b.x_min || self.b.y_max < self.b.y_min {
+            return Default::default();
+        }
+        self.b
+    }
+}
+
+fn empty_shape() -> swf::Shape {
+    swf::Shape {
+        version: 4,
+        id: 0,
+        shape_bounds: Default::default(),
+        edge_bounds: Default::default(),
+        flags: swf::ShapeFlag::empty(),
+        styles: swf::ShapeStyles { fill_styles: Vec::new(), line_styles: Vec::new() },
+        shape: Vec::new(),
+    }
 }
 
 /// Data shared between all instances of a morph shape.
@@ -206,72 +311,197 @@ pub struct MorphShapeShared<'gc> {
 
     #[collect(require_static)]
     frames: RefCell<fnv::FnvHashMap<u16, Frame>>,
+
+    /// WiiFlash Mission 133 (M3): the DefineMorphShape tag body and version when `start`/`end` keep only their bounds
+    /// (records re-parsed when a frame is built; switch m133-morphlazy-off.txt keeps them parsed as before).
+    #[collect(require_static)]
+    tag: Option<(crate::tag_utils::SwfSlice, u8)>,
 }
 
 impl<'gc> MorphShapeShared<'gc> {
     pub fn from_swf_tag(swf_tag: &swf::DefineMorphShape, movie: SwfMovie<'gc>) -> Self {
+        Self::from_swf_tag_lazy(swf_tag, movie, None)
+    }
+
+    /// WiiFlash Mission 133 (M3): with `tag`, only the bounds of the start/end shapes are kept.
+    pub fn from_swf_tag_lazy(swf_tag: &swf::DefineMorphShape, movie: SwfMovie<'gc>, tag: Option<(crate::tag_utils::SwfSlice, u8)>) -> Self {
+        let tag = tag.filter(|(t, _)| !t.is_empty() && M133_MORPH_LAZY.load(std::sync::atomic::Ordering::Relaxed));
+        let bounds_only = |m: &swf::MorphShape| swf::MorphShape {
+            shape_bounds: m.shape_bounds,
+            edge_bounds: m.edge_bounds,
+            fill_styles: Vec::new(),
+            line_styles: Vec::new(),
+            shape: Vec::new(),
+        };
+        let (start, end) = if tag.is_some() {
+            (bounds_only(&swf_tag.start), bounds_only(&swf_tag.end))
+        } else {
+            (swf_tag.start.clone(), swf_tag.end.clone())
+        };
         Self {
             id: swf_tag.id,
-            start: swf_tag.start.clone(),
-            end: swf_tag.end.clone(),
+            start,
+            end,
             frames: RefCell::new(fnv::FnvHashMap::default()),
             movie,
+            tag,
         }
     }
 
     /// Retrieves the `Frame` for the given ratio.
     /// Lazily initializes the frame if it does not yet exist.
-    fn get_frame(&self, ratio: u16) -> RefMut<'_, Frame> {
-        let frames = self.frames.borrow_mut();
-        RefMut::map(frames, |frames| {
-            frames
-                .entry(ratio)
-                .or_insert_with(|| self.build_morph_frame(ratio))
-        })
+    /// Mission 139 (B3): None = the records could not be read for want of memory (nothing cached: retried at the
+    /// next use). A frame whose interpolated list was refused is cached with its bounds only (computed without a list);
+    /// its records are made when it is drawn (as after the M133 drop).
+    fn get_frame(&self, ratio: u16) -> Option<RefMut<'_, Frame>> {
+        let mut frames = self.frames.borrow_mut();
+        if !frames.contains_key(&ratio) {
+            let f = match self.build_morph_frame(ratio) {
+                Ok(f) => f,
+                Err(Some(bounds)) => Frame { shape_handle: None, shape: None, bounds },
+                Err(None) => return None,
+            };
+            // WiiFlash Mission 144 (J3 sweep, Stick RPG: the frame table grew infallibly, 19,600 B): refused = this
+            // morph is not drawn this frame and the frame is built again next time (never a FATAL)
+            if frames.try_reserve(1).is_err() {
+                crate::wiiflash_m142::SHAPE_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
+            frames.insert(ratio, f);
+        }
+        Some(RefMut::map(frames, |frames| frames.get_mut(&ratio).expect("morph frame inserted above")))
     }
 
     /// Retrieves the `ShapeHandle` for the given ratio.
     /// Lazily initializes and tessellates the shape if it does not yet exist.
-    fn get_shape(&self, context: &mut RenderContext<'_, 'gc>, ratio: u16) -> ShapeHandle {
-        let mut frame = self.get_frame(ratio);
+    fn get_shape(&self, context: &mut RenderContext<'_, 'gc>, ratio: u16) -> Option<ShapeHandle> {
+        let mut frame = self.get_frame(ratio)?;
         if let Some(handle) = frame.shape_handle.clone() {
             // WiiFlash Mission 54: geometry freed by the backend's idle eviction is rebuilt from the same interpolated
             // shape this frame keeps (the input of the first tessellation), into the same handle.
-            if !context.renderer.wiiflash_shape_resident(&handle) {
+            // (Mission 152 B4: more than once only inside a BitmapData.draw; the backend bounds the tries)
+            for n in 0..4 {
+                if n > 0 && !ruffle_render::backend::wiiflash_m152_in_draw() || context.renderer.wiiflash_shape_resident(&handle) {
+                    break;
+                }
                 let library = context.library.library_for_movie(self.movie).unwrap();
                 let _s = crate::wiiflash_profile::scope(crate::wiiflash_profile::TESS);
-                context.renderer.wiiflash_regenerate_shape(&handle, (&frame.shape).into(), &MovieLibrarySource { library });
+                // WiiFlash Mission 147 (A3b): converted fallibly; refused = the backend keeps what it has and retries later
+                let rebuilt;
+                let s = match &frame.shape {
+                    Some(s) => s,
+                    None => {
+                        rebuilt = self.build_morph_frame(ratio).ok()?.shape.unwrap_or_else(empty_shape);
+                        &rebuilt
+                    }
+                };
+                match ruffle_render::shape_utils::DistilledShape::wiiflash_try_from(s) {
+                    Ok(d) => context.renderer.wiiflash_regenerate_shape(&handle, d, &MovieLibrarySource { library }),
+                    Err(bytes) => context.renderer.wiiflash_shape_build_refused(&handle, bytes),
+                }
             }
-            handle
+            Some(handle)
         } else {
             let library = context.library.library_for_movie(self.movie).unwrap();
             ruffle_render::backend::wiiflash_set_shape_origin(ruffle_render::backend::WIIFLASH_ORIGIN_MORPH);
+            let rebuilt;
+            let s = match &frame.shape {
+                Some(s) => s,
+                None => {
+                    rebuilt = self.build_morph_frame(ratio).ok()?.shape.unwrap_or_else(empty_shape);
+                    &rebuilt
+                }
+            };
+            // WiiFlash Mission 147 (A3b): a refused conversion registers an empty, incomplete shape (retried later)
+            let d = match ruffle_render::shape_utils::DistilledShape::wiiflash_try_from(s) {
+                Ok(d) => d,
+                Err(bytes) => {
+                    ruffle_render::tessellator::WIIFLASH_M147_PRE_REFUSED.store(bytes.max(1), std::sync::atomic::Ordering::Relaxed);
+                    ruffle_render::shape_utils::DistilledShape::wiiflash_empty(s.id, s.shape_bounds.clone())
+                }
+            };
             let handle = context
                 .renderer
-                .register_shape((&frame.shape).into(), &MovieLibrarySource { library });
+                .register_shape(d, &MovieLibrarySource { library });
             frame.shape_handle = Some(handle.clone());
-            handle
+            if M133_MORPH_DROP.load(std::sync::atomic::Ordering::Relaxed) {
+                frame.shape = None;
+            }
+            drop(frame);
+            // WiiFlash Mission 152 (B4): registered incomplete inside a BitmapData.draw: completed now
+            if ruffle_render::backend::wiiflash_m152_in_draw() && !context.renderer.wiiflash_shape_resident(&handle) {
+                return self.get_shape(context, ratio);
+            }
+            Some(handle)
         }
     }
 
-    fn build_morph_frame(&self, ratio: u16) -> Frame {
-        // Interpolate MorphShapes into a Shape.
-        use swf::{FillStyle, LineStyle, ShapeRecord, ShapeStyles};
+    /// WiiFlash Mission 133 (M3): the start/end records come from the tag (re-parsed) when they are not kept.
+    /// Mission 139 (B3): Err(Some(bounds)) = the interpolated list was refused (bounds computed without it);
+    /// Err(None) = the tag's records could not be re-parsed for want of memory. Both counted; never cached as an empty
+    /// shape (M138 cached a refused re-parse as an empty frame: the morph vanished for good). Switch
+    /// m139-prepare-off.txt: infallible list as before.
+    fn build_morph_frame(&self, ratio: u16) -> Result<Frame, Option<Rectangle<Twips>>> {
+        if let Some((tag, version)) = &self.tag {
+            let _memtag = crate::memtag::scope(crate::memtag::SHAPE_DEFS);
+            return match tag.read_from(0).read_define_morph_shape(*version) {
+                Ok(t) => Self::build_frame_from(&t.start, &t.end, ratio),
+                Err(e) if swf::read::wiiflash_m138_is_memory(&e) && crate::wiiflash_m139::B_ON.load(std::sync::atomic::Ordering::Relaxed) => {
+                    M139_MORPH[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err(None)
+                }
+                Err(e) => {
+                    tracing::error!("WiiFlash morph shape {}: re-parse failed ({e})", self.id);
+                    Ok(Frame { shape_handle: None, shape: Some(empty_shape()), bounds: Default::default() })
+                }
+            };
+        }
+        Self::build_frame_from(&self.start, &self.end, ratio)
+    }
+
+    fn build_frame_from(start: &swf::MorphShape, end: &swf::MorphShape, ratio: u16) -> Result<Frame, Option<Rectangle<Twips>>> {
+        use swf::{FillStyle, LineStyle, ShapeStyles};
+        let fallible = crate::wiiflash_m139::B_ON.load(std::sync::atomic::Ordering::Relaxed);
+        let mut shape = Vec::new();
+        if !fallible {
+            shape.reserve_exact(start.shape.len());
+        } else if shape.try_reserve_exact(start.shape.len()).is_err() {
+            M139_MORPH[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut acc = M139Bounds::new();
+            Self::interpolate(start, end, ratio, &mut |r| acc.add(&r));
+            return Err(Some(acc.finish()));
+        }
+        let mut refused = false;
+        Self::interpolate(start, end, ratio, &mut |r| {
+            if refused {
+                return;
+            }
+            if fallible && shape.len() == shape.capacity() && shape.try_reserve(1).is_err() {
+                refused = true;
+                return;
+            }
+            shape.push(r);
+        });
+        if refused {
+            M139_MORPH[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            drop(shape);
+            let mut acc = M139Bounds::new();
+            Self::interpolate(start, end, ratio, &mut |r| acc.add(&r));
+            return Err(Some(acc.finish()));
+        }
         // Start shape is ratio 65535, end shape is ratio 0.
         let b = f32::from(ratio) / 65535.0;
         let a = 1.0 - b;
-        let fill_styles: Vec<FillStyle> = self
-            .start
+        let fill_styles: Vec<FillStyle> = start
             .fill_styles
             .iter()
-            .zip(self.end.fill_styles.iter())
+            .zip(end.fill_styles.iter())
             .map(|(start, end)| lerp_fill(start, end, a, b))
             .collect();
-        let line_styles: Vec<LineStyle> = self
-            .start
+        let line_styles: Vec<LineStyle> = start
             .line_styles
             .iter()
-            .zip(self.end.line_styles.iter())
+            .zip(end.line_styles.iter())
             .map(|(start, end)| {
                 start
                     .clone()
@@ -280,9 +510,38 @@ impl<'gc> MorphShapeShared<'gc> {
             })
             .collect();
 
-        let mut shape = Vec::with_capacity(self.start.shape.len());
-        let mut start_iter = self.start.shape.iter();
-        let mut end_iter = self.end.shape.iter();
+        let styles = ShapeStyles {
+            fill_styles,
+            line_styles,
+        };
+
+        let bounds = ruffle_render::shape_utils::calculate_shape_bounds(&shape);
+        let shape = swf::Shape {
+            version: 4,
+            id: 0,
+            shape_bounds: bounds,
+            edge_bounds: bounds,
+            flags: swf::ShapeFlag::HAS_SCALING_STROKES,
+            styles,
+            shape,
+        };
+
+        Ok(Frame {
+            shape_handle: None,
+            shape: Some(shape),
+            bounds,
+        })
+    }
+
+    /// Mission 139 (B3): the interpolated records of `ratio`, given one at a time to `emit` (Ruffle's loop, unchanged,
+    /// without the list).
+    fn interpolate(start: &swf::MorphShape, end: &swf::MorphShape, ratio: u16, emit: &mut dyn FnMut(swf::ShapeRecord)) {
+        use swf::ShapeRecord;
+        // Start shape is ratio 65535, end shape is ratio 0.
+        let b = f32::from(ratio) / 65535.0;
+        let a = 1.0 - b;
+        let mut start_iter = start.shape.iter();
+        let mut end_iter = end.shape.iter();
         let mut start = start_iter.next();
         let mut end = end_iter.next();
         let mut start_x = Twips::ZERO;
@@ -313,7 +572,7 @@ impl<'gc> MorphShapeShared<'gc> {
                             lerp_twips(start_y, end_y, a, b),
                         ));
                     }
-                    shape.push(ShapeRecord::StyleChange(style_change));
+                    emit(ShapeRecord::StyleChange(style_change));
                     start = start_iter.next();
                     end = end_iter.next();
                 }
@@ -327,7 +586,7 @@ impl<'gc> MorphShapeShared<'gc> {
                             lerp_twips(start_y, end_y, a, b),
                         ));
                     }
-                    shape.push(ShapeRecord::StyleChange(style_change));
+                    emit(ShapeRecord::StyleChange(style_change));
                     Self::update_pos(&mut start_x, &mut start_y, s);
                     start = start_iter.next();
                 }
@@ -341,13 +600,13 @@ impl<'gc> MorphShapeShared<'gc> {
                             lerp_twips(start_y, end_y, a, b),
                         ));
                     }
-                    shape.push(ShapeRecord::StyleChange(style_change));
+                    emit(ShapeRecord::StyleChange(style_change));
                     Self::update_pos(&mut end_x, &mut end_y, s);
                     end = end_iter.next();
                     continue;
                 }
                 _ => {
-                    shape.push(lerp_edges(
+                    emit(lerp_edges(
                         Point::new(start_x, start_y),
                         Point::new(end_x, end_y),
                         s,
@@ -363,27 +622,6 @@ impl<'gc> MorphShapeShared<'gc> {
             }
         }
 
-        let styles = ShapeStyles {
-            fill_styles,
-            line_styles,
-        };
-
-        let bounds = ruffle_render::shape_utils::calculate_shape_bounds(&shape);
-        let shape = swf::Shape {
-            version: 4,
-            id: 0,
-            shape_bounds: bounds,
-            edge_bounds: bounds,
-            flags: swf::ShapeFlag::HAS_SCALING_STROKES,
-            styles,
-            shape,
-        };
-
-        Frame {
-            shape_handle: None,
-            shape,
-            bounds,
-        }
     }
 
     fn update_pos(x: &mut Twips, y: &mut Twips, record: &swf::ShapeRecord) {

@@ -407,7 +407,7 @@ impl<'gc> TDisplayObjectContainer<'gc> for Avm1Button<'gc> {
     }
 
     fn raw_container_mut(&self, mc: &Mutation<'gc>) -> RefMut<'_, ChildContainer<'gc>> {
-        crate::wiiflash_m112::bump_dl(); // Mission 112: display-list epoch (lookup cache)
+        crate::wiiflash_m146::container_changed(self.object1(), mc); // Mission 146 (A): localized (was the global M112 epoch)
         let data = unlock!(Gc::write(mc, self.0), Avm1ButtonData, cell);
         RefMut::map(data.borrow_mut(), |this| &mut this.container)
     }

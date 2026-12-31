@@ -25,7 +25,13 @@ flags = ['-mrvl', '-mcpu=750', '-meabi', '-mhard-float', '-O2', '-Wall', '-Wextr
 sys.path.insert(0, str(here / 'tools'))
 import swfii_version
 VERSION = swfii_version.version(VAR)
-flags.append('-DSWFII_BANNER="' + VERSION['banner'] + '"')
+STAMP = swfii_version.read_stamp(VAR)   # Mission 133 (P0): build.py's stamp; must also be inside the Rust staticlib
+# Mission 136: the Mission 135.1 development keyboard ring (host.c swfii_dev_kbd) is compiled into DEVELOPMENT builds only
+# (every variant except the tester/release one); the tester build must not contain it (checked after linking).
+DEV_INPUT = VAR not in ('tester', 'public', 'compact')  # Mission 145: the public build has no dev ring either
+if DEV_INPUT:
+    flags.append('-DSWFII_DEV_INPUT=1')
+flags.append('-DSWFII_BANNER="' + VERSION['banner'] + ' (build #' + STAMP + ')' + (' DEV-INPUT' if DEV_INPUT else '') + '"')
 # Mission 112 (O7): WIIFLASH_VARIANT=order = the STANDARD staticlib (target/, same machine code) linked with the hot
 # functions of the real-Wii profile placed first (out/order/order.txt, written by tools/order_m112.py; GNU ld 2.46
 # --section-ordering-file). Comparison build only (app folder SWFii-avm1-m112-order); behaviour identical by construction.
@@ -38,10 +44,10 @@ else:
 commands = [
     [gcc, *flags, '-c', str(plat / 'wiiflash_sysbase.c'), '-o', str(out / 'wiiflash_sysbase.o')],
     [gcc, *flags, '-c', str(here / 'crates' / 'gx_renderer' / 'c' / 'wiigx.c'), '-o', str(out / 'wiigx.o')],
-    [gcc, *flags, '-c', str(here / 'host.c'), '-o', str(out / 'host.o')],
+    [gcc, *flags, *(['-DWF_SITES'] if os.environ.get('WIIFLASH_SITES') else []), '-c', str(here / 'host.c'), '-o', str(out / 'host.o')],
     [gcc, '-mrvl', '-mcpu=750', '-meabi', '-mhard-float',
      str(out / 'host.o'), str(out / 'wiigx.o'), str(out / 'wiiflash_sysbase.o'), str(staticlib),
-     '-L', DKP + '/libogc/lib/wii', '-Wl,-Map,' + str(out / 'memory-player.map'), '-Wl,--gc-sections', '-Wl,--wrap=_sbrk_r,--wrap=__syscall_thread_create', '-Wl,--wrap=_malloc_r,--wrap=_free_r,--wrap=_realloc_r,--wrap=_memalign_r,--wrap=_calloc_r',  # Mission 115 O(1) in-use count (host.c)
+     '-L', DKP + '/libogc/lib/wii', '-Wl,-Map,' + str(out / 'memory-player.map'), '-Wl,--gc-sections', '-Wl,--wrap=_sbrk_r,--wrap=__syscall_thread_create,--wrap=__syscall_clock_gettime,--wrap=sqrtf,--wrap=sqrt,--wrap=SYS_PreMain', '-Wl,--wrap=_malloc_r,--wrap=_free_r,--wrap=_realloc_r,--wrap=_memalign_r,--wrap=_calloc_r',  # Mission 115 O(1) in-use count (host.c)
      *ORDER,  # Mission 47 trace (host.c)
             
      '-Wl,--start-group', '-lwiikeyboard', '-lwiiuse', '-lbte', '-lfat', '-logc', '-lm', '-lc', '-lsysbase', '-lgcc',
@@ -65,7 +71,13 @@ if rc:
 _dol = (out / 'boot.dol').read_bytes()
 for _k in ('banner', 'build_id', 'title'):
     assert VERSION[_k].encode() in _dol, f'boot.dol lacks VERSION.toml {_k}: {VERSION[_k]!r}'
-print('VERSION CHECK PASSED:', VERSION['build_id'])
+assert (VERSION['tag'] + ' #' + STAMP).encode() in _dol, f'boot.dol lacks build stamp #{STAMP}: the staticlib is not from the last build.py run'
+print('VERSION CHECK PASSED:', VERSION['build_id'], 'build #' + STAMP)
+# Mission 136: dev keyboard ring present exactly in development builds.
+_nm = subprocess.run([bin_ + 'powerpc-eabi-nm' + X, str(out / 'memory-player.elf')], capture_output=True, text=True).stdout
+_ring = [l for l in _nm.splitlines() if l.endswith(' swfii_dev_kbd')]
+assert bool(_ring) == DEV_INPUT and (b'SWKB' in _dol or b'BKWS' in _dol or not DEV_INPUT), f'dev keyboard ring check failed: {_ring} DEV_INPUT={DEV_INPUT}'
+print('DEV INPUT CHECK PASSED:', ('ring ' + _ring[0].split()[0]) if _ring else 'no dev ring (tester)')
 
 # ---- Mission #5 safety check: the AI DMA interrupt path must not use the FPU
 # (interrupt handlers do not save FP state) or call anything (no locks, no
@@ -149,6 +161,6 @@ for line in prof.splitlines():
     m = re.match(r'\s*[0-9a-f]+:\s+(\S+)\s*(.*)', line)
     if m: pins.append((m[1], m[2]))
 assert pins and not any(re.match(r'^(f|lf|stf|mffs|mtfs|psq)', i[0]) or i[0] in ('bl', 'bctrl', 'blrl', 'bctr') or (i[0] == 'b' and '<' in i[1] and 'wiiflash_prof_sample' not in i[1]) for i in pins), prof
-assert len(pins) < 64, len(pins)
+assert len(pins) < 160, len(pins)  # Mission 123: + the bounded back-chain walk (at most 14 frames)
 (here/'logs/prof-sample-irq.txt').write_text(prof + f'\nPASS: profiler sample ({len(pins)} instructions) is integer-only, no calls/allocations/locks/printing\n')
 print('Profiler sample IRQ check PASSED')

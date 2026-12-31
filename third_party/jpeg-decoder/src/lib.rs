@@ -36,9 +36,16 @@ extern crate core;
 #[cfg(feature = "rayon")]
 extern crate rayon;
 
-pub use decoder::{ColorTransform, Decoder, ImageInfo, PixelFormat};
+pub use decoder::{ColorTransform, Decoder, ImageInfo, PixelFormat, WiiflashPlanes, WiiflashRows, WiiflashStream};
 pub use error::{Error, UnsupportedFeature};
 pub use parser::CodingProcess;
+
+/// WiiFlash Mission 138 (G4): decode-time allocation reuse (one set of upsampler line buffers per image instead of
+/// component_count + 1 allocations per output row; one coefficient buffer per component reused, zeroed in place, instead
+/// of a new zeroed allocation per MCU row). Output bytes are unchanged. false = the upstream allocations (rollback).
+pub static WIIFLASH_M138_REUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Mission 138: allocations avoided by WIIFLASH_M138_REUSE (line-buffer sets + coefficient rows), for diagnostics.
+pub static WIIFLASH_M138_SAVED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 use std::io;
 

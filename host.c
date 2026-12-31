@@ -35,13 +35,47 @@ static int keyboard_ready;
 int wiiflash_host_keyboard_init(void) {
     int r=KEYBOARD_Init(NULL); keyboard_ready=(r>=0); return r;
 }
-int wiiflash_host_keyboard_connected(void) { return keyboard_ready && USBKeyboard_IsConnected(); }
+#ifdef SWFII_DEV_INPUT
+/* Mission 135.1 - DEVELOPMENT BUILDS ONLY (link.py -DSWFII_DEV_INPUT; never defined for a release).
+ * Native keyboard events from the Dolphin development bridge (SWFii Developer Companion / automated routes): Dolphin
+ * cannot emulate a USB keyboard that libogc sees (libogc talks raw USB through /dev/usb/oh0; Dolphin emulates only
+ * /dev/usb/kbd), so the bridge writes libogc-format keyboard events into this ring between two emulated frames and
+ * they enter SWFii exactly where KEYBOARD_GetEvent's events enter (same Rust keyboard path, profiles and remapping).
+ * Words (big-endian u32): [0] magic 'SWKB', [1] write count (bridge), [2] read count (SWFii), [3] connected flag
+ * (bridge), then WF_DEVKB_N events of 4 words: type (0 connected, 1 disconnected, 2 pressed, 3 released), USB HID usage,
+ * symbol, libogc modifier bits. A real USB keyboard keeps working; its events come after the ring's. */
+#define WF_DEVKB_N 64
+volatile unsigned int swfii_dev_kbd[4 + 4 * WF_DEVKB_N] __attribute__((aligned(32))) = { 0x53574b42u };
+static int dev_kbd_event(unsigned int *out) {
+    unsigned int w = swfii_dev_kbd[1], r = swfii_dev_kbd[2];
+    if (r == w) return 0;
+    if (w - r > WF_DEVKB_N) { swfii_dev_kbd[2] = w; return 0; }   /* overrun: drop (the bridge never writes that far) */
+    volatile unsigned int *e = &swfii_dev_kbd[4 + 4 * (r % WF_DEVKB_N)];
+    out[0] = e[0]; out[1] = e[1]; out[2] = e[2]; out[3] = e[3];
+    swfii_dev_kbd[2] = r + 1;
+    return 1;
+}
+#endif
+int wiiflash_host_keyboard_connected(void) {
+#ifdef SWFII_DEV_INPUT
+    if (swfii_dev_kbd[3]) return 1;
+#endif
+    return keyboard_ready && USBKeyboard_IsConnected();
+}
 int wiiflash_host_keyboard_event(unsigned int *out) {
     keyboard_event e;
+#ifdef SWFII_DEV_INPUT
+    if (dev_kbd_event(out)) return 1;
+#endif
     if (!keyboard_ready || KEYBOARD_GetEvent(&e)!=1) return 0;
     out[0]=e.type; out[1]=e.keycode; out[2]=e.symbol; out[3]=e.modifiers; return 1;
 }
-void wiiflash_host_keyboard_flush(void) { if(keyboard_ready) KEYBOARD_FlushEvents(); }
+void wiiflash_host_keyboard_flush(void) {
+#ifdef SWFII_DEV_INPUT
+    swfii_dev_kbd[2] = swfii_dev_kbd[1];
+#endif
+    if(keyboard_ready) KEYBOARD_FlushEvents();
+}
 
 /* Mission 28, the diagnostic bridge. Facts from the installed libogc (network.h and disassembly of network_wii.o):
  *  - net_init sleeps until the chain finishes, with no time limit, so it is not used. net_init_async returns at once and its
@@ -76,6 +110,14 @@ int wiiflash_net_status(void) { return wfn_result; }
 void wiiflash_net_set_active(int on) { wfn_active = on; }
 int wiiflash_net_cancelled(void) { return wfn_cancel; }
 unsigned long long wiiflash_host_ticks(void) { return gettime(); }
+/* Mission 119 (C2): free bytes on the volume holding `path` (libfat statvfs); ~0 when unknown. Called only when
+   the media cache is about to write a file (libfat counts free clusters, which can take a moment). */
+#include <sys/statvfs.h>
+unsigned long long wiiflash_m119_free_bytes(const char *path) {
+    struct statvfs s;
+    if (statvfs(path, &s) != 0) return ~0ULL;
+    return (unsigned long long)s.f_bavail * (unsigned long long)(s.f_frsize ? s.f_frsize : s.f_bsize);
+}
 
 static int wfn_wait(int fd, u32 events, unsigned int timeout_ms) {
     for (;;) {
@@ -240,8 +282,10 @@ __asm__(
 "    li    4,0\n"
 "    bctr\n"
 "    .previous\n");
+unsigned int wiiflash_m1551_iosclose_on = 1; /* Mission 155.1: m1551-iosclose-off.txt = 0 */
 extern void wf_m116_loader(const unsigned int *plan) __attribute__((noreturn));
 unsigned int wiiflash_m116_plan(unsigned int *out);   /* src/m116.rs */
+void wiiflash_m139_handoff_crumb(unsigned int n);    /* src/m139.rs (D4): durable hand-off breadcrumb (SD) */
 #ifndef SWFII_BANNER
 #error "SWFII_BANNER must come from VERSION.toml (link.py)"
 #endif
@@ -258,21 +302,287 @@ void wiiflash_host_audio_stop(void);
  * Rust at start-up; the same switch travels in the hand-off (gxr=) so the next process knows it at wgx_init. */
 unsigned int wiiflash_m1161_gxreset_on = 1;
 static u32 m1161_q_out[8]; /* what the quiesce found/did (wiigx.c wgx_m1161_quiesce) */
+/* Mission 122 (B5, hbcexit): Exit to the Homebrew Channel when SWFii was started without the Homebrew Channel's reload
+ * stub, e.g. by a Wii Menu forwarder channel (technical guidance: cmyksoda; reference behaviour: GodModeWii's
+ * exit_to_loader; this is an independent implementation with libogc's own WII_Initialize / WII_LaunchTitle). The
+ * installed Homebrew Channel is started by title ID, newest ID first (WiiBrew: OHBC 1.1.3+, LULZ 1.1.1, 0xAF1BF516 1.0.7,
+ * JODI 1.0.5, HAXX 1.0.4 and earlier), each ID once; WII_LaunchTitle does not return when it works. If none starts:
+ * the Wii Menu (as before). Only installed titles are launched; nothing on the NAND is written by SWFii (libogc writes
+ * the Wii Menu's NANDBOOTINFO record, as for any title launch). src/m122.rs holds the same list (unit-tested). Set to 0
+ * by m122-hbcexit-off.txt / m122-off.txt (src/m122.rs); 1 by default (also if Rust never read the switches). */
+#include <ogc/wiilaunch.h>
+#include <ogc/es.h>
+unsigned int wiiflash_m122_hbcexit_on = 1;
+static const u64 HBC_TITLES[] = { 0x000100014F484243ull, 0x000100014C554C5Aull, 0x00010001AF1BF516ull, 0x000100014A4F4449ull, 0x0001000148415858ull };
+#define M122_NHBC (sizeof(HBC_TITLES) / sizeof(HBC_TITLES[0]))
+/* the Homebrew Channel's reload stub is in place (libogc's exit() and the M116 restarts return through it) */
+static int m122_stub_present(void) {
+    return memcmp((const void *)0x80001804, "STUBHAXX", 8) == 0;
+}
+int wiiflash_m122_stub_present(void) { return m122_stub_present(); }
+/* For the diagnostics log, before the SD card is unmounted: index of the first HBC title with a ticket (installed), or
+ * -1 (then *err = the last ES result). Read-only (ES ticket views). */
+int wiiflash_m122_hbc_probe(int *err) {
+    s32 last = 0;
+    for (unsigned int i = 0; i < M122_NHBC; i++) {
+        u32 n = 0;
+        s32 r = ES_GetNumTicketViews(HBC_TITLES[i], &n);
+        if (r >= 0 && n > 0) return (int)i;
+        last = r < 0 ? r : -1;
+    }
+    if (err) *err = last;
+    return -1;
+}
+/* Called with everything of SWFii stopped (network, input, storage unmounted, audio, GX/VI) and interrupts ON (IOS
+ * requests need them). Never returns. Bounded: one WII_Initialize, each ID once, then the Wii Menu. */
+static void m122_launch_hbc_or_menu(void) __attribute__((noreturn));
+static void m122_launch_hbc_or_menu(void) {
+    if (WII_Initialize() >= 0)
+        for (unsigned int i = 0; i < M122_NHBC; i++)
+            (void)WII_LaunchTitle(HBC_TITLES[i]);
+    SYS_ResetSystem(SYS_RETURNTOMENU, 0, 0);
+    for (;;) {}
+}
+
 /* Mission 116.1: plan == NULL = exit to the Homebrew Channel (watchdog step 3): the same shutdown, then the HBC stub. */
+/* Mission 124 (C5): the Rust restart plan's pieces are flushed from Rust (libogc comes before the Rust library in the
+ * link, so Rust cannot call DCFlushRange directly). */
+void wiiflash_m124_dcflush(void *p, unsigned int len) {
+    DCFlushRange(p, len);
+}
+
+/* Mission 128 (E1): make machine code the Rust JIT just wrote executable: write the data-cache lines back to memory
+ * (DCFlushRange: dcbf + sync), invalidate the same instruction-cache lines (ICInvalidateRange: icbi + sync + isync),
+ * then a context-synchronizing isync so no instruction fetched before this point is executed. p is 32-byte aligned,
+ * len a multiple of 32 (the JIT guarantees both). */
+void wiiflash_m128_codesync(void *p, unsigned int len) {
+    DCFlushRange(p, len);
+    ICInvalidateRange(p, len);
+    __asm__ volatile("sync; isync" ::: "memory");
+}
+
+/* Mission 138 (C): m138-restart-trace.txt (src/m138.rs) = every hand-off step on the TV, the picture kept on (the GPU
+ * quiesce leaves the video running), so a freeze on a real Wii leaves its last step on the screen. 0 = no output. */
+unsigned int wiiflash_m138_restart_trace = 0;
+extern unsigned int wgx_m138_keep_video;
+static void m138_tr(const char *s) {
+    if (!wiiflash_m138_restart_trace) return;
+    printf("  [M138 restart] %s\n", s);
+    fflush(stdout);
+    VIDEO_WaitVSync(); /* the line reaches the TV before the step runs */
+    VIDEO_WaitVSync();
+}
+
+/* Mission 152 (C2): supervised hand-off (m152-handoff-off.txt = beta 1.51.1: every step called directly).
+ *
+ * The owner's beta 1.51.1 restart ended after "Wii Remotes shut down" and before the new process's first log line. In
+ * that window every step is a synchronous IOS request (libfat unmount, SD/USB close, IOS reload): if IOS never answers,
+ * libogc sleeps for good, and nothing supervised it (the Mission 116.1 watchdog starts after the new SD mount). Which
+ * step stopped is NOT known from that log. Now each IOS step runs on a worker thread and main waits with a deadline:
+ *  - a step that does not return is abandoned (its thread suspended, so it can never run on beside the later steps) and
+ *    the hand-off continues with the next step;
+ *  - no step is skipped or shortened when it works, and the order is the same. The saves were written, synced and closed
+ *    before the hand-off began; the unmount deadline is long, so only a card that stopped answering is abandoned;
+ *  - an IOS reload that does not return cannot be continued from (the new process needs IOS): the reason is shown.
+ * Audio and GX stay on main (the GX thread, Mission 137). Times go to the new process in the hand-off (" ho=": two hex
+ * digits per step, 20 ms units, fd = longer, fe = left out, ff = abandoned), which logs them: nothing can be written after the unmount. */
+unsigned int wiiflash_m152_handoff_on = 1;
+/* Mission 155.1 (A1): the last two steps after the IOS reload. IOS_ReloadIOS leaves ES and STM open and libogc's STM event
+ * request pending inside IOS. SWFii jumped into the new image like that. The new process has the same layout, so its first
+ * IOS requests lie at the address of that old request; its start-up (SYS_PreMain, before main) closes every handle, IOS
+ * answers the old request too, and libogc cannot tell that answer from one to the new request at the same address: from
+ * then on a request can be ended by the answer to another one, or be overwritten before IOS has read it (then its caller
+ * waits for good: black screen, nothing on the card). libogc's own way out (SYS_ResetSystem) closes both first. So:
+ *  9 "IOS check": the reload's result, and one real file read (SYSCONF, read-only) through the new IOS; a second reload if
+ *    that fails;
+ * 10 "IOS close": __IOS_ShutdownSubsystems (event request released, STM and ES closed), then the IPC registers are idle. */
+#define HO_STEPS 11u
+#define HO_STACK (32u << 10)
+/* LWP priorities count the other way round than the kernel's (LWP_CreateThread: kernel = 127 - prio, disassembly): 0x38
+ * = kernel 0x47, below main (0x3f), so a step that spins cannot keep the supervisor from running. */
+#define HO_PRIO 0x38
+static const char *const ho_name[HO_STEPS] = { "network", "USB keyboard", "Wii Remotes", "SD unmount", "USB unmount",
+    "SD device", "USB device", "GPU stop", "IOS reload", "IOS check", "IOS close" };
+static const unsigned short ho_limit_ms[HO_STEPS] = { 6000, 6000, 8000, 15000, 15000, 8000, 8000, 0, 15000, 6000, 4000 };
+static u8 ho_res[HO_STEPS];
+static volatile u32 ho_want, ho_done;   /* step number + 1 */
+static lwp_t ho_thread = LWP_THREAD_NULL;
+static volatile s32 ho_ios_result = 1;  /* IOS_ReloadIOS: < 0 = failed */
+static volatile s32 ho_probe_result;    /* 0 = a file was read through the new IOS */
+extern s32 __IOS_ShutdownSubsystems(void); /* libogc (used by its SYS_ResetSystem) */
+/* One read-only file request of each kind (open, read, close) through the present IOS: SYSCONF, the first file libogc
+ * reads in the new process. The buffer is only looked at for its magic. */
+static void ho_probe(void) {
+    static u8 buf[64] __attribute__((aligned(32)));
+    ho_probe_result = -1;
+    for (int i = 0; i < 20; i++) {
+        s32 fd = IOS_Open("/shared2/sys/SYSCONF", 1);
+        if (fd >= 0) {
+            memset(buf, 0, 4);
+            s32 n = IOS_Read(fd, buf, 64);
+            IOS_Close(fd);
+            if (n == 64 && !memcmp(buf, "SCv0", 4)) { ho_probe_result = 0; return; }
+        }
+        usleep(50000);
+    }
+}
+/* Mission 153 (E3): the stacks of every worker the hand-off may need, all taken before the first step. An abandoned worker
+ * may have been suspended while it held the C heap's lock: a malloc by main after that would wait for good, unsupervised. */
+#define HO_WORKERS 4u
+static void *ho_stack[HO_WORKERS];
+static u32 ho_stacks, ho_used, ho_asked;
+/* Mission 153 (E3): 1 = a worker that may still have a request on this device was abandoned (0 = SD, 1 = USB): nothing
+ * more is done to that device here; the IOS reload ends its requests and closes it. */
+static u8 ho_dev_lost[2];
+#ifdef SWFII_DEV_INPUT
+static unsigned int wiiflash_m152_test_hang = 0; /* development builds only: step number + 1 that never returns */
+#endif
+void wiiflash_m152_set_test_hang(unsigned int step) {
+#ifdef SWFII_DEV_INPUT
+    wiiflash_m152_test_hang = step;
+#else
+    (void)step; /* tester and public builds: no fault injection */
+#endif
+}
+static void ho_call(unsigned int k) {
+#ifdef SWFII_DEV_INPUT
+    if (wiiflash_m152_test_hang == k + 1) for (;;) usleep(1000000);
+#endif
+    switch (k) {
+    case 0: wfn_shutdown(); break;
+    case 1: if (keyboard_ready) { KEYBOARD_Deinit(); keyboard_ready = 0; } break;
+    case 2: WPAD_Shutdown(); break;
+    case 3: fatUnmount("sd:"); break;
+    case 4: fatUnmount("usb:"); break;
+    case 5: __io_wiisd.shutdown(); break;
+    case 6: __io_usbstorage.shutdown(); break;
+    case 8: ho_ios_result = IOS_ReloadIOS(IOS_GetVersion()); break;
+    case 9: ho_probe(); break;
+    case 10: __IOS_ShutdownSubsystems(); break;
+    case 23: case 24: case 25: case 26: wiiflash_m139_handoff_crumb(k - 20); break; /* Mission 153 (E3): SD log lines, supervised too */
+    default: break;
+    }
+}
+static void *ho_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        u32 w = ho_want;
+        if (w != ho_done) { ho_call(w - 1); ho_done = w; }
+        else usleep(2000);
+    }
+    return NULL;
+}
+static void ho_note(unsigned int k, u64 t0, int ok) {
+    u32 u = (u32)(ticks_to_millisecs(gettime() - t0) / 20);
+    if (k < HO_STEPS) ho_res[k] = !ok ? 0xff : u > 0xfd ? 0xfd : (u8)u; /* 0xfe = left out (Mission 153) */
+}
+static u32 ho_lost; /* abandoned workers */
+/* One step with its deadline. 1 = it returned. */
+static int ho_run(unsigned int k) {
+    u64 t0 = gettime();
+    int dev = k == 3 || k == 5 || k >= 20 ? 0 : k == 4 || k == 6 ? 1 : -1; /* the storage device this step uses */
+    if (dev >= 0 && ho_dev_lost[dev]) { if (k < HO_STEPS) ho_res[k] = 0xfe; return 0; }
+    if (wiiflash_m152_handoff_on && ho_thread == LWP_THREAD_NULL) {
+        /* the game is unloaded: 4 x 32 KiB are there; none at all only means that the steps run unsupervised */
+        if (!ho_asked) {
+            ho_asked = 1;
+            while (ho_stacks < HO_WORKERS && (ho_stack[ho_stacks] = memalign(32, HO_STACK))) ho_stacks++;
+        }
+        void *st = ho_used < ho_stacks ? ho_stack[ho_used++] : NULL;
+        ho_want = ho_done = 0;
+        if (st && LWP_CreateThread(&ho_thread, ho_main, NULL, st, HO_STACK, HO_PRIO) < 0) ho_thread = LWP_THREAD_NULL;
+    }
+    /* steps were abandoned and no worker is left: only the IOS reload is still done */
+    if (ho_thread == LWP_THREAD_NULL && ho_lost && (k < 8 || k >= 20)) { if (k < HO_STEPS) ho_res[k] = 0xfe; return 0; }
+    if (ho_thread == LWP_THREAD_NULL) { ho_call(k); ho_note(k, t0, 1); return 1; }
+    u64 limit = millisecs_to_ticks((u64)(k < HO_STEPS ? ho_limit_ms[k] : 4000));
+    ho_want = k + 1;
+    while (ho_done != k + 1 && gettime() - t0 < limit) usleep(1000);
+    int ok = ho_done == k + 1;
+    if (!ok) {
+        LWP_SuspendThread(ho_thread);
+        if (ho_done == k + 1) { LWP_ResumeThread(ho_thread); ok = 1; } /* it returned at the last moment */
+        else {
+            /* never resumed: it cannot run on beside the later steps; the next step gets a new worker */
+            ho_thread = LWP_THREAD_NULL;
+            ho_lost++;
+            if (dev >= 0) ho_dev_lost[dev] = 1;
+        }
+    }
+    ho_note(k, t0, ok);
+    return ok;
+}
+/* The results into the hand-off text (argv[1] of the new process), over the digits src/m116.rs reserved. */
+static void ho_store(char *cmd, u32 len) {
+    static const char hx[] = "0123456789abcdef";
+    for (u32 i = 0; i + 4 + 2 * HO_STEPS <= len; i++)
+        if (!memcmp(cmd + i, " ho=", 4)) {
+            for (u32 k = 0; k < HO_STEPS; k++) { cmd[i + 4 + 2 * k] = hx[ho_res[k] >> 4]; cmd[i + 5 + 2 * k] = hx[ho_res[k] & 15]; }
+            return;
+        }
+}
+/* IOS did not come back: no restart is possible. A readable screen (no GX, no IOS) instead of a silent black one. */
+static void ho_failed(void) __attribute__((noreturn));
+static void ho_failed(void) {
+    wgx_m1162_reveal();
+    wgx_m1161_force_console();
+    printf("\x1b[2J\x1b[1;1H\n\n\n  SWFii could not restart: the console's IOS did not answer (IOS reload).\n"
+           "  Your saves were written before the restart.\n\n"
+           "  Hold the Wii's POWER button for 4 seconds to switch it off.\n\n  Steps:");
+    for (u32 k = 0; k < HO_STEPS; k++) printf(" %s %02x%s", ho_name[k], ho_res[k], k + 1 < HO_STEPS ? "," : "\n");
+    fflush(stdout);
+    for (;;) usleep(1000000);
+}
+
+/* Mission 155.1 (A1): what libogc's SYS_ResetSystem also does before it leaves, with interrupts off: audio DMA and DSP
+ * stopped and reset (each wait bounded), the old system's words in low memory cleared (debugger and thread pointers,
+ * exception callbacks; not the console type, clocks, memory sizes or IOS version). */
+static void m1551_like_reset(void) {
+    volatile u16 *dsp = (volatile u16 *)0xCC005000;
+#define M1551_WAIT(cond) do { u64 t0_ = gettime(); while ((cond) && gettime() - t0_ < millisecs_to_ticks(10)) {} } while (0)
+    dsp[5] = 0x0804;                       /* DSP halted, its interrupts off */
+    dsp[0x36 / 2] &= 0x7fff;               /* audio DMA off */
+    M1551_WAIT(dsp[5] & 0x400);
+    M1551_WAIT(dsp[5] & 0x200);
+    dsp[5] = 0x08AC;
+    dsp[0] = 0;
+    M1551_WAIT(dsp[2] & 0x8000);
+    { u64 t = gettime(); while (gettime() - t < microsecs_to_ticks(2)) {} }
+    dsp[5] |= 1;
+    M1551_WAIT(dsp[5] & 1);
+#undef M1551_WAIT
+    u8 *lo = (u8 *)0x80000000;
+    memset(lo + 0x40, 0, 0x8C);
+    static const u16 w[] = { 0xD4, 0xD8, 0xDC, 0xE0, 0xE4, 0xF4, 0x30C8, 0x30CC, 0x30D0 };
+    for (u32 i = 0; i < sizeof w / sizeof w[0]; i++) *(u32 *)(lo + w[i]) = 0;
+    memset(lo + 0x3000, 0, 0xC0);
+    lo[0x30E2] = 0;
+    DCFlushRange(lo + 0x40, 0xC0);
+    DCFlushRange(lo + 0x3000, 0x100);
+}
+
 static void wiiflash_m116_go(const unsigned int *plan, int from_watchdog) {
     u32 base = plan ? plan[0] : 0, total = plan ? plan[1] : 0, stub_slot = plan ? plan[2] : 0;
+    if (wiiflash_m138_restart_trace && !from_watchdog) wgx_m138_keep_video = 1;
     if (from_watchdog) wgx_m1161_force_console(); /* the render thread is stuck: no GX, no waits */
     else wgx_show_console(1);
     printf("\x1b[2J\x1b[1;1H\n\n  SWFii: %s\n", !plan ? "exiting to the Homebrew Channel..." : from_watchdog ? "graphics did not start - restarting once more (recovery)..." : "returning to the game list (clean restart)...");
     fflush(stdout);
-    wfn_shutdown();
-    if (keyboard_ready) { KEYBOARD_Deinit(); keyboard_ready = 0; }
-    WPAD_Shutdown();
-    fatUnmount("sd:");
-    fatUnmount("usb:");
-    __io_wiisd.shutdown();
-    __io_usbstorage.shutdown();
+    /* Mission 152: audio first (it was after the storage steps; normally the DMA is off already): whatever stops below, no
+     * sound block can repeat. */
     wiiflash_host_audio_stop();
+    m138_tr("1 network shutdown");
+    ho_run(0);
+    if (plan && !from_watchdog) ho_run(23); /* Mission 139 (D4): before the SD card is unmounted */
+    m138_tr("2 USB keyboard");
+    ho_run(1);
+    if (plan && !from_watchdog) ho_run(24);
+    m138_tr("3 Wii Remotes (WPAD_Shutdown)");
+    ho_run(2);
+    if (plan && !from_watchdog) ho_run(25);
+    m138_tr("4 GPU quiesce");
+    /* Mission 155.1: before the SD card is unmounted (it was after), so that its end is on the card too */
+    u64 ho_t = gettime();
     if (wiiflash_m1161_gxreset_on || from_watchdog) {
         /* Mission 116.1 (H3): GPU drained (bounded) then aborted, command processor and CP/PE interrupts off, GX and VI
          * callbacks removed, VI black after two bounded retraces, write-gather pipe off (crates/gx_renderer/c/wiigx.c). */
@@ -284,7 +594,32 @@ static void wiiflash_m116_go(const unsigned int *plan, int from_watchdog) {
         VIDEO_WaitVSync();
         VIDEO_WaitVSync();
     }
-    IOS_ReloadIOS(IOS_GetVersion());
+    ho_note(7, ho_t, 1);
+    if (plan && !from_watchdog) ho_run(26);
+    m138_tr("5 unmount SD/USB");
+    ho_run(3);
+    ho_run(4);
+    m138_tr("6 SD/USB devices off");
+    ho_run(5);
+    ho_run(6);
+    /* Mission 122 (hbcexit): no HBC stub (forwarder start): launch the Homebrew Channel while interrupts are still on */
+    if (!plan && wiiflash_m122_hbcexit_on && !m122_stub_present()) m122_launch_hbc_or_menu();
+    m138_tr("8 IOS reload");
+    ho_ios_result = 1;
+    if (!ho_run(8)) ho_failed();
+    if (wiiflash_m1551_iosclose_on && (plan || m122_stub_present())) { /* (without a stub libogc still needs ES to leave) */
+        m138_tr("8b IOS check");
+        if (!ho_run(9) || ho_probe_result != 0) {
+            /* the new IOS does not answer a plain file request: the new process could not start either. Once more. */
+            if (!ho_run(8) || !ho_run(9) || ho_probe_result != 0) ho_failed();
+        }
+        m138_tr("8c IOS close");
+        ho_run(10); /* not fatal: at worst the request stays open, as before Mission 155.1 */
+        /* nothing is on its way any more: no answer waiting in the IPC registers (1 request taken, 2 answer there) */
+        for (int i = 0; i < 50 && (*(volatile u32 *)0xCD000004 & 6); i++) usleep(1000);
+    }
+    if (plan) ho_store((char *)plan[3], base + total - plan[3]);
+    m138_tr("9 interrupts off, loader (next lines: the new process)");
     u32 level = IRQ_Disable();
     if (wiiflash_m1161_gxreset_on || from_watchdog) {
         /* Mission 116.1 (H3): no interrupt source of this process reaches the CPU any more (PI interrupt mask); the new
@@ -315,6 +650,7 @@ static void wiiflash_m116_go(const unsigned int *plan, int from_watchdog) {
        (as it does after the Homebrew Channel's loader). The loader runs from this program's own .text, which the new
        image overwrites with identical bytes (checked by src/m116.rs before anything is shut down). */
     (void)level;
+    if (wiiflash_m1551_iosclose_on) m1551_like_reset();
     LCDisable();
     wf_m116_loader((const unsigned int *)base);   /* the plan buffer: [n, bss, bss size, entry, copies...] */
     for (;;) {}
@@ -326,6 +662,35 @@ int wiiflash_m1161_restart_now(void) {
     unsigned int plan[4];
     if (!wiiflash_m116_plan(plan)) return 0;
     wiiflash_m116_go(plan, 1);
+    return 0;
+}
+/* Mission 121 (B1): 1 while the player thread is inside wiiflash_host_input (its own WPAD/PAD reads). The watchdog
+ * (higher priority) never reads the controllers then; once it has started reading, the player thread cannot run until
+ * it is done (single core, the reads never block), so the two never use libogc's controller state at the same time. */
+static volatile int m121_input_busy;
+/* Mission 121 (B1): the escape buttons are held: HOME on a Wii Remote (1 or 2) or its Classic Controller, or START on
+ * any GameCube controller. -1 = the player thread is reading the controllers right now (ask again later). Called by the
+ * watchdog only while the player thread is stalled ("STILL LOADING"). Held state only: the player thread computes
+ * button presses from held state itself (menu_previous), so these reads take nothing away from it. */
+int wiiflash_m121_escape_held(void) {
+    if (m121_input_busy) return -1;
+    WPAD_ScanPads();
+    u32 w = WPAD_ButtonsHeld(0) | WPAD_ButtonsHeld(1);
+    int held = (w & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME)) != 0;
+    PADStatus pads[4];
+    memset(pads, 0, sizeof(pads));
+    PAD_Read(pads);
+    for (int i = 0; i < 4; i++)
+        if (pads[i].err == PAD_ERR_NONE && (pads[i].button & PAD_BUTTON_START)) held = 1;
+    return held;
+}
+/* Mission 121 (B1): the escape's restart, called by the PLAYER thread (src/m121.rs) after it stopped the audio mixer
+ * and prepared a plan: the same shutdown as a normal return to the game list (silent: src/m1162.rs hold). Does not
+ * return when a plan is ready; returns 0 otherwise. */
+int wiiflash_m121_escape_go(void) {
+    unsigned int plan[4];
+    if (!wiiflash_m116_plan(plan)) return 0;
+    wiiflash_m116_go(plan, 0);
     return 0;
 }
 /* Mission 116.1 (H5): recovery step 3. 1 when HOME is pressed on a Wii Remote (or its Classic Controller) or Start on
@@ -462,12 +827,50 @@ void wiiflash_host_controller(unsigned int index, int *out) {
     else
         memset(out, 0, sizeof(controllers[0]));
 }
+/* Mission 125 (J): HOME latch. libogc queues about 16 reports per Wii Remote and drops the newer ones when that queue
+ * is full, so in a long main loop (Run 3 level start ~0.6 s) a short HOME press made late in the loop never reached
+ * WPAD_ButtonsHeld. With the latch on, each remote gets a 64-report event buffer (WPAD_SetEventBufs, installed once on
+ * the first read) and every queued report is seen (WPAD_ReadPending = WPAD_ScanPads with a per-report callback): HOME
+ * held in ANY report since the last read counts as held in this read. A press is reported once (the next read sees it
+ * released: one pause). Only HOME (Remote and Classic) is latched; every other button is the newest state, as before.
+ * Off (m125-input-off.txt, Rust sets it after mounting the card) = WPAD_ScanPads as in Mission 124. */
+#define M125_EVBUF 64
+static WPADData m125_evbuf[2][M125_EVBUF];
+static int m125_latch_on;
+static int m125_bufs_set;
+static u32 m125_home_seen[2];
+static unsigned int m125_latched;
+void wiiflash_m125_input(int on) { m125_latch_on = on; }
+unsigned int wiiflash_m125_latched(void) { return m125_latched; }
+static void m125_cb(s32 chan, const WPADData *d) {
+    if (chan >= 0 && chan < 2 && d)
+        m125_home_seen[chan] |= d->btns_h & (WPAD_BUTTON_HOME | WPAD_CLASSIC_BUTTON_HOME);
+}
+static void m125_scan(void) {
+    if (!m125_latch_on) {
+        WPAD_ScanPads();
+        return;
+    }
+    if (!m125_bufs_set) {
+        WPAD_SetEventBufs(0, m125_evbuf[0], M125_EVBUF);
+        WPAD_SetEventBufs(1, m125_evbuf[1], M125_EVBUF);
+        m125_bufs_set = 1;
+    }
+    m125_home_seen[0] = m125_home_seen[1] = 0;
+    WPAD_ReadPending(WPAD_CHAN_ALL, m125_cb);
+}
 int wiiflash_host_input(unsigned int *down, unsigned int *held, float *ir) {
-    WPAD_ScanPads();
+    m121_input_busy = 1; /* Mission 121 (B1) */
+    m125_scan(); /* Mission 125 (J): WPAD_ScanPads, or with the HOME latch */
     memset(controllers, 0, sizeof(controllers));
     u32 ext = 0;
     int connected = WPAD_Probe(0, &ext) == WPAD_ERR_NONE;
     u32 wb = connected ? WPAD_ButtonsHeld(0) : 0;
+    /* Mission 125 (J): HOME held in a report since the last read (released again before this read) counts as held */
+    if (connected && (m125_home_seen[0] & ~wb)) {
+        wb |= m125_home_seen[0];
+        m125_latched++;
+    }
     unsigned int remote = map_buttons(wb), menu = (menu_exclude & 1u) ? 0 : remote;
     unsigned int sys = (wb & WPAD_BUTTON_HOME) ? 1u : 0u;
     controllers[0][0] = connected;
@@ -531,6 +934,10 @@ int wiiflash_host_input(unsigned int *down, unsigned int *held, float *ir) {
     u32 ext2 = 0;
     if (WPAD_Probe(1, &ext2) == WPAD_ERR_NONE) {
         u32 b2 = WPAD_ButtonsHeld(1);
+        if (m125_home_seen[1] & ~b2) { /* Mission 125 (J): as Remote 1 */
+            b2 |= m125_home_seen[1];
+            m125_latched++;
+        }
         unsigned int r2 = 0;
         const u32 rm[10] = {WPAD_BUTTON_A, WPAD_BUTTON_B, 0, 0, WPAD_BUTTON_PLUS, WPAD_BUTTON_MINUS, 0, 0, 0, 0};
         for (int j = 0; j < 10; j++)
@@ -619,6 +1026,7 @@ int wiiflash_host_input(unsigned int *down, unsigned int *held, float *ir) {
     ir[0] = p.x;
     ir[1] = p.y;
     ir[2] = connected && p.valid && !(menu_exclude & 1u) ? 1.0f : 0.0f;
+    m121_input_busy = 0; /* Mission 121 (B1) */
     return 0;
 }
 
@@ -824,19 +1232,43 @@ void *__real__memalign_r(struct _reent *r, size_t a, size_t n);
 void *__real__calloc_r(struct _reent *r, size_t k, size_t n);
 static volatile u32 wf_inuse, wf_depth, wf_track_bad, wf_track_ops;
 #define WF_CHUNK(p) ((((const u32 *)(p))[-1]) & ~7u)
+#ifdef WF_SITES /* Mission 155.1 (B1), development builds only: callers of the live newlib blocks of 1 to 16 KiB */
+#define WF_NS 2048
+static u32 wf_sites[WF_NS][8];
+static void wf_site_add(void *p, size_t n) {
+    if (!p || n < 1024 || n >= 16384) return;
+    for (int i = 0; i < WF_NS; i++) if (!wf_sites[i][0]) {
+        u32 *sp = __builtin_frame_address(0);
+        wf_sites[i][1] = n;
+        for (int k = 0; k < 6; k++) {
+            sp = (u32 *)*sp;
+            if ((u32)sp < 0x80004000 || (u32)sp >= 0x94000000 || ((u32)sp & 3)) { for (; k < 6; k++) wf_sites[i][2 + k] = 0; break; }
+            wf_sites[i][2 + k] = sp[1];
+        }
+        wf_sites[i][0] = (u32)p;
+        return;
+    }
+}
+static void wf_site_del(void *p) { for (int i = 0; i < WF_NS; i++) if (wf_sites[i][0] == (u32)p) { wf_sites[i][0] = 0; return; } }
+int wiiflash_c_site(int i, u32 out[8]) { if (i >= WF_NS) return -1; memcpy(out, wf_sites[i], 32); return wf_sites[i][0] != 0; }
+#else
+#define wf_site_add(p, n)
+#define wf_site_del(p)
+int wiiflash_c_site(int i, u32 out[8]) { (void)i; (void)out; return -1; }
+#endif
 void *__wrap__malloc_r(struct _reent *r, size_t n) {
     __malloc_lock(r);
     wf_depth = wf_depth + 1;
     void *p = __real__malloc_r(r, n);
     wf_depth = wf_depth - 1;
-    if (wf_depth == 0 && p) { wf_inuse = wf_inuse + WF_CHUNK(p); wf_track_ops = wf_track_ops + 1; }
+    if (wf_depth == 0 && p) { wf_inuse = wf_inuse + WF_CHUNK(p); wf_track_ops = wf_track_ops + 1; wf_site_add(p, n); }
     __malloc_unlock(r);
     return p;
 }
 void __wrap__free_r(struct _reent *r, void *p) {
     if (!p) { __real__free_r(r, p); return; }
     __malloc_lock(r);
-    if (wf_depth == 0) { wf_inuse = wf_inuse - WF_CHUNK(p); wf_track_ops = wf_track_ops + 1; }
+    if (wf_depth == 0) { wf_inuse = wf_inuse - WF_CHUNK(p); wf_track_ops = wf_track_ops + 1; wf_site_del(p); }
     wf_depth = wf_depth + 1;
     __real__free_r(r, p);
     wf_depth = wf_depth - 1;
@@ -849,7 +1281,7 @@ void *__wrap__realloc_r(struct _reent *r, void *p, size_t n) {
     void *q = __real__realloc_r(r, p, n);
     wf_depth = wf_depth - 1;
     if (wf_depth == 0) {
-        if (q) { wf_inuse = wf_inuse - old + WF_CHUNK(q); wf_track_ops = wf_track_ops + 1; }
+        if (q) { wf_inuse = wf_inuse - old + WF_CHUNK(q); wf_track_ops = wf_track_ops + 1; wf_site_del(p); wf_site_add(q, n); }
         else if (p && n == 0) wf_track_bad = 1; /* freed or not depends on newlib's build: stop trusting the count */
     }
     __malloc_unlock(r);
@@ -860,7 +1292,7 @@ void *__wrap__memalign_r(struct _reent *r, size_t a, size_t n) {
     wf_depth = wf_depth + 1;
     void *p = __real__memalign_r(r, a, n);
     wf_depth = wf_depth - 1;
-    if (wf_depth == 0 && p) { wf_inuse = wf_inuse + WF_CHUNK(p); wf_track_ops = wf_track_ops + 1; }
+    if (wf_depth == 0 && p) { wf_site_add(p, n); wf_inuse = wf_inuse + WF_CHUNK(p); wf_track_ops = wf_track_ops + 1; }
     __malloc_unlock(r);
     return p;
 }
@@ -869,7 +1301,7 @@ void *__wrap__calloc_r(struct _reent *r, size_t k, size_t n) {
     wf_depth = wf_depth + 1;
     void *p = __real__calloc_r(r, k, n);
     wf_depth = wf_depth - 1;
-    if (wf_depth == 0 && p) { wf_inuse = wf_inuse + WF_CHUNK(p); wf_track_ops = wf_track_ops + 1; }
+    if (wf_depth == 0 && p) { wf_site_add(p, k * n); wf_inuse = wf_inuse + WF_CHUNK(p); wf_track_ops = wf_track_ops + 1; }
     __malloc_unlock(r);
     return p;
 }
@@ -1004,7 +1436,7 @@ __attribute__((noinline)) unsigned int wiiflash_backtrace(u32 *out, unsigned int
     u32 *f = (u32 *)__builtin_frame_address(0);
     unsigned int i = 0;
     for (unsigned int k = 0; k < n; k++) out[k] = 0;
-    for (unsigned int depth = 0; depth < 24 && i < n; depth++) {
+    for (unsigned int depth = 0; depth < 40 && i < n; depth++) { /* M150 (D1): 40 (was 24) for 24 return addresses */
         u32 next = f[0];
         if (!wf_ram(next) || (next & 7) || next <= (u32)f || next - (u32)f > (1u << 20)) break;
         f = (u32 *)next;
@@ -1019,14 +1451,34 @@ __attribute__((noinline)) unsigned int wiiflash_backtrace(u32 *out, unsigned int
 typedef struct { u32 seq, incr, ret, a1lo, a2lo, thread, loop, stage, ra[WF_RA]; } wf_sbrk_ev;
 static wf_sbrk_ev wf_sbrk[WF_SBRK_N];
 static u32 wf_sbrk_seq, wf_sbrk_fail;
+/* Mission 156 (K): growth that must fail again. libogc's sbrk decides from the request and the arena limits only once
+ * the heap is in MEM2 (a success has returned a MEM2 address: it never goes back). While the four limits are the ones
+ * of the last refusal, a request at least as big is refused the same way: answered here without the call, the stack walk
+ * and the trace entry (physical beta 1.55.2, Run 3 level 10: 93,424 of 94,425 attempts were refused). Any change of a
+ * limit (trim, GX region, a smaller request) takes the full path again. */
+static u32 wf_sb_in2, wf_sb_no[5], wf_sb_quick;
+unsigned int wiiflash_m156_sbrk_quick(void) { return wf_sb_quick; }
 void *__wrap__sbrk_r(struct _reent *r, ptrdiff_t incr) {
+    if (incr > 0 && wf_sb_in2 && wf_sb_no[0] && (u32)incr >= wf_sb_no[0]) {
+        u32 lv = IRQ_Disable();
+        int same = wf_sb_no[1] == (u32)SYS_GetArena1Lo() && wf_sb_no[2] == (u32)SYS_GetArena1Hi()
+            && wf_sb_no[3] == (u32)SYS_GetArena2Lo() && wf_sb_no[4] == (u32)SYS_GetArena2Hi();
+        if (same) { wf_sbrk_fail++; wf_sb_quick++; } /* not in the ring: its sequence numbers stay without gaps */
+        IRQ_Restore(lv);
+        if (same) { r->_errno = ENOMEM; return (void *)-1; }
+    }
     u32 ra[WF_RA], ctx[2];
     wiiflash_backtrace(ra, WF_RA);
     wiiflash_mem_context(ctx);
     void *ret = __real__sbrk_r(r, incr);
     u32 level = IRQ_Disable();
     u32 s = ++wf_sbrk_seq;
-    if (ret == (void *)-1) wf_sbrk_fail++;
+    if (ret == (void *)-1) {
+        wf_sbrk_fail++;
+        wf_sb_no[0] = incr > 0 ? (u32)incr : 0;
+        wf_sb_no[1] = (u32)SYS_GetArena1Lo(); wf_sb_no[2] = (u32)SYS_GetArena1Hi();
+        wf_sb_no[3] = (u32)SYS_GetArena2Lo(); wf_sb_no[4] = (u32)SYS_GetArena2Hi();
+    } else if (incr > 0 && (u32)(uintptr_t)ret >= 0x90000000u) wf_sb_in2 = 1;
     wf_sbrk_ev *e = &wf_sbrk[s % WF_SBRK_N];
     e->seq = s; e->incr = (u32)incr; e->ret = (u32)(uintptr_t)ret;
     e->a1lo = (u32)SYS_GetArena1Lo(); e->a2lo = (u32)SYS_GetArena2Lo();
@@ -1121,7 +1573,7 @@ int __wrap___syscall_thread_create(void *thread, void *(*entry)(void *), void *a
  * then the rings in order (oldest first). Returns the number of events copied. */
 void wiiflash_trace_totals(u32 *out) {
     u32 level = IRQ_Disable();
-    out[0] = wf_sbrk_seq; out[1] = wf_sbrk_fail; out[2] = wf_thr_seq; out[3] = wf_thr_bytes;
+    out[0] = wf_sbrk_seq + wf_sb_quick; out[1] = wf_sbrk_fail; out[2] = wf_thr_seq; out[3] = wf_thr_bytes;
     IRQ_Restore(level);
 }
 unsigned int wiiflash_trace_sbrk(u32 *out, unsigned int max) { /* 13 words per event */
@@ -1219,6 +1671,61 @@ const char *wiiflash_host_argv0(void) { return wf_argv0; }
 /* Mission 116: argv[1] (the self-relaunch hand-off, src/m116.rs), copied once at start-up (bounded). */
 static char wf_argv1[512];
 const char *wiiflash_host_argv1(void) { return wf_argv1; }
+/* Mission 152 (C2): start-up after a clean restart, before the SD card is mounted (the Mission 116.1 watchdog and the log
+ * begin only after it): a step that does not finish is named on the TV instead of a silent black screen. Display only:
+ * nothing is aborted, and the start-up goes on if the step returns after all. */
+static volatile unsigned int wf_boot_step; /* 1 IOS (before main), 2 video/GX, 3 GameCube pads, 4 Wii Remotes, 5 SD/USB, 6 done */
+/* Mission 155.1 (A2): the watch now begins before libogc's first IOS request (__wrap_SYS_PreMain), and a start-up that
+ * stays stuck ends by itself: after the text, SWFii goes back to the loader it came from. Only after a clean restart. */
+static lwp_t wf_boot_watcher = LWP_THREAD_NULL;
+static u8 wf_boot_stack[16u << 10] __attribute__((aligned(32)));
+static const u8 wf_boot_text_s[6] = { 0, 10, 10, 20, 20, 45 }; /* text after; the way out WF_BOOT_LEAVE_S later */
+#define WF_BOOT_LEAVE_S 15
+static void wf_boot_leave(void) {
+    if (*(volatile u32 *)0x80001804 != 0x53545542 || *(volatile u32 *)0x80001808 != 0x48415858) return; /* no loader to go to */
+    IRQ_Disable();
+    *(volatile u32 *)0xCC003004 = 0;
+    LCDisable();
+    ((void (*)(void))0x80001800)();
+}
+static void *wf_boot_watch(void *arg) {
+    static const char *const names[6] = { "", "console software (IOS)", "video", "GameCube controllers", "Wii Remotes", "SD card / USB drive" };
+    (void)arg;
+    unsigned int seen = 0;
+    u64 t = gettime();
+    int told = 0;
+    for (;;) {
+        unsigned int k = wf_boot_step;
+        if (k >= 6) return NULL;
+        if (k != seen) { seen = k; t = gettime(); told = 0; }
+        u64 el = gettime() - t;
+        if (!told && k && el > secs_to_ticks(wf_boot_text_s[k])) {
+            told = 1;
+            int stub = *(volatile u32 *)0x80001804 == 0x53545542 && *(volatile u32 *)0x80001808 == 0x48415858;
+            if (k <= 2) wgx_m1551_bare_console(); /* no picture exists yet, and the main thread will not make one */
+            else { wgx_m1162_reveal(); wgx_m1161_force_console(); }
+            printf("\n\n  SWFii restarted, but this start-up step does not finish:\n  %s\n"
+                   "  Your saves were written before the restart.\n"
+                   "  %s\n", names[k], stub ? "Going back to the Homebrew Channel in 15 seconds..." : "Hold the Wii's POWER button for 4 seconds to switch it off.");
+            fflush(stdout);
+        }
+        if (told && el > secs_to_ticks(wf_boot_text_s[k] + WF_BOOT_LEAVE_S)) wf_boot_leave();
+        usleep(20000);
+    }
+}
+extern void __real_SYS_PreMain(void);
+void __wrap_SYS_PreMain(void) {
+    const struct __argv *a = __system_argv;
+    if (a && a->argvMagic == ARGV_MAGIC && a->argc > 1 && a->argv && a->argv[1] && !strncmp(a->argv[1], "swfii-m116 ", 11) && !strstr(a->argv[1], " h52=0")) {
+        wf_boot_step = 1;
+        if (LWP_CreateThread(&wf_boot_watcher, wf_boot_watch, NULL, wf_boot_stack, sizeof wf_boot_stack, 0x60) < 0) wf_boot_watcher = LWP_THREAD_NULL;
+    }
+#ifdef SWFII_DEV_INPUT
+    if (wf_boot_step && strstr(a->argv[1], " tb=1")) for (;;) usleep(1000000); /* development builds: a start that hangs here */
+#endif
+    __real_SYS_PreMain();
+    if (wf_boot_step) wf_boot_step = 2;
+}
 static int wf_restart; /* Mission 117: started by a Mission 116 clean restart */
 
 int main(int argc, char **argv) {
@@ -1252,7 +1759,10 @@ int main(int argc, char **argv) {
         for (;;) wgx_vsync_bounded();
     }
     printf(" [M8 1] GX/video ready\n"); fflush(stdout);
+    wf_boot_step = 3; /* the watch runs since __wrap_SYS_PreMain (Mission 155.1) */
     PAD_Init();
+    wf_boot_step = 4;
+    printf(" [M138 start] GameCube pads ready; Wii Remotes (WPAD_Init)...\n"); fflush(stdout); /* Mission 138 (C) */
     WPAD_Init();
     WPAD_SetDataFormat(0, WPAD_FMT_BTNS_ACC_IR);
     WPAD_SetDataFormat(1, WPAD_FMT_BTNS_ACC_IR); /* Mission 89: Wii Remote 2 (Player 2), same report format as Remote 1 */
@@ -1261,8 +1771,12 @@ int main(int argc, char **argv) {
     WPAD_SetVRes(0, w, h);
 
     printf(" [M8 2] Wii Remote ready\n"); fflush(stdout);
-    printf("\n " SWFII_BANNER "\n Mounting SD/USB...\n"); /* Mission 116.1 (H9): -DSWFII_BANNER from VERSION.toml (link.py) */
-    if (!fatInitDefault()) {
+    printf("\n " SWFII_BANNER "\n Mounting SD/USB...\n"); fflush(stdout); /* M138 (C): visible before a hang in the mount */ /* Mission 116.1 (H9): -DSWFII_BANNER from VERSION.toml (link.py) */
+    wf_boot_step = 5;
+    int storage = fatInitDefault();
+    wf_boot_step = 6;
+    if (wf_boot_watcher != LWP_THREAD_NULL) LWP_JoinThread(wf_boot_watcher, NULL); /* ends within 20 ms */
+    if (!storage) {
         printf(" FAIL: no SD card or USB drive could be mounted (stage: 0 startup)\n");
         wiiflash_host_fatal(); /* shows the text (Mission 116.2 reveal) */
     }
@@ -1320,6 +1834,10 @@ int main(int argc, char **argv) {
             wgx_vsync_bounded();
         }
     }
+    /* Mission 122 (hbcexit): started without the Homebrew Channel's stub (a forwarder channel): libogc's exit() would go
+       to the Wii Menu. The full shutdown (storage unmounted, audio, GX) and then the Homebrew Channel by title ID. With
+       the stub, the exit below is unchanged. */
+    if (wiiflash_m122_hbcexit_on && !m122_stub_present()) wiiflash_m116_go(NULL, 0);
     wfn_shutdown();
     WPAD_Shutdown();
     wgx_m1161_stop_tick(); /* Mission 116.1: no periodic alarm during libogc's reset (exit after main returns) */
@@ -1363,6 +1881,12 @@ static KTickTask wfp_task;
 static u32 *volatile wfp_buf;
 static volatile u32 wfp_cap, wfp_n, wfp_total, wfp_other, wfp_dropped, wfp_active;
 static KThread *volatile wfp_thread;
+/* Mission 123 (B3): words per sample. 2 = pc, lr (M104). More = pc, lr, then the return addresses of up to
+ * (stride - 2) stack frames from the interrupted thread's back chain (r1), for inclusive (caller) attribution. Every
+ * frame pointer is checked before it is read: 8-byte aligned, inside MEM1 or MEM2, above the previous one and less
+ * than 1 MiB above it (a stack); the walk stops at the first one that fails and the rest of the sample is zeroed. */
+static volatile u32 wfp_stride = 2;
+#define WFP_OK(a) ((((a) & 7u) == 0) && (((a) >= 0x80000000u && (a) < 0x817FFFF0u) || ((a) >= 0x90000000u && (a) < 0x93FFFFF0u)))
 
 void wiiflash_prof_sample(KTickTask *t) {
     (void)t;
@@ -1371,17 +1895,37 @@ void wiiflash_prof_sample(KTickTask *t) {
     wfp_total = wfp_total + 1;
     if (self != wfp_thread) { wfp_other = wfp_other + 1; return; }
     if (n >= wfp_cap) { wfp_dropped = wfp_dropped + 1; return; }
-    u32 *b = wfp_buf;
-    b[2 * n] = self->ctx.pc;
-    b[2 * n + 1] = self->ctx.lr;
+    u32 st = wfp_stride;
+    volatile u32 *b = wfp_buf + n * st; /* volatile: no memset/memcpy calls from the compiler (interrupt context) */
+    b[0] = self->ctx.pc;
+    b[1] = self->ctx.lr;
+    u32 k = 2;
+    u32 sp = self->ctx.gpr[1];
+    if (WFP_OK(sp)) {
+        while (k < st) {
+            u32 next = *(volatile u32 *)sp;
+            if (!WFP_OK(next) || next <= sp || next - sp > 0x100000u) break;
+            b[k] = *(volatile u32 *)(next + 4);
+            k = k + 1;
+            sp = next;
+        }
+    }
+    while (k < st) { b[k] = 0; k = k + 1; }
     wfp_n = n + 1;
 }
+
+/* Mission 123: words per sample for the NEXT start (2..16; anything else = 2). Takes effect inside
+ * wiiflash_prof_start, after any active run is stopped and with interrupts off, so a running sampler never sees a
+ * stride that does not match its cap. */
+static volatile u32 wfp_stride_next = 2;
+void wiiflash_prof_set_stride(unsigned int s) { wfp_stride_next = (s >= 2 && s <= 16) ? s : 2; }
 
 /* Called on the player thread (the thread to sample). buf holds 2 * cap words. A run still active (a capture ended
  * without stop) is stopped first. Returns 0. */
 int wiiflash_prof_start(unsigned int *buf, unsigned int cap, unsigned int period_us) {
     if (wfp_active) { KTickTaskStop(&wfp_task); wfp_active = 0; }
     u32 level = IRQ_Disable();
+    wfp_stride = wfp_stride_next;
     wfp_buf = buf; wfp_cap = cap; wfp_n = 0; wfp_total = 0; wfp_other = 0; wfp_dropped = 0;
     wfp_thread = KThreadGetSelf();
     IRQ_Restore(level);
@@ -1402,3 +1946,185 @@ void wiiflash_prof_stop(unsigned int *out) {
 /* Mission 105: the PowerPC time base (libogc gettime is inline): the Record Performance profile-scope clock
  * (ruffle_core::wiiflash_profile::scope_now_ns; 60.75 MHz ticks, no division). Callable from any thread, no IRQ use. */
 u64 wiiflash_m105_timebase(void) { return gettime(); }
+
+/* Mission 146 (K): CLOCK_MONOTONIC (Rust std::time::Instant) without 64-bit division. libogc converts the timebase to
+ * seconds + nanoseconds with two libgcc 64-bit divisions (__udivdi3 + __umoddi3: about 0.5 % of SM63/JFC samples on the
+ * Wii, from Instant::now in the renderer, the 2000-action timeout check, tick, preload). Here: seconds = floor(t / D)
+ * through an exact 64x64 multiply-high by floor(2^64 / D) and one correction step (the estimate is q or q - 1), then
+ * nanoseconds = floor(r * 4000 / 243) (D = 60,750,000 ticks per second: 1e9 / D = 4000 / 243) with 32-bit hardware
+ * divides only (r = a * 243 + b). Exact floor values (startup self-test against the 64-bit divisions, counted).
+ * Other clocks: libogc unchanged. Switch: wiiflash_m146_clock_set(0) = libogc for every clock (m146-clock-off.txt). */
+#include <time.h>
+int __real___syscall_clock_gettime(clockid_t clock_id, struct timespec *tp);
+static int m146_clock_on = 1;
+static u32 m146_clock_stats[6]; /* calls, self-test values, self-test mismatches, other clocks, base checks, base mismatches */
+static int m146_clock_fixed; /* an Instant was read (or the switch applied): see wiiflash_m146_clock_set */
+#define M146_TB 60750000u
+static inline u64 m146_mulhi64(u64 a, u64 b) {
+    u32 a0 = (u32)a, a1 = (u32)(a >> 32), b0 = (u32)b, b1 = (u32)(b >> 32);
+    u64 p00 = (u64)a0 * b0, p01 = (u64)a0 * b1, p10 = (u64)a1 * b0, p11 = (u64)a1 * b1;
+    u64 mid = (p00 >> 32) + (u32)p01 + (u32)p10;
+    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+static inline void m146_ticks_to_ts(u64 t, u32 *sec_hi, u32 *sec_lo, u32 *nsec) {
+    /* floor(2^64 / D) = 303,650,108,209 (2^64 = D * 303650108209 + 12,801,616) */
+    u64 q = m146_mulhi64(t, 303650108209ull);
+    u64 r = t - q * M146_TB;
+    while (r >= M146_TB) { q++; r -= M146_TB; }
+    u32 rr = (u32)r, a = rr / 243u, b = rr % 243u;
+    *sec_hi = (u32)(q >> 32); *sec_lo = (u32)q;
+    *nsec = a * 4000u + (b * 4000u) / 243u;
+}
+/* Applied when no Instant was read yet, or when the self-test found libogc's base equal to ours (then switching cannot
+ * make Instant jump); otherwise the first choice stays. */
+void wiiflash_m146_clock_set(int on) {
+    if (!m146_clock_fixed || (m146_clock_stats[4] > 0 && m146_clock_stats[5] == 0)) m146_clock_on = on != 0;
+    m146_clock_fixed = 1;
+}
+void wiiflash_m146_clock_stats(u32 out[6]) { for (int i = 0; i < 6; i++) out[i] = m146_clock_stats[i]; }
+/* Self-test: the conversion against plain 64-bit division for edge and spread values (counted, never fatal). */
+void wiiflash_m146_clock_selftest(void) {
+    static const u64 fixed[] = {0, 1, M146_TB - 1, M146_TB, M146_TB + 1, 242, 243, 244, 0xffffffffull, 0x100000000ull,
+                                0xffffffffffffffffull, 0xfffffffffffffffeull, 0x8000000000000000ull, 123456789012345ull};
+    u32 n = 0, bad = 0;
+    u64 x = 0x9E3779B97F4A7C15ull;
+    for (u32 i = 0; i < 14 + 2000; i++) {
+        u64 t;
+        if (i < 14) t = fixed[i];
+        else { x ^= x << 13; x ^= x >> 7; x ^= x << 17; t = (i & 1) ? x : (x >> (i % 40)); }
+        u32 sh, sl, ns;
+        m146_ticks_to_ts(t, &sh, &sl, &ns);
+        u64 s = t / M146_TB, rem = t % M146_TB;
+        u32 ns_ref = (u32)((rem * 4000ull) / 243ull);
+        n++;
+        if ((((u64)sh << 32) | sl) != s || ns != ns_ref) bad++;
+    }
+    m146_clock_stats[1] = n;
+    m146_clock_stats[2] = bad;
+    /* Same base as libogc's CLOCK_MONOTONIC: libogc before <= ours <= libogc after (nanoseconds). */
+    for (int k = 0; k < 8; k++) {
+        struct timespec a, b;
+        u32 sh, sl, ns;
+        __real___syscall_clock_gettime(CLOCK_MONOTONIC, &a);
+        m146_ticks_to_ts(gettime(), &sh, &sl, &ns);
+        __real___syscall_clock_gettime(CLOCK_MONOTONIC, &b);
+        u64 ta = (u64)a.tv_sec * 1000000000ull + (u64)a.tv_nsec, tb = (u64)b.tv_sec * 1000000000ull + (u64)b.tv_nsec;
+        u64 to = ((((u64)sh << 32) | sl)) * 1000000000ull + ns;
+        m146_clock_stats[4]++;
+        if (to < ta || to > tb) m146_clock_stats[5]++;
+    }
+}
+int __wrap___syscall_clock_gettime(clockid_t clock_id, struct timespec *tp) {
+    m146_clock_fixed = 1;
+    if (m146_clock_on && clock_id == CLOCK_MONOTONIC && tp) {
+        m146_clock_stats[0]++;
+        u32 sh, sl, ns;
+        m146_ticks_to_ts(gettime(), &sh, &sl, &ns);
+        tp->tv_sec = (time_t)(((u64)sh << 32) | sl);
+        tp->tv_nsec = (long)ns;
+        return 0;
+    }
+    m146_clock_stats[3]++;
+    return __real___syscall_clock_gettime(clock_id, tp);
+}
+
+/* Mission 130 (A2, census builds only): return addresses of the calling chain from the PowerPC SysV back chain
+ * (every non-leaf function stores its LR at 4(caller frame) and links frames at 0(r1)). out[k] = return address into
+ * the k-th caller above the caller of this function. Stops at a null, misaligned, non-increasing or out-of-RAM link.
+ * Reads only; no allocation. */
+int wiiflash_m130_bt(unsigned int *out, int n) {
+    unsigned int *fp = (unsigned int *)__builtin_frame_address(0);
+    int k = 0;
+    fp = (unsigned int *)fp[0];
+    while (k < n) {
+        unsigned int a = (unsigned int)fp;
+        if (!a || (a & 3) || !((a >= 0x80000000u && a < 0x81800000u) || (a >= 0x90000000u && a < 0x94000000u))) break;
+        unsigned int *next = (unsigned int *)fp[0];
+        unsigned int b = (unsigned int)next;
+        if (b <= a || (b & 3) || !((b >= 0x80000000u && b < 0x81800000u) || (b >= 0x90000000u && b < 0x94000000u))) break;
+        out[k++] = next[1];
+        fp = next;
+    }
+    return k;
+}
+
+/* Mission 154: square roots with Broadway's frsqrte estimate. Broadway has no square-root instruction; the library
+ * versions find the result bit by bit (25 rounds for f32, 53 for f64). Here: estimate (error below 1/32), Newton steps
+ * with fused multiply-add, one residual correction (two for f64). The results are the correctly rounded ones, bit for
+ * bit the same as before (research-sqrt/t.rs: every f32 mantissa, 306 million f64 values, with a worst-case estimate).
+ * Zero, negative, subnormal, very large/small, infinite and NaN inputs take the library version. The start-up self-test
+ * compares with the library on the console itself; any difference turns this off. m154-off.txt / m154-sqrt-off.txt. */
+float __real_sqrtf(float x);
+double __real_sqrt(double x);
+static int m154_sqrt_on = 0; /* set by wiiflash_m154_sqrt_set after the self-test */
+static u32 m154_sqrt_stats[2]; /* self-test values, differences */
+static inline double m154_rsqrte(double x) { double y; __asm__("frsqrte %0,%1" : "=d"(y) : "d"(x)); return y; }
+static inline double m154_fma(double a, double c, double b) { double r; __asm__("fmadd %0,%1,%2,%3" : "=d"(r) : "d"(a), "d"(c), "d"(b)); return r; }
+static inline double m154_fnms(double a, double c, double b) { double r; __asm__("fnmsub %0,%1,%2,%3" : "=d"(r) : "d"(a), "d"(c), "d"(b)); return r; } /* b - a*c */
+static inline double m154_step(double d, double y) { return m154_fma(m154_fnms(d * y, y, 1.0), 0.5 * y, y); }
+static inline float m154_sqrtf(float x) {
+    double d = x, y = m154_rsqrte(d);
+    y = m154_step(d, y); y = m154_step(d, y); y = m154_step(d, y);
+    double s = d * y;
+    return (float)m154_fma(0.5 * y, m154_fnms(s, s, d), s);
+}
+static inline double m154_sqrtd(double d) {
+    double y = m154_rsqrte(d);
+    y = m154_step(d, y); y = m154_step(d, y); y = m154_step(d, y); y = m154_step(d, y);
+    double s = d * y, h = 0.5 * y;
+    s = m154_fma(h, m154_fnms(s, s, d), s);
+    return m154_fma(h, m154_fnms(s, s, d), s);
+}
+float __wrap_sqrtf(float x) {
+    if (m154_sqrt_on && x >= 1.17549435e-38f && x <= 3.40282347e+38f) return m154_sqrtf(x);
+    return __real_sqrtf(x);
+}
+double __wrap_sqrt(double x) {
+    if (m154_sqrt_on && x >= 1e-270 && x <= 1e300) return m154_sqrtd(x);
+    return __real_sqrt(x);
+}
+void wiiflash_m154_sqrt_set(int on) {
+    union { u32 u; float f; } a, b, c;
+    union { u64 u; double d; } p, q, r;
+    u64 x = 0x9E3779B97F4A7C15ull;
+    u32 n = 0, bad = 0;
+    for (u32 i = 0; i < 1500; i++) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        a.u = (1u + (u32)(x >> 40) % 254u) << 23 | ((u32)x & 0x7FFFFFu);
+        p.u = (u64)(200u + (u32)(x >> 33) % 1600u) << 52 | (x & 0xFFFFFFFFFFFFFull);
+        if (i & 1) { q.u = (1023ull << 52) | (x & 0xFFFFFFFFFFFFFull); p.d = q.d * q.d; p.u += (i >> 1) % 5; p.u -= 2; }
+        b.f = m154_sqrtf(a.f); c.f = __real_sqrtf(a.f);
+        q.d = m154_sqrtd(p.d); r.d = __real_sqrt(p.d);
+        n += 2; bad += (b.u != c.u) + (q.u != r.u);
+    }
+    m154_sqrt_stats[0] = n; m154_sqrt_stats[1] = bad;
+    m154_sqrt_on = on && !bad;
+}
+void wiiflash_m154_sqrt_stats(u32 *o) { o[0] = m154_sqrt_stats[0]; o[1] = m154_sqrt_stats[1]; o[2] = (u32)m154_sqrt_on; }
+
+/* ------------------------------------------------------------------ Mission 156 (L): crash report writer
+ * Called on the short-lived writer thread of the FATAL screen only. No allocation here; `step` tells the waiting screen
+ * how far it got (1 open, 2 write, 3 close). Returns 0 or the error code (1000 + bytes written when cut short). */
+/* Mission 156 (L): the crash-report writer on a given stack (nothing is allocated for it here) */
+int wiiflash_m156_start(void *(*entry)(void *), void *arg, void *stack, unsigned int bytes) {
+    static lwp_t t = LWP_THREAD_NULL;
+    return LWP_CreateThread(&t, entry, arg, stack, bytes, 0x40);
+}
+unsigned int wiiflash_m156_thread(void) { return (u32)(uintptr_t)KThreadGetSelf(); }
+void wiiflash_m156_park(void) { for (;;) usleep(1000000); }
+unsigned int wiiflash_m156_crash_write(const char *path, const unsigned char *text, unsigned int len, volatile u32 *step) {
+    *step = 1;
+    int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (f < 0 && errno == ENOENT) { /* the folder is missing: a new card */
+        mkdir("sd:/wiiflash", 0777);
+        mkdir("sd:/wiiflash/diagnostics", 0777);
+        f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    }
+    if (f < 0) return errno ? (u32)errno : 999;
+    *step = 2;
+    int n = write(f, text, len), e = errno;
+    *step = 3;
+    int c = close(f);
+    if (n != (int)len) return n < 0 ? (e ? (u32)e : 998) : 1000u + (u32)n;
+    return c ? (errno ? (u32)errno : 997) : 0;
+}

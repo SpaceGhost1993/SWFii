@@ -90,6 +90,26 @@ impl MediaSourceStream {
         }
     }
 
+    /// WiiFlash (SWFii) Mission 141 (G): `new` with the ring buffer allocated fallibly (None = memory refused; the source
+    /// is dropped). The 64 KiB ring was an infallible FATAL in fault injection (and a race after a probe on the Wii).
+    pub fn try_new(source: Box<dyn MediaSource>, options: MediaSourceStreamOptions) -> Option<Self> {
+        assert!(options.buffer_len.count_ones() == 1);
+        assert!(options.buffer_len > Self::MAX_BLOCK_LEN);
+        let mut ring: Vec<u8> = Vec::new();
+        ring.try_reserve_exact(options.buffer_len).ok()?;
+        ring.resize(options.buffer_len, 0);
+        Some(MediaSourceStream {
+            inner: source,
+            ring: ring.into_boxed_slice(),
+            ring_mask: options.buffer_len - 1,
+            read_pos: 0,
+            write_pos: 0,
+            read_block_len: Self::MIN_BLOCK_LEN,
+            abs_pos: 0,
+            rel_pos: 0,
+        })
+    }
+
     /// Returns if the buffer has been exhausted This is a marginally more efficient way of checking
     /// if `unread_buffer_len() == 0`.
     #[inline(always)]

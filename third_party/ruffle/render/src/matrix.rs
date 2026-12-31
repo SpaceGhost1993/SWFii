@@ -407,7 +407,8 @@ pub mod wiiflash_m43 {
     }
 }
 
-#[cfg(test)]
+// WiiFlash Mission 153: `approx` is not in the offline crates; without this the whole crate has no runnable tests.
+#[cfg(all(test, feature = "wiiflash-approx-tests"))]
 mod tests {
     use super::*;
     use approx::{AbsDiffEq, UlpsEq, assert_ulps_eq};

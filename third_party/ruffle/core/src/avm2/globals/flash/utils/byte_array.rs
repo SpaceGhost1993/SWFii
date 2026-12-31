@@ -318,7 +318,7 @@ pub fn get_length<'gc>(
 }
 
 pub fn set_length<'gc>(
-    _activation: &mut Activation<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
@@ -326,7 +326,11 @@ pub fn set_length<'gc>(
 
     if let Some(mut bytearray) = this.as_bytearray_mut() {
         let len = args.get_u32(0) as usize;
-        bytearray.set_length(len);
+        // WiiFlash Mission 138 (B): a refused growth throws Error #1000 (as Flash) instead of ending the program
+        if let Err(e) = bytearray.try_set_length(len) {
+            drop(bytearray);
+            return Err(e.to_avm(activation));
+        }
     }
 
     Ok(Value::Undefined)
@@ -515,13 +519,17 @@ pub fn read_utf_bytes<'gc>(
 
     if let Some(bytearray) = this.as_bytearray() {
         let len = args.get_u32(0);
-        return Ok(AvmString::new_utf8_bytes(
-            activation.gc(),
-            bytearray
-                .read_utf_bytes(len as usize)
-                .map_err(|e| e.to_avm(activation))?,
-        )
-        .into());
+        let at = bytearray.position();
+        let bytes = bytearray
+            .read_utf_bytes(len as usize)
+            .map_err(|e| e.to_avm(activation))?;
+        // WiiFlash Mission 155.2 (H): a copy of the bytes + the text (up to two bytes per character while it is made)
+        let n = bytes.len();
+        if let Err(e) = crate::wiiflash_m1552::room_for(activation, &[n, n, n * 2]) {
+            bytearray.set_position(at);
+            return Err(e);
+        }
+        return Ok(AvmString::new_utf8_bytes(activation.gc(), bytes).into());
     }
 
     Ok(Value::Undefined)
@@ -745,6 +753,20 @@ pub fn compress<'gc>(
             Some(algorithm) => algorithm,
             None => return Err(make_error_2058(activation)),
         };
+        // WiiFlash Mission 149 (E4): fallible output, moved in; out of memory = MemoryError, the bytes unchanged
+        if crate::avm2::bytearray::WIIFLASH_M149_ZLIB.load(std::sync::atomic::Ordering::Relaxed) {
+            match bytearray.wiiflash_compress(algorithm) {
+                Ok(buffer) => {
+                    bytearray.wiiflash_set_bytes(buffer);
+                    bytearray.set_position(bytearray.len());
+                }
+                Err(()) => {
+                    drop(bytearray);
+                    return Err(crate::avm2::error::make_error_1000(activation));
+                }
+            }
+            return Ok(Value::Undefined);
+        }
         let buffer = bytearray.compress(algorithm);
         bytearray.clear();
         bytearray
@@ -773,6 +795,11 @@ pub fn uncompress<'gc>(
             Some(buffer) => buffer,
             None => return Err(make_error_2058(activation)),
         };
+        // WiiFlash Mission 149 (E4): the result moved in (no second copy of the uncompressed data)
+        if crate::avm2::bytearray::WIIFLASH_M149_ZLIB.load(std::sync::atomic::Ordering::Relaxed) {
+            bytearray.wiiflash_set_bytes(buffer);
+            return Ok(Value::Undefined);
+        }
         bytearray.clear();
         bytearray
             .write_bytes(&buffer)

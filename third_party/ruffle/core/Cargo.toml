@@ -75,6 +75,16 @@ wiiflash_borrowed_indices = []
 wiiflash_small_indices = []
 wiiflash_alloc_origins = ["ruffle_common/wiiflash_alloc_origins"]
 wiiflash_profile = []
+# Mission 130 (A1): diagnostic object census (gc-arena-profile walk API + live GC types). Never in releases.
+wiiflash_census = ["gc-arena/wiiflash-live-types"]
+# Mission 130 (B3): AS3 object slots stored as 8-byte packed values (avm2/packed_value.rs)
+wiiflash_compact_slots = []
+# WiiFlash Mission 156 (F1): AS3 slots with the type bytes apart from the values (avm2/m156_slots.rs); not with compact_slots
+wiiflash_split_slots = []
+# Mission 130 (C1): dynamic properties + bound methods of AS3 objects in one cold box made at first need
+wiiflash_compact_objects = []
+# Mission 130 (B3b): AS3 Vector elements stored as 8-byte packed values
+wiiflash_compact_vectors = []
 wiiflash_push_fast = []
 wiiflash_single_lookup = []
 wiiflash_button_atoms = []

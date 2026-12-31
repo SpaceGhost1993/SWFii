@@ -4,8 +4,18 @@ use crate::extensions::ReadSwfExt;
 
 type Result<T, E = AbcParseError> = std::result::Result<T, E>;
 
+/// WiiFlash Mission 148 (E2): ABC tables read into exact-size blocks (switch m148-off.txt; PC WIIFLASH_M148_ABC_OFF).
+pub static WIIFLASH_M148_ABC_EXACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// WiiFlash Mission 149 (E3): a refused exact table block ends the parse (no infallible doubling fallback).
+pub static WIIFLASH_M149_ABC_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// [0] tables whose refused exact block ended the parse (Mission 149 E3), [1] exact reservations refused
+pub static WIIFLASH_M148_ABC_STATS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
 pub struct Reader<'a> {
     input: &'a [u8],
+    /// WiiFlash Mission 120 (A2): start address of the ABC data in "ranges" mode (method bodies keep only the place
+    /// of their bytecode); 0 = Ruffle's behaviour (a copy of each method body's bytecode).
+    wiiflash_base: usize,
 }
 
 impl<'a> ReadSwfExt<'a> for Reader<'a> {
@@ -22,7 +32,13 @@ impl<'a> ReadSwfExt<'a> for Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub fn new(input: &'a [u8]) -> Self {
-        Self { input }
+        Self { input, wiiflash_base: 0 }
+    }
+
+    /// WiiFlash Mission 120 (A2): like `new`, but `read` leaves `MethodBody::code` empty and records `code_at` /
+    /// `code_len` (offsets into `input`). The caller must keep `input` alive and unchanged as long as the AbcFile.
+    pub fn new_wiiflash_ranges(input: &'a [u8]) -> Self {
+        Self { input, wiiflash_base: input.as_ptr() as usize }
     }
 
     #[inline]
@@ -107,6 +123,27 @@ impl<'a> Reader<'a> {
         len: usize,
         mut read_elem: impl FnMut(&mut Self) -> Result<T>,
     ) -> Result<Vec<T>> {
+        // WiiFlash Mission 148 (E2): the table in one exact block (the collect grew it by doubling: up to 1.5x its final
+        // size at once while the old block is copied, e.g. 1,664 KiB of method bodies in Bloons TD5). Every element is at
+        // least one byte, so the count is capped by the bytes left (a damaged count reserves no more than that). Refused:
+        // the old path (same result as before, never worse).
+        if WIIFLASH_M148_ABC_EXACT.load(std::sync::atomic::Ordering::Relaxed) && len >= 64 {
+            let mut v: Vec<T> = Vec::new();
+            if v.try_reserve_exact(len.min(self.input.len())).is_ok() {
+                for _ in 0..len {
+                    v.push(read_elem(self)?);
+                }
+                return Ok(v);
+            }
+            WIIFLASH_M148_ABC_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // WiiFlash Mission 149 (E3): the exact block is the smallest this table can be held in; the doubling
+            // collect below would ask for MORE (an infallible request: the 1.47 fatal). Refused = the parse ends with
+            // OutOfMemory (do_abc: a controlled failure). WIIFLASH_M149_ABC_FAIL off = M148 (the doubling path).
+            if WIIFLASH_M149_ABC_FAIL.load(std::sync::atomic::Ordering::Relaxed) {
+                WIIFLASH_M148_ABC_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(AbcParseError::OutOfMemory { bytes: len.min(self.input.len()) * std::mem::size_of::<T>() });
+            }
+        }
         (0..len).map(|_| read_elem(self)).collect()
     }
 
@@ -404,6 +441,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_method_body(&mut self) -> Result<MethodBody> {
+        let (mut code_at_out, mut code_len_out) = (0u32, 0u32);
         Ok(MethodBody {
             method: self.read_index()?,
             max_stack: self.read_u30()?,
@@ -413,11 +451,26 @@ impl<'a> Reader<'a> {
             code: {
                 // Read the code data.
                 let code_len = self.read_u30()?;
-                // TODO: Avoid allocating a Vec.
-                self.read_slice(code_len as usize)?.to_vec()
+                let s = self.read_slice(code_len as usize)?;
+                code_len_out = code_len;
+                if self.wiiflash_base != 0 {
+                    // WiiFlash Mission 120 (A2): the place only, no copy
+                    code_at_out = (s.as_ptr() as usize - self.wiiflash_base) as u32;
+                    Vec::new().into()
+                } else {
+                    // TODO: Avoid allocating a Vec.
+                    s.to_vec().into()
+                }
             },
-            exceptions: self.read_vec_with_len(Self::read_exception)?,
-            traits: self.read_vec_with_len(Self::read_trait)?,
+            code_at: 0,
+            code_len: 0,
+            exceptions: self.read_vec_with_len(Self::read_exception)?.into(),
+            traits: self.read_vec_with_len(Self::read_trait)?.into(),
+        })
+        .map(|mut b| {
+            b.code_at = code_at_out;
+            b.code_len = code_len_out;
+            b
         })
     }
 

@@ -566,7 +566,17 @@ fn dequantize_and_idct_block_1x1(
 
 // take a -128..127 value and stbi__clamp it and convert to 0..255
 fn stbi_clamp(x: Wrapping<i32>) -> u8 {
-    x.0.max(0).min(255) as u8
+    // WiiFlash Mission 145 (F3): x.max(0).min(255) without compare-branches (Broadway has no isel); equal for every
+    // i32 (test m145_stbi_clamp_exact).
+    let s = x.0 & !(x.0 >> 31);
+    ((s | ((255 - s) >> 31)) & 255) as u8
+}
+
+#[test]
+fn m145_stbi_clamp_exact() {
+    for v in (i32::MIN..=i32::MAX).step_by(65_521).chain(-1024..1024).chain([i32::MIN, i32::MAX]) {
+        assert_eq!(stbi_clamp(Wrapping(v)), v.max(0).min(255) as u8, "{v}");
+    }
 }
 
 fn stbi_f2f(x: f32) -> Wrapping<i32> {

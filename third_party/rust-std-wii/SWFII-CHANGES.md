@@ -15,3 +15,6 @@ f9ceb4a4d 2026-10-31). The build (`tools/buildenv.py`) copies the toolchain's ow
 - `std/src/sys/{alloc,args,fd,fs,paths,random,thread}/unix.rs`, `sys/pal/unix/mod.rs`, `sys/env_consts.rs`,
   `sys/net/connection/mod.rs`, `sys/process/*`: libogc/newlib equivalents or "unsupported" for features the Wii does not
   have (no processes, no sockets in std, no entropy source).
+- `std/src/sys/thread_local/os.rs`, `thread_local/wii_pool.rs` (new): thread-local values come from a small fixed area first,
+  so that they do not split the memory of a running game (Mission 152).
+- `std/src/sys/sync/once_box.rs`: tells SWFii's allocator that the box of a lock is made to last (Mission 155.1).

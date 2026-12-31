@@ -37,7 +37,7 @@ fn snap() -> [u32; N] {
      g::EDGES.load(Relaxed), g::ROW_STEPS.load(Relaxed), g13::TEXELS_BUILT.load(Relaxed), g13::AREA_EXACT_TEXELS.load(Relaxed), g13::PIXELS_EVAL.load(Relaxed)]
 }
 
-static WIN: Mutex<[[u32; N]; 2]> = Mutex::new([[0; N]; 2]);
+pub(crate) static WIN: Mutex<[[u32; N]; 2]> = Mutex::new([[0; N]; 2]);
 
 pub fn window_start() {
     WIN.lock().unwrap_or_else(|e| e.into_inner())[0] = snap();

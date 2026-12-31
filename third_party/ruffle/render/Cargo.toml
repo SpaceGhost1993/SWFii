@@ -19,6 +19,8 @@ gif = "0.14.2"
 png = { workspace = true }
 image = { workspace = true }
 flate2 = { workspace = true }
+# WiiFlash Mission 144 (J2): zlib streams with a fallibly reserved inflate state (utils.rs M144Inflate)
+miniz_oxide = "0.8.9"
 smallvec = { workspace = true }
 lyon = { version = "1.0.1", optional = true }
 lyon_geom = "1.0.6"

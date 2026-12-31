@@ -601,10 +601,14 @@ impl<'gc> Class<'gc> {
             return Ok(());
         }
 
-        let traits = traits
-            .iter()
-            .map(|abc_traits| Trait::from_abc_trait(unit, abc_traits, activation))
-            .collect::<Result<_, _>>()?;
+        // WiiFlash Mission 143 (F): the trait list is reserved fallibly (retry after the renderer's reclaim, then
+        // Error #1000, as the M142 verifier buffers); nothing is stored on refusal, so a later load can try again.
+        let mut list: Vec<Trait<'gc>> = Vec::new();
+        crate::avm2::verify::m142_reserve(activation, &mut list, traits.len())?;
+        for abc_traits in traits {
+            list.push(Trait::from_abc_trait(unit, abc_traits, activation)?);
+        }
+        let traits: Box<[Trait<'gc>]> = list.into_boxed_slice();
         let write = Gc::write(activation.gc(), self.0);
         let _ = unlock!(write, ClassData, traits).set(traits);
         Ok(())
@@ -849,21 +853,17 @@ impl<'gc> Class<'gc> {
             panic!(
                 "Attempted to initialize vtable on a class that did not have its traits loaded yet"
             );
-        } else if self.0.all_interfaces.get().is_some() {
+        } else if self.0.vtable.get().is_some() {
+            // WiiFlash Mission 144 (J1): the check is on the vtable itself; after a refused vtable (memory) the
+            // interfaces are already stored (same list) and a later initialisation may try again.
             panic!("Attempted to initialize vtable twice");
         }
 
-        let write = Gc::write(context.gc(), self.0);
-
         // The order is important here, as the VTable constructor needs the full list of interfaces.
-        let _ = unlock!(write, ClassData, all_interfaces).set(interfaces);
-        let _ = unlock!(write, ClassData, vtable).set(VTable::new_with_interface_properties(
-            self,
-            None,
-            None,
-            self.0.super_class.map(|c| c.vtable()),
-            context,
-        )?);
+        let _ = unlock!(Gc::write(context.gc(), self.0), ClassData, all_interfaces).set(interfaces);
+        // WiiFlash Mission 144 (J1): built with one retry after the renderer's reclaim when memory was refused
+        let vtable = VTable::m144_new_retry(self, None, None, self.0.super_class.map(|c| c.vtable()), context)?;
+        let _ = unlock!(Gc::write(context.gc(), self.0), ClassData, vtable).set(vtable);
 
         Ok(())
     }
@@ -975,6 +975,24 @@ impl<'gc> Class<'gc> {
     ///
     /// To test if a class *instance* is of a given type, see `Object::is_of_type`.
     pub fn has_class_in_chain(self, test_class: Class<'gc>) -> bool {
+        if self == test_class {
+            return true;
+        }
+        // WiiFlash Mission 155 (D7): superclass and interfaces of a class never change once it is linked, so the answer for a
+        // pair of classes is kept until the next garbage collection (addresses can be reused after one). A failing
+        // check read every class object up to Object (8 for a MovieClip), then the interfaces.
+        if !crate::wiiflash_m155::type_cache() {
+            return self.m155_has_class_in_chain(test_class);
+        }
+        let (a, b) = (Gc::as_ptr(self.0) as usize, Gc::as_ptr(test_class.0) as usize);
+        crate::wiiflash_m155::types_get(a, b).unwrap_or_else(|| {
+            let is = self.m155_has_class_in_chain(test_class);
+            crate::wiiflash_m155::types_set(a, b, is);
+            is
+        })
+    }
+
+    fn m155_has_class_in_chain(self, test_class: Class<'gc>) -> bool {
         let mut my_class = Some(self);
 
         while let Some(class) = my_class {
@@ -1002,6 +1020,11 @@ impl<'gc> Class<'gc> {
         *self.0.vtable.get().expect("VTable not yet initialized!")
     }
 
+    /// WiiFlash Mission 120 (A3): the vtable if it was already built.
+    pub fn wiiflash_vtable_if_set(self) -> Option<VTable<'gc>> {
+        self.0.vtable.get().copied()
+    }
+
     pub fn dollar_removed_name(self, mc: &Mutation<'gc>) -> QName<'gc> {
         let name = self.name();
 
@@ -1019,6 +1042,11 @@ impl<'gc> Class<'gc> {
         } else {
             name
         }
+    }
+
+    /// Mission 130 (census): same class allocation.
+    pub fn ptr_eq_m130(a: Self, b: Self) -> bool {
+        Gc::ptr_eq(a.0, b.0)
     }
 
     pub fn name(self) -> QName<'gc> {
@@ -1131,6 +1159,10 @@ impl<'gc> Class<'gc> {
             || self.is_builtin_void()
     }
 
+    /// WiiFlash Mission 129: no builtin type (Value::is_of_type then goes straight to the object's class chain).
+    pub fn m129_not_builtin(self) -> bool {
+        self.0.builtin_type.get().is_none()
+    }
     pub fn is_builtin_int(self) -> bool {
         matches!(self.0.builtin_type.get(), Some(BuiltinType::Int))
     }
@@ -1139,6 +1171,10 @@ impl<'gc> Class<'gc> {
     }
     pub fn is_builtin_number(self) -> bool {
         matches!(self.0.builtin_type.get(), Some(BuiltinType::Number))
+    }
+    /// WiiFlash Mission 156 (E1)
+    pub fn m156_is_number(self) -> bool {
+        self.is_builtin_number()
     }
     pub fn is_builtin_boolean(self) -> bool {
         matches!(self.0.builtin_type.get(), Some(BuiltinType::Boolean))

@@ -14,6 +14,9 @@ use ruffle_macros::istr;
 use std::cmp::Ordering;
 use std::mem::swap;
 
+use crate::avm2::vector::{m1552_room, m1552_temp};
+use crate::wiiflash_m1552::SegVec;
+
 pub use crate::avm2::object::array_allocator;
 
 pub fn init_custom_prototype<'gc>(
@@ -56,6 +59,9 @@ pub fn set_length<'gc>(
 
     if let Some(mut array) = this.as_array_storage_mut(activation.gc()) {
         let size = args.get_u32(0);
+        if size > 0 {
+            array.m1552_room_for(size as usize - 1, activation)?; // Mission 155.2 (H)
+        }
         array.set_length(size as usize);
     }
 
@@ -78,10 +84,10 @@ pub fn concat<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    let mut base_array = this
-        .as_array_storage()
-        .map(|a| a.clone())
-        .unwrap_or_else(|| ArrayStorage::new(0));
+    let mut base_array = match this.as_array_storage() {
+        Some(a) => a.m1552_clone(activation)?, // Mission 155.2 (H)
+        None => ArrayStorage::new(0),
+    };
 
     for arg in args {
         if let Some(other_array) = arg
@@ -89,8 +95,10 @@ pub fn concat<'gc>(
             .as_ref()
             .and_then(|obj| obj.as_array_storage())
         {
+            base_array.m1552_room(other_array.length(), activation)?;
             base_array.append(&other_array);
         } else {
+            base_array.m1552_room(1, activation)?;
             base_array.push(arg);
         }
     }
@@ -141,6 +149,7 @@ pub fn join<'gc>(
         // The array may be modified by user code while joining, so only
         // borrow it to read the length and each element.
         let length = array.storage().length();
+        crate::wiiflash_m1552::room_for(activation, &[length * size_of::<AvmString<'_>>()])?; // WiiFlash Mission 155.2 (H)
         let mut accum = Vec::with_capacity(length);
 
         for i in 0..length {
@@ -154,6 +163,7 @@ pub fn join<'gc>(
             }
         }
 
+        crate::wiiflash_m1552::room_for_text(activation, &accum, string_separator.len())?; // WiiFlash Mission 155.2 (H)
         return Ok(AvmString::new(
             activation.gc(),
             crate::string::join(&accum, &string_separator),
@@ -330,6 +340,7 @@ pub fn map<'gc>(
         let args = &[item, i.into(), this.into()];
         let new_item = callback.call(activation, receiver, FunctionArgs::from_slice(args))?;
 
+        new_array.m1552_room(1, activation)?;
         new_array.push(new_item);
     }
 
@@ -359,6 +370,7 @@ pub fn filter<'gc>(
             .coerce_to_boolean();
 
         if is_allowed {
+            new_array.m1552_room(1, activation)?;
             new_array.push(item);
         }
     }
@@ -511,6 +523,7 @@ pub fn push<'gc>(
 
     if let Some(mut array) = this.as_array_storage_mut(activation.gc()) {
         for arg in args {
+            array.m1552_room(1, activation)?;
             array.push(arg)
         }
         return Ok(Value::from_usize_lossy(array.length()));
@@ -535,6 +548,9 @@ pub fn reverse<'gc>(
         }
 
         let mut new_array = ArrayStorage::new(0);
+        if matches!(&*array, ArrayStorage::Dense { .. }) {
+            new_array.m1552_room(array.length(), activation)?; // Mission 155.2 (H)
+        }
 
         for i in (0..last_non_hole_index.unwrap_or_else(|| array.length().saturating_sub(1))).rev()
         {
@@ -580,6 +596,7 @@ pub fn unshift<'gc>(
 
     if let Some(mut array) = this.as_array_storage_mut(activation.gc()) {
         for arg in args.iter().rev() {
+            array.m1552_room(1, activation)?;
             array.unshift(arg)
         }
         return Ok(Value::from_usize_lossy(array.length()));
@@ -623,12 +640,10 @@ pub fn slice<'gc>(
                 break;
             }
 
-            new_array.push(resolve_array_hole(
-                activation,
-                this,
-                i,
-                this.as_array_storage().unwrap().get(i),
-            )?);
+            let item = this.as_array_storage().unwrap().get(i);
+            let item = resolve_array_hole(activation, this, i, item)?;
+            new_array.m1552_room(1, activation)?; // Mission 155.2 (H)
+            new_array.push(item);
         }
 
         return Ok(build_array(activation, new_array));
@@ -676,11 +691,12 @@ pub fn splice<'gc>(
         array_object.storage_mut(activation.gc()).set(i, resolved);
     }
 
-    let ret = array_object.storage_mut(activation.gc()).splice(
+    let ret = array_object.storage_mut(activation.gc()).m1552_splice(
         actual_start,
         delete_count as usize,
         args_slice,
-    );
+        activation,
+    )?;
 
     Ok(build_array(activation, ret))
 }
@@ -743,7 +759,7 @@ where
 /// contents of the `values` array will be sorted in a random order.
 fn sort_inner<'a, 'gc, 'ctxt, C>(
     activation: &mut Activation<'a, 'gc>,
-    values: &mut [(usize, Value<'gc>)],
+    values: &mut SegVec<(usize, Value<'gc>)>,
     options: SortOptions,
     mut sort_func: C,
 ) -> Result<bool, Error<'gc>>
@@ -752,7 +768,7 @@ where
 {
     let mut unique_sort_satisfied = true;
 
-    qsort(values, &mut |(_, a), (_, b)| {
+    crate::wiiflash_m1552::sort(values, &mut |(_, a), (_, b)| {
         let unresolved_a = *a;
         let unresolved_b = *b;
 
@@ -790,7 +806,7 @@ where
 /// Original code: https://github.com/adobe/avmplus/blob/master/core/ArrayClass.cpp#L637
 ///
 /// NOTE: this is `pub(super)` so it can be called by `vector::sort`.
-pub(super) fn qsort<T, E>(
+pub(crate) fn qsort<T, E>(
     slice: &mut [T],
     cmp: &mut impl FnMut(&T, &T) -> Result<Ordering, E>,
 ) -> Result<(), E> {
@@ -954,36 +970,39 @@ fn sort_postprocess<'gc>(
     this: Object<'gc>,
     options: SortOptions,
     unique_satisfied: bool,
-    values: Vec<(usize, Value<'gc>)>,
+    mut values: SegVec<(usize, Value<'gc>)>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     if unique_satisfied {
         if options.contains(SortOptions::RETURN_INDEXED_ARRAY) {
-            return Ok(build_array(
-                activation,
-                values
-                    .iter()
-                    .map(|&(i, _)| i)
-                    .map(Value::from_usize_lossy)
-                    .collect(),
-            ));
+            let mut list = Vec::new();
+            m1552_room(activation, &mut list, values.len())?;
+            list.extend(values.iter().map(|(i, _)| Some(Value::from_usize_lossy(i))));
+            return Ok(build_array(activation, ArrayStorage::from_storage(list)));
         } else {
             if let Some(mut old_array) = this.as_array_storage_mut(activation.gc()) {
-                let new_vec = values
-                    .iter()
-                    .map(|(src, v)| {
-                        if let Some(old_value) = old_array.get(*src) {
-                            Some(old_value)
-                        } else if !matches!(v, Value::Undefined) {
-                            Some(*v)
-                        } else {
-                            None
+                // Mission 155.2 (A): resolved inside the temporary (usize::MAX = a hole), then written into the present
+                // store when the length is unchanged; else into a store requested fallibly
+                for i in 0..values.len() {
+                    let (src, v) = values.get(i);
+                    let new = old_array.get(src).or((!matches!(v, Value::Undefined)).then_some(v));
+                    values.set(i, new.map_or((usize::MAX, Value::Undefined), |v| (0, v)));
+                }
+                let out = values.iter().map(|(k, v)| (k != usize::MAX).then_some(v));
+                match &mut *old_array {
+                    ArrayStorage::Dense { storage, occupied_count } if storage.len() == values.len() => {
+                        *occupied_count = 0;
+                        for (d, s) in storage.iter_mut().zip(out) {
+                            *occupied_count += s.is_some() as usize;
+                            *d = s;
                         }
-                    })
-                    .collect();
-
-                let mut new_array = ArrayStorage::from_storage(new_vec);
-
-                swap(&mut *old_array, &mut new_array);
+                    }
+                    _ => {
+                        let mut list = Vec::new();
+                        m1552_room(activation, &mut list, values.len())?;
+                        list.extend(out);
+                        *old_array = ArrayStorage::from_storage(list);
+                    }
+                }
             }
 
             return Ok(this.into());
@@ -1000,23 +1019,38 @@ fn extract_array_values<'gc>(
     activation: &mut Activation<'_, 'gc>,
     value: Value<'gc>,
 ) -> Result<Option<Vec<Value<'gc>>>, Error<'gc>> {
-    let object = value.as_object();
-    let holey_vec = if let Some(object) = object {
-        if let Some(field_array) = object.as_array_storage() {
-            field_array.clone()
-        } else {
-            return Ok(None);
-        }
-    } else {
+    let Some(object) = value.as_object() else {
+        return Ok(None);
+    };
+    let Some(n) = object.as_array_storage().map(|a| a.length()) else {
         return Ok(None);
     };
 
-    let mut unholey_vec = Vec::with_capacity(holey_vec.length());
-    for (i, v) in holey_vec.iter().enumerate() {
-        unholey_vec.push(resolve_array_hole(activation, object.unwrap(), i, v)?);
+    let mut unholey_vec = Vec::new();
+    m1552_room(activation, &mut unholey_vec, n)?;
+    for i in 0..n {
+        let v = object.as_array_storage().and_then(|a| a.get(i));
+        unholey_vec.push(resolve_array_hole(activation, object, i, v)?);
     }
 
     Ok(Some(unholey_vec))
+}
+
+/// Mission 155.2 (A): the (index, value) list `sort` and `sortOn` work on, made directly (before: three whole copies),
+/// in small blocks when one block is refused.
+fn m1552_sort_list<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    object: Object<'gc>,
+) -> Result<Option<SegVec<(usize, Value<'gc>)>>, Error<'gc>> {
+    let Some(n) = object.as_array_storage().map(|a| a.length()) else {
+        return Ok(None);
+    };
+    let mut list = m1552_temp(activation, n)?;
+    for i in 0..n {
+        let v = object.as_array_storage().and_then(|a| a.get(i));
+        list.push((i, resolve_array_hole(activation, object, i, v)?));
+    }
+    Ok(Some(list))
 }
 
 /// Parse the arguments of `Array.sort` and `Vector.sort`.
@@ -1065,13 +1099,7 @@ pub fn sort<'gc>(
 
     let (compare_fnc, options) = parse_sort_args(activation, args)?;
 
-    let mut values = if let Some(values) = extract_array_values(activation, this.into())? {
-        values
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i, *v))
-            .collect::<Vec<(usize, Value<'gc>)>>()
-    } else {
+    let Some(mut values) = m1552_sort_list(activation, this)? else {
         return Ok(0.into());
     };
 
@@ -1205,13 +1233,7 @@ pub fn sort_on<'gc>(
 
     let first_option = options.get(0).copied().unwrap_or_else(SortOptions::empty)
         & (SortOptions::UNIQUE_SORT | SortOptions::RETURN_INDEXED_ARRAY);
-    let mut values = if let Some(values) = extract_array_values(activation, this.into())? {
-        values
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i, *v))
-            .collect::<Vec<(usize, Value<'gc>)>>()
-    } else {
+    let Some(mut values) = m1552_sort_list(activation, this)? else {
         return Ok(0.into());
     };
 

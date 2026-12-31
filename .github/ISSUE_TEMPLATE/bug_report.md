@@ -6,7 +6,7 @@ labels: bug
 ---
 
 **SWFii version**
-<!-- Shown on the game list / meta.xml, e.g. "beta 1.18". -->
+<!-- Shown on the game list / meta.xml, e.g. "beta 1.56". -->
 
 **Game**
 <!-- File name (and folder, for a multi-file game), and where you got it if you can say.
@@ -24,13 +24,12 @@ labels: bug
 <!-- Wii Remote / Nunchuk / Classic / GameCube / USB keyboard; 4:3 or 16:9; 50 or 60 Hz; SD or USB. -->
 
 **Logs**
-<!-- Attach the files that exist on your SD card (drag them into this box):
-     - SD:/wiiflash/restart-log.txt   (after "Return to Game List" or any restart)
-     - SD:/wiiflash/load-log.txt      (which files the game asked for)
-     - SD:/wiiflash/folders-log.txt   (how game folders were sorted)
-     - SD:/wiiflash/export <number>.txt (pause menu > Diagnostics > Record Performance / Measure Gameplay)
+<!-- Easiest: HOME > Diagnostics > Export Diagnostic Bundle (or game list Settings > button 2 > Export Diagnostic
+     Bundle). Attach SD:/SWFii_Diagnostic_Bundle.txt from the SD card (drag it into this box).
+     For a crash you can repeat: first turn on Developer Settings > Diagnostics > "Automatic diagnostics", restart
+     SWFii, repeat it, then make the bundle.
      If an error screen appeared, a photo of the TV helps a lot.
-     If SWFii stopped reacting: wait 10 seconds before switching the Wii off (the restart log is written then). -->
+     If the screen stays black: wait 60 seconds before switching the Wii off. -->
 
 **Real Wii or emulator?**
 <!-- Real Wii / Wii U vWii / Dolphin (which version). -->

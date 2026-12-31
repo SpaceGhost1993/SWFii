@@ -25,9 +25,18 @@ mod object_reference;
 mod parameters;
 mod property;
 mod property_map;
+/// Mission 145 (D): the handler-name test and flag for `DisplayObjectBase::set_name`.
+#[cfg(feature = "wiiflash_handler_filter")]
+pub(crate) use property_map::{may_be_button_handler_name, M145_HANDLER_NAMED};
 mod runtime;
 mod scope;
 mod value;
+/// WiiFlash Mission 143 (A2/A3): predecoded action streams.
+pub mod wiiflash_m143;
+/// WiiFlash Mission 145 (B): native PowerPC execution of hot predecoded streams.
+pub mod wiiflash_m145_native;
+#[cfg(not(target_os = "rvl-ios"))]
+pub mod wiiflash_m146_census; // Mission 146 (B1): PC-only site census
 mod xml;
 
 pub use activation::{Activation, ActivationIdentifier};

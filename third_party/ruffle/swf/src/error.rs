@@ -167,6 +167,10 @@ pub enum AbcParseError {
         opcode: u8,
     },
     UnexpectedEof(UnexpectedEof),
+    /// WiiFlash Mission 149 (E3): a table's exact block was refused (the bytes it needs, not obtainable).
+    OutOfMemory {
+        bytes: usize,
+    },
 }
 
 impl From<AbcParseError> for Error {
@@ -207,6 +211,7 @@ impl fmt::Display for AbcParseError {
             AbcParseError::InvalidTraitKind { kind } => write!(f, "Invalid trait kind {kind:#x}"),
             AbcParseError::IllegalOpcode { opcode } => write!(f, "Illegal opcode {opcode:#x}"),
             AbcParseError::UnexpectedEof(_) => write!(f, "Unexpected end of bytecode"),
+            AbcParseError::OutOfMemory { bytes } => write!(f, "Not enough memory for an ActionScript table ({bytes} bytes)"),
         }
     }
 }

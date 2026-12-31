@@ -1,4 +1,5 @@
 #![no_std]
+#![cfg_attr(target_os = "rvl-ios", feature(asm_experimental_arch))]
 
 #[cfg(feature = "std")]
 extern crate std;
@@ -40,6 +41,8 @@ mod smallvec;
 #[doc(hidden)]
 pub use gc_arena_derive::__unelide_lifetimes;
 
+#[doc(hidden)]
+pub use self::context::{WIIFLASH_AHEAD, WIIFLASH_QUEUE_PARTS};
 #[doc(hidden)]
 pub use self::{arena::__DynRootable, no_drop::__MustNotImplDrop, unsize::__CoercePtrInternal};
 

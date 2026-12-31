@@ -1,0 +1,34 @@
+lyon_tessellation 1.0.15 (crates.io, MIT OR Apache-2.0, author Nicolas Silva <nical@fastmail.com> per Cargo.toml),
+modified for SWFii (WiiFlash Mission 142, E1). The crates.io package contains no licence files; LICENSE-MIT and
+LICENSE-APACHE here are the standard texts for the licence declared in its Cargo.toml (the MIT copyright line names
+the crate's listed author and the lyon contributors).
+
+Changes (all marked "WiiFlash Mission 142 (E1)"):
+- src/event_queue.rs: `EventQueue::wiiflash_refused` flag; `WIIFLASH_FALLIBLE` switch (default true); builder-phase
+  event + edge-data pushes go through `wiiflash_push_pair` (try_reserve; on refusal nothing is pushed, the flag is set
+  and later pushes are skipped); `wiiflash_sweep_headroom` (fallible exact room for sweep-time inserts); the flag is
+  cleared by `reset` and `clear`.
+- src/fill.rs: `tessellate` / `tessellate_with_ids` return an error before the sweep when the queue is incomplete;
+  `FillTessellator::wiiflash_take_refused` tells the caller the error was a refused allocation (retry later).
+Changes of WiiFlash Mission 147 (A3), marked "WiiFlash Mission 147 (A3)":
+- src/chunked.rs (new): `ChunkVec<T>`, the same elements at the same indices in fixed chunks (2,048 elements: 32 KiB
+  of events, 56 KiB of edge data), so the event queue never asks for a block larger than one chunk and growth never
+  copies; `trim` frees every chunk but the first after a tessellation.
+- src/event_queue.rs: the event and edge-data storage is a ChunkVec (all accesses by index or push: the sweep-line
+  algorithm and its results are unchanged); `trim` after a tessellation; byte count for diagnostics.
+- src/fill.rs: byte count of the event queue between tessellations (diagnostics, tests).
+- src/lib.rs: `mod chunked`.
+Change of WiiFlash Mission 152 (B4): src/chunked.rs: chunks of 256 elements (4 KiB of events, 7 KiB of edge data)
+instead of 2,048; same elements at the same indices.
+Changes of WiiFlash Mission 153 (C2):
+- src/scratch.rs (new, replaces src/chunked.rs): a store of 4 KiB slots in 64 KiB pages shared by every work list of a
+  tessellation; at most two empty pages are kept, all of them are given back under memory pressure. `Slots<T>` and
+  `List<T>`: the same elements at the same indices as a Vec, never one growing block; every growth can be refused.
+- src/event_queue.rs, src/monotone.rs, src/fill.rs: the event queue, edge data, monotone and sweep-line lists use it; a
+  refusal ends the tessellation with an error (never an incomplete mesh reported as complete) and nothing is leaked.
+Changes of WiiFlash Mission 154 (src/fill.rs, marked "WiiFlash Mission 154"): the sweep's three loops over the active
+edges decide edges that lie wholly left or right of the point (or of the new edge) from their two ends, without computing
+min and max; the active edges are replaced in place when as many start as end; src/event_queue.rs: the merge keeps the compared events in locals. Same vertices and indices.
+With WIIFLASH_FALLIBLE = false the behaviour is exactly lyon_tessellation 1.0.15. (the chunked storage holds the same elements in the same order.)
+Why: SWFii runs on the Nintendo Wii (24 MiB MEM1 + 64 MiB MEM2); an infallible 65,536-byte event-queue growth ended
+the program (Impossible Quiz Deluxe, Alien Hominid under memory pressure) instead of letting the shape be drawn later.

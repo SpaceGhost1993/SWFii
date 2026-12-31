@@ -79,6 +79,15 @@ struct TranslationUnitData<'gc> {
 
     /// The movie that this TranslationUnit was loaded from.
     movie: SwfMovie<'gc>,
+
+    /// WiiFlash Mission 120 (A2): offset of the ABC data in `movie`'s data when method bodies keep only the place of
+    /// their bytecode (u32::MAX = the AbcFile holds copies).
+    wiiflash_abc_at: u32,
+    /// WiiFlash Mission 149 (A): the block of the movie data holding it (u32::MAX = the body/core, else a segment).
+    wiiflash_abc_block: u32,
+    /// WiiFlash Mission 156 (E1): unpacked parts of a program kept compressed (`swf::wiiflash_pack::abc`).
+    #[collect(require_static)]
+    m156_unpacked: std::cell::RefCell<swf::wiiflash_pack::abc::Cache>,
 }
 
 impl<'gc> TranslationUnit<'gc> {
@@ -89,6 +98,7 @@ impl<'gc> TranslationUnit<'gc> {
         domain: Domain<'gc>,
         name: Option<AvmString<'gc>>,
         movie: SwfMovie<'gc>,
+        wiiflash_abc_at: Option<(u32, u32)>,
         mc: &Mutation<'gc>,
     ) -> Self {
         use std::iter::repeat_n;
@@ -102,7 +112,10 @@ impl<'gc> TranslationUnit<'gc> {
             namespaces: repeat_n(OnceLock::new(), abc.constant_pool.namespaces.len() + 1).collect(),
             multinames: repeat_n(OnceLock::new(), abc.constant_pool.multinames.len() + 1).collect(),
             movie,
+            wiiflash_abc_at: wiiflash_abc_at.map(|a| a.1).unwrap_or(u32::MAX),
+            wiiflash_abc_block: wiiflash_abc_at.map(|a| a.0).unwrap_or(u32::MAX),
             abc: Rc::new(abc),
+            m156_unpacked: Default::default(),
         };
 
         Self(Gc::new(mc, this))
@@ -147,6 +160,12 @@ impl<'gc> TranslationUnit<'gc> {
         self.0.abc.clone()
     }
 
+    /// WiiFlash Mission 156 (E1): the same without a new handle.
+    #[inline]
+    pub fn abc_ref(self) -> &'gc AbcFile {
+        &Gc::as_ref(self.0).abc
+    }
+
     /// Determines whether this `TranslationUnit` and the provided
     /// `TranslationUnit` come from the same `AbcFile`.
     pub fn same_abc(self, other: TranslationUnit<'gc>) -> bool {
@@ -155,6 +174,22 @@ impl<'gc> TranslationUnit<'gc> {
 
     pub fn movie(self) -> SwfMovie<'gc> {
         self.0.movie
+    }
+
+    /// WiiFlash Mission 120 (A2): the bytecode of an ABC method body of this unit. None = no memory to unpack it (M156).
+    pub fn wiiflash_code<'a>(self, body: &'a swf::avm2::types::MethodBody) -> Option<std::borrow::Cow<'a, [u8]>>
+    where
+        'gc: 'a,
+    {
+        if self.0.wiiflash_abc_at == u32::MAX || body.code_len as usize == body.code.len() {
+            return Some((&body.code[..]).into());
+        }
+        let at = self.0.wiiflash_abc_at as usize + body.code_at as usize;
+        let block = self.0.movie.wiiflash_block_data(self.0.wiiflash_abc_block);
+        if let Some(d) = block.get(self.0.wiiflash_abc_at as usize..).filter(|d| swf::wiiflash_pack::abc::is_packed(d)) {
+            return self.0.m156_unpacked.borrow_mut().read(d, body.code_at as usize, body.code_len as usize).map(Into::into);
+        }
+        Some(block.get(at..at + body.code_len as usize).unwrap_or(&[]).into())
     }
 
     pub fn api_version(self, avm2: &Avm2<'gc>) -> ApiVersion {
@@ -666,6 +701,7 @@ impl<'gc> Script<'gc> {
             MethodAssociation::classbound(global_class, Some(object_class), false);
         global_class.bind_methods(activation, script_method_assoc)?;
 
+        global_obj_vtable.share_proto(mc, object_class.proto()); // Mission 156 (E1)
         Ok(ScriptObject::custom_object(
             mc,
             global_class,
@@ -696,6 +732,17 @@ impl<'gc> Script<'gc> {
     /// If the script has not yet been initialized, this will initialize it on
     /// the same stack.
     #[inline]
+    /// WiiFlash Mission 129: the globals when `globals` would not run the initializer (it has started), else None.
+    pub fn m129_globals_ready(self) -> Option<Object<'gc>> {
+        self.0.initialized.get().then_some(self.0.globals)
+    }
+
+    /// WiiFlash Mission 155 (D4): the globals object if the script has run already.
+    #[inline(always)]
+    pub fn m155_ready_globals(self) -> Option<Object<'gc>> {
+        self.0.initialized.get().then_some(self.0.globals)
+    }
+
     pub fn globals(self, context: &mut UpdateContext<'gc>) -> Result<Object<'gc>, Error<'gc>> {
         if !self.0.initialized.get() {
             self.0.initialized.set(true);

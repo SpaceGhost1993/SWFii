@@ -302,6 +302,68 @@ impl<'gc> Object<'gc> {
     }
 
     /// Set a named property on the object.
+    /// WiiFlash Mission 140 (B): `set` of a key this object already holds without a setter, on an object that is not a
+    /// display object, array or `super` and has no watcher: the general path would find no watcher, find the key own
+    /// (no prototype walk), find no setter and write it through `entry` (`set_data`, M112 data-write version rule):
+    /// four lookups of the same key. Here one lookup and the same write. False = nothing done (general path).
+    #[inline]
+    pub(crate) fn wiiflash_m140_set_own(self, name: AvmString<'gc>, value: Value<'gc>, activation: &mut Activation<'_, 'gc>) -> bool {
+        match self.native_no_super() {
+            NativeObject::Super(_) | NativeObject::Array(_) => return false,
+            native if native.as_display_object().is_some() => return false,
+            _ => {}
+        }
+        let case_sensitive = activation.is_case_sensitive();
+        let index = {
+            let read = self.0.borrow();
+            if !read.watchers.wiiflash_m140_is_empty() {
+                return false;
+            }
+            match read.properties.wiiflash_m140_index(name, case_sensitive) {
+                Some(i) if read.properties.wiiflash_m140_at(i).is_some_and(|p| p.setter().is_none()) => i,
+                _ => return false,
+            }
+        };
+        self.0.borrow_mut(activation.gc()).properties.wiiflash_m140_data_mut(index).set_data(value);
+        true
+    }
+
+    /// WiiFlash Mission 146 (B4): `wiiflash_m140_set_own` at a site-hinted index: the key there must be exactly `name`
+    /// (case-sensitive lookups: one entry per name), with every other M140 condition re-checked. False = nothing done.
+    #[inline]
+    pub(crate) fn wiiflash_m146_set_hint(self, name: AvmString<'gc>, value: Value<'gc>, index: usize, activation: &mut Activation<'_, 'gc>) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        {
+            let read = self.0.borrow();
+            match &read.native {
+                NativeObject::Super(_) | NativeObject::Array(_) => return false,
+                native if native.as_display_object().is_some() => return false,
+                _ => {}
+            }
+            if !read.watchers.wiiflash_m140_is_empty()
+                || !read.properties.wiiflash_m146_index_exact(index, name).is_some_and(|p| p.setter().is_none())
+            {
+                return false;
+            }
+        }
+        self.0.borrow_mut(activation.gc()).properties.wiiflash_m140_data_mut(index).set_data(value);
+        true
+    }
+
+    /// WiiFlash Mission 146 (B4): the index `wiiflash_m146_set_hint` could use next time (hint fill).
+    pub(crate) fn wiiflash_m146_set_index(self, name: AvmString<'gc>) -> Option<usize> {
+        let read = self.0.borrow();
+        match &read.native {
+            NativeObject::Super(_) | NativeObject::Array(_) => return None,
+            native if native.as_display_object().is_some() => return None,
+            _ => {}
+        }
+        let i = read.properties.wiiflash_m140_index(name, true)?;
+        read.properties.wiiflash_m140_at(i).is_some_and(|p| p.setter().is_none()).then_some(i)
+    }
+
     pub(super) fn set_local(
         self,
         name: AvmString<'gc>,
@@ -616,6 +678,9 @@ impl<'gc> Object<'gc> {
                 return Some((value, depth));
             }
             unsafe { (*st).c[ic::MISS_STALE] = (*st).c[ic::MISS_STALE].wrapping_add(1) };
+            if slot.epoch != gc {
+                crate::wiiflash_m146::diag(crate::wiiflash_m146::S_OTHER);
+            }
         } else {
             unsafe { (*st).c[ic::MISS_EMPTY] = (*st).c[ic::MISS_EMPTY].wrapping_add(1) };
         }
@@ -670,10 +735,12 @@ impl<'gc> Object<'gc> {
         match slot.kind {
             ic::CHILD | ic::DISPLAY => {
                 if slot.dl != dl {
+                    crate::wiiflash_m146::diag(crate::wiiflash_m146::S_DL);
                     return None;
                 }
                 let read = self.0.borrow();
                 if read.properties.wiiflash_m112_version() != slot.ver[0] {
+                    crate::wiiflash_m146::diag(crate::wiiflash_m146::S_VER);
                     return None;
                 }
                 if slot.kind == ic::CHILD {
@@ -682,9 +749,13 @@ impl<'gc> Object<'gc> {
                     // object alive.
                     let child: Object<'gc> = Object(unsafe { Gc::from_ptr(slot.ptr[1] as *const RefLock<ObjectData<'gc>>) });
                     // Same name text as when the child was found (see `wiiflash_m112_index_named`).
-                    let child_name = child.as_display_object()?.name()?;
+                    let Some(child_name) = child.as_display_object().and_then(|d| d.name()) else {
+                        crate::wiiflash_m146::diag(crate::wiiflash_m146::S_CHILD);
+                        return None;
+                    };
                     let same = if slot.mode & 1 != 0 { child_name.as_wstr() == name.as_wstr() } else { child_name.as_wstr().eq_ignore_case(name.as_wstr()) };
                     if !same {
+                        crate::wiiflash_m146::diag(crate::wiiflash_m146::S_CHILD);
                         return None;
                     }
                     Some(Value::Object(child))
@@ -697,13 +768,16 @@ impl<'gc> Object<'gc> {
             ic::PROTO | ic::ABSENT => {
                 let n = slot.n as usize;
                 if slot.clip && slot.dl != dl {
+                    crate::wiiflash_m146::diag(crate::wiiflash_m146::S_DL);
                     return None;
                 }
                 // ABSENT keeps the free epoch of its fill in `index` (see `wiiflash_m69_get_rec`).
                 if slot.kind == ic::ABSENT && slot.index != unsafe { (*ic::st()).fe } {
+                    crate::wiiflash_m146::diag(crate::wiiflash_m146::S_FE);
                     return None;
                 }
                 if self.0.borrow().properties.wiiflash_m112_version() != slot.ver[0] {
+                    crate::wiiflash_m146::diag(crate::wiiflash_m146::S_VER);
                     return None;
                 }
                 let mut holder = self;
@@ -712,6 +786,7 @@ impl<'gc> Object<'gc> {
                     // value is written, so level l is still referenced and alive.
                     let p: Object<'gc> = Object(unsafe { Gc::from_ptr(slot.ptr[l] as *const RefLock<ObjectData<'gc>>) });
                     if p.0.borrow().properties.wiiflash_m112_version() != slot.ver[l] {
+                        crate::wiiflash_m146::diag(crate::wiiflash_m146::S_PROTO);
                         return None;
                     }
                     holder = p;
@@ -861,6 +936,55 @@ impl<'gc> Object<'gc> {
     #[inline(always)]
     pub(crate) fn wiiflash_m112_raw(self) -> usize {
         Gc::as_ptr(self.0) as usize
+    }
+
+    /// WiiFlash Mission 146 (A): something that steers this object's cached lookups outside its map changed (its clip's
+    /// child list, a child's name): new layout version. False when the object is borrowed (the caller then falls back to
+    /// the global display-list epoch).
+    pub(crate) fn wiiflash_m146_touch(self, mc: &Mutation<'gc>) -> bool {
+        match self.0.try_borrow_mut(mc) {
+            Ok(mut write) => {
+                write.properties.wiiflash_m112_touch();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// WiiFlash Mission 146 (B2): the own-key value at the site hint's index, when every check the uncached lookup
+    /// makes at this level gives that entry (see `crate::wiiflash_m146::SITE`). None = not usable (nothing done).
+    #[inline(always)]
+    /// `STRICT`: any getter refuses (the scope-level own test `wiiflash_m75_own` treats every getter as `Other`).
+    pub(crate) fn wiiflash_m146_hint_get<const STRICT: bool>(self, name: AvmString<'gc>, index: usize, swf_version: u8) -> Option<Value<'gc>> {
+        let read = self.0.borrow();
+        if matches!(read.native, NativeObject::Super(_)) {
+            return None;
+        }
+        let property = read.properties.wiiflash_m146_index_exact(index, name)?;
+        if !property.allow_swf_version(swf_version) || property.getter().is_some_and(|g| STRICT || g.as_function().is_some()) {
+            return None;
+        }
+        Some(property.data())
+    }
+
+    /// WiiFlash Mission 146 (B2): the index at which `name` is an own key whose plain data the lookup would return
+    /// (hint fill; case-sensitive lookups only).
+    pub(crate) fn wiiflash_m146_hint_index<const STRICT: bool>(self, name: AvmString<'gc>, swf_version: u8) -> Option<usize> {
+        let read = self.0.borrow();
+        if matches!(read.native, NativeObject::Super(_)) {
+            return None;
+        }
+        let (i, property) = read.properties.wiiflash_m112_get_name_index(name, true)?;
+        if !property.allow_swf_version(swf_version) || property.getter().is_some_and(|g| STRICT || g.as_function().is_some()) {
+            return None;
+        }
+        Some(i)
+    }
+
+    /// WiiFlash Mission 146 (B1, PC census): the index of `name` as an own key of this object's map.
+    #[cfg(not(target_os = "rvl-ios"))]
+    pub(crate) fn wiiflash_m146_own_index(self, name: AvmString<'gc>, case_sensitive: bool) -> Option<usize> {
+        self.0.borrow().properties.wiiflash_m112_get_name_index(name, case_sensitive).map(|(i, _)| i)
     }
 
     /// WiiFlash Mission 112: this object's property-map layout version.
@@ -1073,14 +1197,8 @@ impl<'gc> Object<'gc> {
         // We can watch built-in properties (like tabEnabled), so property_id
         // might be 0 in that case.
         // TODO How should we handle this situation? Add some tests.
-        let property_id = self
-            .0
-            .borrow()
-            .properties
-            .wiiflash_get_name(name, activation.is_case_sensitive())
-            .map(|p| p.id())
-            .unwrap_or_default();
-
+        // WiiFlash Mission 140 (B): the watcher first; the property id (a second lookup, only the watcher uses it) only
+        // when there is one (before: computed for every set).
         let watcher = self
             .0
             .borrow()
@@ -1089,6 +1207,13 @@ impl<'gc> Object<'gc> {
             .cloned();
 
         if let Some(watcher) = watcher {
+            let property_id = self
+                .0
+                .borrow()
+                .properties
+                .wiiflash_get_name(name, activation.is_case_sensitive())
+                .map(|p| p.id())
+                .unwrap_or_default();
             let old_value = self.get_stored(name, activation)?;
             match watcher.call(activation, property_id, name, old_value, *value, this) {
                 Ok(v) => *value = v,
@@ -1264,10 +1389,15 @@ impl<'gc> Object<'gc> {
                 NativeObject::Super(_) => return true,
                 native => native.as_display_object(),
             };
-            if current.0.borrow().properties.may_have_button_handler() {
-                return true;
+            {
+                let data = current.0.borrow();
+                data.properties.wiiflash_m146_mark(); // Mission 146 (H): changes to this map bump the handler epoch
+                if data.properties.may_have_button_handler() {
+                    return true;
+                }
             }
-            if let Some(container) = dobj.and_then(|o| o.as_container())
+            if crate::avm1::property_map::M145_HANDLER_NAMED.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(container) = dobj.and_then(|o| o.as_container())
                 && container.iter_render_list().any(|child| child.name().is_some_and(|n| may_be_button_handler_name(&n)))
             {
                 return true;

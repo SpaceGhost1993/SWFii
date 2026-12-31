@@ -102,11 +102,26 @@ pub struct MovieLibrary<'gc> {
     avm2_domain: Option<Avm2Domain<'gc>>,
 }
 
+/// WiiFlash Mission 149 (E4): reserve the library table from the segment builder's definition count.
+pub static WIIFLASH_M149_LIBRARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// WiiFlash Mission 149 (E4): library tables reserved at once.
+pub static WIIFLASH_M149_LIBRARY_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 impl<'gc> MovieLibrary<'gc> {
     pub fn new(swf: SwfMovie<'gc>) -> Self {
+        // WiiFlash Mission 149 (E4): a segmented movie knows its character count: the table is reserved once, fallibly,
+        // while the movie starts (before: grown by doubling + rehash during the preload, old and new table at once, up
+        // to 400 KiB on PC in SM63/Bloons). Refused = grown as before.
+        let mut characters = HashMap::new();
+        if let Some(g) = swf.wiiflash_segs()
+            && WIIFLASH_M149_LIBRARY.load(std::sync::atomic::Ordering::Relaxed)
+            && characters.try_reserve(g.defs() as usize).is_ok()
+        {
+            WIIFLASH_M149_LIBRARY_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Self {
             swf,
-            characters: HashMap::new(),
+            characters,
             imported_assets: HashMap::new(),
             export_characters: Avm1PropertyMap::new(),
             jpeg_tables: None,
@@ -431,6 +446,8 @@ pub struct Library<'gc> {
 
     /// WiiFlash Mission 118 (R6): BitmapData made from library images whose pixels may be dropped and decoded again.
     wiiflash_m118_sym: Vec<crate::bitmap::bitmap_data::M118Weak<'gc>>,
+    /// WiiFlash Mission 128 (J): BitmapData of at least M128_MIN_BYTES whose texture may become their only copy.
+    wiiflash_m128_wr: Vec<crate::bitmap::bitmap_data::M118Weak<'gc>>,
 }
 
 impl<'gc> Library<'gc> {
@@ -438,6 +455,20 @@ impl<'gc> Library<'gc> {
     pub fn wiiflash_m118_frame(&mut self, mc: &gc_arena::Mutation<'gc>) {
         if !self.wiiflash_m118_sym.is_empty() {
             crate::bitmap::bitmap_data::m118_evict(mc, &mut self.wiiflash_m118_sym);
+        }
+    }
+
+    /// WiiFlash Mission 128 (J): the per-frame shared-storage pass (see bitmap_data::m128_share).
+    pub fn wiiflash_m128_frame(&mut self, mc: &gc_arena::Mutation<'gc>, renderer: &mut dyn ruffle_render::backend::RenderBackend) {
+        if !self.wiiflash_m128_wr.is_empty() {
+            crate::bitmap::bitmap_data::m128_share(mc, renderer, &mut self.wiiflash_m128_wr);
+        }
+    }
+
+    /// WiiFlash Mission 128 (J): a new BitmapData (kept only if at least M128_MIN_BYTES).
+    pub fn wiiflash_m128_add(&mut self, bmd: crate::bitmap::bitmap_data::BitmapData<'gc>) {
+        if bmd.width() as usize * bmd.height() as usize * 4 >= crate::bitmap::bitmap_data::M128_MIN_BYTES {
+            self.wiiflash_m128_wr.push(bmd.m118_weak());
         }
     }
 
@@ -458,6 +489,7 @@ impl<'gc> Library<'gc> {
             default_font_cache: Default::default(),
             avm2_class_registry: Default::default(),
             wiiflash_m118_sym: Vec::new(),
+            wiiflash_m128_wr: Vec::new(),
         }
     }
 

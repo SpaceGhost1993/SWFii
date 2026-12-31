@@ -1141,6 +1141,10 @@ fn m106_fill_offset(buf: &[u8], w: usize, h: usize, bw: usize, inv: u8, dx: i32,
 
 /// Mission 93: the M61 composite of one glow, pixel by pixel in tile order. MODE: 0 inner knockout or hidden source,
 /// 1 inner composite, 2 outer knockout, 3 outer composite, 4 outer hidden source (the five loops of `m61_glow`).
+/// Mission 146 (I2): per-glow colour tables in the tile-order composite (exact; off = M145 per-pixel expressions).
+/// Wii: sd:/wiiflash/m146-glowlut-off.txt, PC: WIIFLASH_M146_GLOWLUT_OFF.
+pub static M146_GLOW_LUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 fn m93_composite<const MODE: u8>(buf: &mut [u8], w: usize, h: usize, a: &[u8], lut: &[u32; 256], c: [u32; 3]) {
     let [cr, cg, cb] = c;
     let bw = w.div_ceil(4);
@@ -1149,6 +1153,18 @@ fn m93_composite<const MODE: u8>(buf: &mut [u8], w: usize, h: usize, a: &[u8], l
     // composite) also leaves opaque source pixels unchanged (k = 0).
     let m107 = M107_GLOW.load(std::sync::atomic::Ordering::Relaxed) && (MODE == 1 || MODE == 3);
     let zl = lut.iter().take_while(|&&v| v == 0).count() as i32 - 1;
+    // Mission 146 (I2): in modes 2-4 the glow alpha depends on the plane value only, so each channel's c * ga / 255 is
+    // a 256-entry table (the same integer expression, computed once per glow instead of per pixel)
+    let m146 = MODE >= 2 && M146_GLOW_LUT.load(std::sync::atomic::Ordering::Relaxed);
+    let mut cl = [[0u32; 256]; 3];
+    if m146 {
+        for v in 0..256 {
+            let ga = lut[v];
+            cl[0][v] = cr * ga / 255;
+            cl[1][v] = cg * ga / 255;
+            cl[2][v] = cb * ga / 255;
+        }
+    }
     // one tile row at a time, image row by image row: the row's plane values against its 4-pixel slices of the blocks
     for (by, trow) in buf[..h.div_ceil(4) * bw * 64].chunks_exact_mut(bw * 64).enumerate() {
         for py in 0..(h - by * 4).min(4) {
@@ -1181,6 +1197,32 @@ fn m93_composite<const MODE: u8>(buf: &mut [u8], w: usize, h: usize, a: &[u8], l
                             ng = (cg * ga / 255 + pg * k / 255).min(255);
                             nb = (cb * ga / 255 + pb * k / 255).min(255);
                             na = pa;
+                        }
+                        2 if m146 => {
+                            let ga = lut[av as usize];
+                            let k = 255 - pa;
+                            nr = (cl[0][av as usize] * k / 255).min(255);
+                            ng = (cl[1][av as usize] * k / 255).min(255);
+                            nb = (cl[2][av as usize] * k / 255).min(255);
+                            na = (ga * k / 255).min(255);
+                        }
+                        3 if m146 => {
+                            let ga = lut[av as usize];
+                            if ga == 0 || (m107 && pa == 255) {
+                                continue;
+                            }
+                            let k = 255 - pa;
+                            nr = (pr + cl[0][av as usize] * k / 255).min(255);
+                            ng = (pg + cl[1][av as usize] * k / 255).min(255);
+                            nb = (pb + cl[2][av as usize] * k / 255).min(255);
+                            na = (pa + ga * k / 255).min(255);
+                        }
+                        4 if m146 => {
+                            let ga = lut[av as usize];
+                            nr = cl[0][av as usize].min(255);
+                            ng = cl[1][av as usize].min(255);
+                            nb = cl[2][av as usize].min(255);
+                            na = ga.min(255);
                         }
                         2 => {
                             let ga = lut[av as usize];
@@ -1267,6 +1309,8 @@ pub static M97_TILED_BLUR: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// unsupported)) when done (the counts the M92 path reports), None with `buf` untouched when not applicable.
 pub fn m93_filters_tiled(buf: &mut [u8], w: u32, h: u32, filt: &[Filter]) -> Option<(u32, u32)> {
     use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(not(target_os = "rvl-ios"))]
+    m146_repeat_probe(buf, w, h, filt);
     if !M93_TILED.load(Relaxed) || !M61_FILTERS.load(Relaxed) || w == 0 || h == 0 || buf.len() < crate::texels::tiled_size(w, h) {
         return None;
     }
@@ -2341,5 +2385,97 @@ mod m107_glow_tests {
             }
         }
         assert_eq!(cases, 6 * 4 * 7 * 5);
+    }
+}
+
+/// Mission 146 (I1, PC research only, WIIFLASH_M146_FILTER_REPEAT): how often a tile-order filter list gets an input
+/// (pixels + size + filters) it already got among the last 64 lists. Prints one line every 200 lists.
+#[cfg(not(target_os = "rvl-ios"))]
+fn m146_repeat_probe(buf: &[u8], w: u32, h: u32, filt: &[Filter]) {
+    use std::sync::Mutex;
+    static ST: Mutex<(Vec<u64>, u64, u64, u64, u64)> = Mutex::new((Vec::new(), 0, 0, 0, 0));
+    static DIST: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+    static SZ: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    if std::env::var_os("WIIFLASH_M146_FILTER_REPEAT").is_none() {
+        return;
+    }
+    let n = crate::texels::tiled_size(w, h).min(buf.len());
+    let mut hsh: u64 = 0xcbf29ce484222325 ^ ((w as u64) << 32 | h as u64);
+    for c in buf[..n].chunks(8) {
+        let mut v = [0u8; 8];
+        v[..c.len()].copy_from_slice(c);
+        hsh = (hsh ^ u64::from_le_bytes(v)).wrapping_mul(0x100000001b3).rotate_left(29);
+    }
+    for b in format!("{filt:?}").bytes() {
+        hsh = (hsh ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    let mut g = ST.lock().unwrap();
+    g.1 += 1;
+    g.3 += n as u64;
+    if let Some(pos) = g.0.iter().rposition(|&x| x == hsh) {
+        g.2 += 1;
+        g.4 += n as u64;
+        let d = g.0.len() - pos; // 1 = the previous distinct input
+        let mut dd = DIST.lock().unwrap();
+        dd[match d { 1 => 0, 2 => 1, 3..=4 => 2, 5..=16 => 3, _ => 4 }] += 1;
+        let mut sz = SZ.lock().unwrap();
+        sz[match n { 0..=16384 => 0, 16385..=65536 => 1, 65537..=262144 => 2, _ => 3 }] += n as u64;
+        // move to the end (most recent)
+        let v = g.0.remove(pos);
+        g.0.push(v);
+    } else {
+        if g.0.len() >= 64 { g.0.remove(0); }
+        g.0.push(hsh);
+    }
+    if g.1 % 200 == 0 {
+        println!("m146filt lists {} repeats {} bytes {} repeated bytes {} | distance 1/2/3-4/5-16/17-64 {:?} | repeated bytes by size <=16K/64K/256K/more {:?}",
+            g.1, g.2, g.3, g.4, *DIST.lock().unwrap(), *SZ.lock().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod m146_glow_lut_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// Mission 146 (I2): the per-glow colour tables give the same bytes as the per-pixel expressions, every mode, for
+    /// pseudo-random tiles, plane values, strengths, colours and alphas (including 0 and 255).
+    #[test]
+    fn m146_glow_tables_match_per_pixel() {
+        let (w, h) = (13usize, 9usize);
+        let n = crate::texels::tiled_size(w as u32, h as u32);
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..400 {
+            let strength = [0.0f32, 0.5, 1.0, 2.0, 7.3, 255.0][round % 6];
+            let ca = [0u32, 1, 128, 254, 255][round % 5];
+            let col = [rnd() & 255, rnd() & 255, rnd() & 255];
+            let mut lut = [0u32; 256];
+            for (v, e) in lut.iter_mut().enumerate() {
+                *e = ((v as f32 * strength).min(255.0) as u32) * ca / 255;
+            }
+            let a: Vec<u8> = (0..w * h).map(|i| if i % 7 == 0 { [0u8, 255][i % 2] } else { rnd() as u8 }).collect();
+            let src: Vec<u8> = (0..n).map(|i| if i % 11 == 0 { 255 } else if i % 13 == 0 { 0 } else { rnd() as u8 }).collect();
+            for mode in 2..=4u8 {
+                let run = |on: bool| {
+                    M146_GLOW_LUT.store(on, Relaxed);
+                    let mut b = src.clone();
+                    match mode {
+                        2 => m93_composite::<2>(&mut b, w, h, &a, &lut, col),
+                        3 => m93_composite::<3>(&mut b, w, h, &a, &lut, col),
+                        _ => m93_composite::<4>(&mut b, w, h, &a, &lut, col),
+                    }
+                    b
+                };
+                let (x, y) = (run(true), run(false));
+                M146_GLOW_LUT.store(true, Relaxed);
+                assert_eq!(x, y, "mode {mode} round {round}");
+            }
+        }
     }
 }

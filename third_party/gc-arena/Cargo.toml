@@ -33,6 +33,8 @@ resolver = "2"
 [features]
 wiiflash-origins = ["wiiflash-types"]
 wiiflash-types = ["std"]
+# Mission 120 (M1): live GC objects per Rust type in fixed static tables (diagnostic memprof builds only, PC or Wii)
+wiiflash-live-types = []
 default = ["std"]
 std = []
 tracing = ["dep:tracing"]

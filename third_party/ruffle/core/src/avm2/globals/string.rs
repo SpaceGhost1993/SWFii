@@ -107,7 +107,7 @@ pub fn concat<'gc>(
 
     for arg in args {
         let s = arg.coerce_to_string(activation)?;
-        ret = AvmString::concat(activation.gc(), ret, s);
+        ret = crate::wiiflash_m1552::concat(activation, ret, s)?; // WiiFlash Mission 156 (J1)
     }
 
     Ok(ret.into())
@@ -308,6 +308,7 @@ pub fn replace<'gc>(
     let this = this.coerce_to_string(activation)?;
     let pattern = args.get_value(0);
     let replacement = args.get_value(1);
+    crate::wiiflash_m1552::room_for(activation, &[this.len() * 2, this.len() * 2])?; // WiiFlash Mission 156 (J1)
 
     if let Some(regexp) = pattern
         .as_object()
@@ -447,6 +448,8 @@ pub fn split<'gc>(
             // Empty string with empty delimiter should return [""]
             std::iter::once(activation.strings().empty()).collect()
         } else {
+            // WiiFlash Mission 156 (J1): one 16-byte entry per character
+            crate::wiiflash_m1552::room_for(activation, &[this.len().min(limit.get()) * 16])?;
             this.iter()
                 .take(limit.get())
                 .map(|c| activation.strings().make_char(c))

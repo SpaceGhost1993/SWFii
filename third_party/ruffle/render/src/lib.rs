@@ -18,10 +18,12 @@ pub mod shader_source;
 pub mod shape_utils;
 pub mod transform;
 pub mod utils;
+pub mod wiiflash_m142; // WiiFlash Mission 142 (E1): tessellation reservations (switches + counters)
 
 pub mod commands;
 pub mod quality;
 #[cfg(feature = "tessellator")]
 pub mod tessellator;
+pub mod wiiflash_pieces; // Mission 155.2
 
 pub use pixel_bender;

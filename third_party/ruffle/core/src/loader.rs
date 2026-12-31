@@ -1,5 +1,6 @@
 //! Management of async loaders
 
+use crate::backend::audio::SoundHandle;
 use crate::avm1::{Activation, ActivationIdentifier};
 use crate::avm1::{Attribute, Avm1};
 use crate::avm1::{ExecutionReason, NativeObject};
@@ -697,7 +698,15 @@ impl<'gc> MovieLoader<'gc> {
             let request_url = request.url().to_string();
             let resolved_url = player.lock().unwrap().navigator().resolve_url(&request_url);
 
-            let fetch = player.lock().unwrap().fetch(request, FetchReason::LoadSwf);
+            // WiiFlash Mission 148 (B3): a local zlib/uncompressed SWF is decompressed from the file (see
+            // movie_loader_data); the fetch (whole file in memory) is made only otherwise, or for a root replacement.
+            let mut m148_file = wiiflash_m148_child::local_swf(&player, &request);
+            let mut request = Some(request);
+            let mut fetch = if m148_file.is_none() {
+                request.take().map(|r| player.lock().unwrap().fetch(r, FetchReason::LoadSwf))
+            } else {
+                None
+            };
 
             let mut replacing_root_movie = false;
             player.lock().unwrap().update(|uc| -> Result<(), Error> {
@@ -747,8 +756,20 @@ impl<'gc> MovieLoader<'gc> {
                 MovieLoader::movie_loader_start(handle, uc)
             })?;
 
-            let response = wait_for_full_response(fetch).await;
-            let player = player.lock().unwrap();
+            if replacing_root_movie && let Some(r) = request.take() {
+                m148_file = None; // the root replacement keeps the fetched body (unchanged path)
+                fetch = Some(player.lock().unwrap().fetch(r, FetchReason::LoadSwf));
+            }
+            let response = match fetch {
+                Some(f) => wait_for_full_response(f).await,
+                None => {
+                    let (_, _, head, url) = m148_file.clone().expect("Mission 148: a file when there is no fetch");
+                    Ok((head, url, 0, false))
+                }
+            };
+            let m148_path = m148_file.as_ref().map(|f| (f.0.clone(), f.1));
+            let player_arc = player;
+            let player = player_arc.lock().unwrap();
             match response {
                 Ok((body, url, status, redirected)) if replacing_root_movie => {
                     Self::on_success_root_movie(
@@ -756,7 +777,77 @@ impl<'gc> MovieLoader<'gc> {
                     )?;
                 }
                 Ok((body, url, status, redirected)) => {
-                    Self::on_success(player, handle, loader_url, body, url, status, redirected)?;
+                    // WiiFlash Mission 144 (J): a movie whose parse failed only for memory (zlib state or body
+                    // buffer refused: nothing of the load was applied yet) is parsed again after some frames, when the
+                    // per-frame memory pass may have freed caches: exact recovery instead of a load that never
+                    // completes (PC e4m: JFC's character select stayed on its loading bar). Bounded retries.
+                    let mut player = player;
+                    let mut tries = 0u32;
+                    loop {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let before = swf::read::wiiflash_m144_parse_mem_refusals();
+                        let r = Self::on_success(player, handle, loader_url.clone(), &body, url.clone(), status, redirected,
+                            m148_path.as_ref().map(|(p, n)| (p.as_path(), *n)));
+                        let mem = swf::read::wiiflash_m144_parse_mem_refusals() != before;
+                        // WiiFlash Mission 147 (C2): progress-aware recovery (see wiiflash_m147_load): room is made for the
+                        // body's one contiguous block, the parse runs again only once that block can be had, and a load
+                        // that cannot get it ends in a controlled failure the movie is told about (onLoadError /
+                        // IOErrorEvent) instead of a loading bar that waits forever.
+                        if wiiflash_m147_load::on() && wiiflash_m144_retry::ON.load(Relaxed) {
+                            match r {
+                                Err(_) if mem => {
+                                    tries += 1;
+                                    let need = if m148_path.is_some() {
+                                        wiiflash_m148_child::head_need(&body)
+                                    } else {
+                                        wiiflash_m147_load::body_need(&body)
+                                    };
+                                    wiiflash_m147_load::RETRY_PARSES.fetch_add((tries > 1) as u32, Relaxed);
+                                    match wiiflash_m147_load::wait_for_room(need, tries).await {
+                                        Ok(()) => {
+                                            player = player_arc.lock().unwrap();
+                                            continue;
+                                        }
+                                        Err(why) => {
+                                            wiiflash_m147_load::FAILED.fetch_add(1, Relaxed);
+                                            wiiflash_m147_load::note_failure(&url, need, why);
+                                            let mut player = player_arc.lock().unwrap();
+                                            player.update(|uc| {
+                                                MovieLoader::movie_loader_error(handle, uc, "Movie loader error", 0, false, url.clone())
+                                            })?;
+                                            break;
+                                        }
+                                    }
+                                }
+                                r => {
+                                    if r.is_ok() && tries > 0 {
+                                        wiiflash_m147_load::RECOVERED.fetch_add(1, Relaxed);
+                                    }
+                                    r?;
+                                    break;
+                                }
+                            }
+                        }
+                        match r {
+                            Err(_) if mem && tries < wiiflash_m144_retry::MAX_TRIES && wiiflash_m144_retry::ON.load(Relaxed) => {
+                                tries += 1;
+                                wiiflash_m144_retry::RETRIED.fetch_add(1, Relaxed);
+                                for _ in 0..wiiflash_m144_retry::WAIT_FRAMES {
+                                    wiiflash_m144_retry::FrameWait::default().await;
+                                }
+                                player = player_arc.lock().unwrap();
+                            }
+                            r => {
+                                if mem {
+                                    wiiflash_m144_retry::GAVE_UP.fetch_add(1, Relaxed);
+                                } else if tries > 0 {
+                                    wiiflash_m144_retry::RECOVERED.fetch_add(1, Relaxed);
+                                }
+                                r?;
+                                break;
+                            }
+                        }
+                    }
                 }
                 Err(response) => {
                     Self::on_error(player, handle, response)?;
@@ -830,20 +921,22 @@ impl<'gc> MovieLoader<'gc> {
         mut player: MutexGuard<'_, Player>,
         handle: LoaderHandle,
         loader_url: Option<String>,
-        body: Vec<u8>,
+        body: &[u8],
         url: String,
         status: u16,
         redirected: bool,
+        m148_file: Option<(&std::path::Path, usize)>,
     ) -> Result<(), Error> {
         player.mutate_with_update_context(|uc| {
             MovieLoader::movie_loader_data(
                 handle,
                 uc,
-                &body,
+                body,
                 url.to_string(),
                 status,
                 redirected,
                 loader_url,
+                m148_file,
             )
         })?;
         Ok(())
@@ -915,6 +1008,7 @@ impl<'gc> MovieLoader<'gc> {
             0,
             false,
             Some(loader_url),
+            None,
         )
     }
 }
@@ -1376,8 +1470,18 @@ pub fn load_sound_avm1<'gc>(
 ) -> OwnedFuture<(), Error> {
     let player = uc.player_handle();
     let sound_object = ObjectHandle::stash(uc, sound_object);
+    // WiiFlash Mission 119 (S2): a local MP3 file is played from the card instead of fetched whole.
+    let local = wiiflash_m119_local(uc, &request);
 
     Box::pin(async move {
+        if let Some((path, len)) = local {
+            let done = player.lock().unwrap().update(|uc| {
+                wiiflash_m119_avm1(uc, &sound_object, &path, len, load_id)
+            });
+            if let Some(r) = done {
+                return r;
+            }
+        }
         let fetch = player.lock().unwrap().fetch(request, FetchReason::Other);
         let response = wait_for_full_response(fetch).await;
 
@@ -1385,8 +1489,36 @@ pub fn load_sound_avm1<'gc>(
         player
             .lock()
             .unwrap()
-            .update(|uc| load_sound_avm1_data(uc, sound_object, response, load_id))
+            .update(|uc| load_sound_avm1_data(uc, sound_object, Avm1SoundSource::Fetched(response), load_id))
     })
+}
+
+/// WiiFlash Mission 119 (S2): what an AVM1 sound load ends with: fetched bytes, or a sound registered from a file.
+enum Avm1SoundSource {
+    Fetched(Result<(Vec<u8>, String, u16, bool), ErrorResponse>),
+    Streamed(SoundHandle, Vec<u8>),
+}
+
+/// WiiFlash Mission 119 (S2): AVM1 loadSound of a local file, streamed. None = not streamed (fetch it as before).
+fn wiiflash_m119_avm1(
+    uc: &mut UpdateContext<'_>,
+    sound_object: &ObjectHandle,
+    path: &std::path::Path,
+    len: u64,
+    load_id: u32,
+) -> Option<Result<(), Error>> {
+    let obj = sound_object.fetch(uc);
+    let NativeObject::Sound(sound) = obj.native() else { return None };
+    if sound.external().is_none_or(|e| e.load_id() != load_id) {
+        return Some(Ok(())); // loadSound() was called again meanwhile (as load_sound_avm1_data checks)
+    }
+    let handle = wiiflash_m119_register(uc, path, len)?;
+    let head = crate::backend::audio::wiiflash_m119::id3_head(&crate::backend::audio::wiiflash_m119::FileRef {
+        path: path.to_path_buf(),
+        offset: 0,
+        len,
+    });
+    Some(load_sound_avm1_data(uc, sound_object.clone(), Avm1SoundSource::Streamed(handle, head), load_id))
 }
 
 /// Kick off a synchronous AVM1 audio load.
@@ -1400,16 +1532,21 @@ pub fn load_sound_avm1_blocking<'gc>(
 ) -> Result<(), Error> {
     let sound_object = ObjectHandle::stash(uc, sound_object);
 
+    if let Some((path, len)) = wiiflash_m119_local(uc, &request) {
+        if let Some(r) = wiiflash_m119_avm1(uc, &sound_object, &path, len, load_id) {
+            return r;
+        }
+    }
     let fetch = uc.navigator.fetch(request);
     let response = futures::executor::block_on(wait_for_full_response(fetch));
 
-    load_sound_avm1_data(uc, sound_object, response, load_id)
+    load_sound_avm1_data(uc, sound_object, Avm1SoundSource::Fetched(response), load_id)
 }
 
 fn load_sound_avm1_data<'gc>(
     uc: &mut UpdateContext<'gc>,
     sound_object: ObjectHandle,
-    response: Result<(Vec<u8>, String, u16, bool), ErrorResponse>,
+    source: Avm1SoundSource,
     load_id: u32,
 ) -> Result<(), Error> {
     let sound_object = sound_object.fetch(uc);
@@ -1430,22 +1567,33 @@ fn load_sound_avm1_data<'gc>(
         return Ok(());
     }
 
-    let success = response
-        .map_err(|e| e.error)
-        .and_then(|(body, _, _, _)| {
-            let handle = activation.context.audio.register_mp3(&body)?;
-            sound.set_sound(&mut activation, sound_object, Some(handle));
-            sound.set_duration(Some(0));
-            sound.load_id3(&mut activation, sound_object, &body)?;
-            let duration = activation
-                .context
-                .audio
-                .get_sound_duration(handle)
-                .map(|d| d.as_millis().round() as u32);
-            sound.set_duration(duration);
-            Ok(())
-        })
-        .is_ok();
+    let (fetched, streamed) = match source {
+        Avm1SoundSource::Fetched(r) => (Some(r), None),
+        Avm1SoundSource::Streamed(h, head) => (None, Some((h, head))),
+    };
+    let finish = |activation: &mut Activation<'_, 'gc>, handle, id3: &[u8]| -> Result<(), Error> {
+        sound.set_sound(activation, sound_object, Some(handle));
+        sound.set_duration(Some(0));
+        sound.load_id3(activation, sound_object, id3)?;
+        let duration = activation
+            .context
+            .audio
+            .get_sound_duration(handle)
+            .map(|d| d.as_millis().round() as u32);
+        sound.set_duration(duration);
+        Ok(())
+    };
+    let success = match (fetched, streamed) {
+        (Some(response), _) => response
+            .map_err(|e| e.error)
+            .and_then(|(body, _, _, _)| {
+                let handle = activation.context.audio.register_mp3(&body)?;
+                finish(&mut activation, handle, &body)
+            })
+            .is_ok(),
+        (None, Some((handle, head))) => finish(&mut activation, handle, &head).is_ok(),
+        (None, None) => false,
+    };
 
     external.set_is_loading(false);
 
@@ -1475,8 +1623,28 @@ pub fn load_sound_avm2<'gc>(
 ) -> OwnedFuture<(), Error> {
     let player = uc.player_handle();
     let sound = SoundObjectHandle::stash(uc, sound);
+    // WiiFlash Mission 119 (S2): a local MP3 file is played from the card instead of fetched whole.
+    let local = wiiflash_m119_local(uc, &request);
 
     Box::pin(async move {
+        if let Some((path, len)) = local {
+            let done = player.lock().unwrap().update(|uc| {
+                let sound = sound.fetch(uc);
+                if sound.loading_state() == SoundLoadingState::Loaded {
+                    return true;
+                }
+                let Some(handle) = wiiflash_m119_register(uc, &path, len) else { return false };
+                sound.set_sound(uc, handle);
+                let head = crate::backend::audio::wiiflash_m119::id3_head(
+                    &crate::backend::audio::wiiflash_m119::FileRef { path: path.clone(), offset: 0, len },
+                );
+                avm2_sound_loaded_events(uc, sound, len as usize, &head);
+                true
+            });
+            if done {
+                return Ok(());
+            }
+        }
         let fetch = player.lock().unwrap().fetch(request, FetchReason::Other);
         let response = wait_for_full_response(fetch).await;
 
@@ -1541,6 +1709,92 @@ pub fn load_sound_avm2<'gc>(
             Ok(())
         })
     })
+}
+
+/// WiiFlash Mission 148 (B3): child SWFs decompressed straight from their file.
+pub mod wiiflash_m148_child {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    /// The switch (m148-off.txt = off = 1.47: the whole file is fetched, then decompressed).
+    pub static ON: AtomicBool = AtomicBool::new(true);
+    /// Child SWFs decompressed from their file, and their file sizes (KiB): the whole-file blocks not made.
+    pub static FROM_FILE: AtomicU32 = AtomicU32::new(0);
+    pub static FILE_KIB: AtomicU32 = AtomicU32::new(0);
+    /// The local zlib (CWS) or uncompressed (FWS) SWF a movie request names: (path, file length, the 8 header bytes,
+    /// the URL `fetch` would report). None = Mission 148 off, not local, LZMA, not a SWF or unreadable: fetch as before.
+    pub fn local_swf(player: &std::sync::Arc<std::sync::Mutex<crate::Player>>, request: &crate::backend::navigator::Request)
+        -> Option<(std::path::PathBuf, usize, Vec<u8>, String)> {
+        use std::io::Read;
+        if !ON.load(Relaxed) {
+            return None;
+        }
+        let p = player.lock().unwrap();
+        let (path, len) = p.navigator().wiiflash_local_file(request)?;
+        let url = p.navigator().resolve_url(request.url()).ok()?.to_string();
+        drop(p);
+        let mut head = [0u8; 8];
+        std::fs::File::open(&path).ok()?.read_exact(&mut head).ok()?;
+        if !matches!(&head[..3], b"FWS" | b"CWS") {
+            return None;
+        }
+        Some((path, len as usize, head.to_vec(), url))
+    }
+    /// The body block a header-only parse needs (declared length - 8), as `wiiflash_m147_load::body_need`.
+    pub fn head_need(head: &[u8]) -> usize {
+        if head.len() >= 8 {
+            (u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize).saturating_sub(8)
+        } else {
+            0
+        }
+    }
+    pub fn line() -> String {
+        format!("child SWFs from their file {} {} ({} KiB of whole-file copies not made)", if ON.load(Relaxed) { "on" } else { "off" }, FROM_FILE.load(Relaxed), FILE_KIB.load(Relaxed))
+    }
+}
+
+/// WiiFlash Mission 119 (S2): the local file behind a sound request, when streaming is on and the navigator serves it.
+fn wiiflash_m119_local(uc: &UpdateContext<'_>, request: &Request) -> Option<(std::path::PathBuf, u64)> {
+    #[cfg(feature = "audio")]
+    if crate::backend::audio::wiiflash_m119::enabled() {
+        return uc.navigator.wiiflash_local_file(request);
+    }
+    let _ = (uc, request);
+    None
+}
+
+/// WiiFlash Mission 119 (S2): registers a local MP3 file for streaming; None (and a log line) when the backend cannot,
+/// so the caller fetches the whole file as before.
+fn wiiflash_m119_register(uc: &mut UpdateContext<'_>, path: &std::path::Path, len: u64) -> Option<SoundHandle> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match uc.audio.wiiflash_register_mp3_file(path, 0, len) {
+        Some(Ok(h)) => {
+            #[cfg(feature = "audio")]
+            crate::backend::audio::wiiflash_m119::log(format!(
+                "M119 stream {name}: {len} bytes left on the card, {} ms",
+                uc.audio.get_sound_duration(h).map_or(0, |d| d.as_millis().round() as u64)
+            ));
+            Some(h)
+        }
+        Some(Err(e)) => {
+            #[cfg(feature = "audio")]
+            crate::backend::audio::wiiflash_m119::log(format!("M119 stream {name}: not streamed ({e}); whole file"));
+            let _ = (name, e);
+            None
+        }
+        None => None,
+    }
+}
+
+/// The events of a finished AVM2 Sound.load (open, progress, id3, complete), as `load_sound_avm2` sends them.
+fn avm2_sound_loaded_events<'gc>(uc: &mut UpdateContext<'gc>, sound: SoundObject<'gc>, total_len: usize, id3: &[u8]) {
+    let sound_object = Avm2Object::from(sound);
+    let mut activation = Avm2Activation::from_nothing(uc);
+    let open_evt = Avm2EventObject::bare_default_event(activation.context, "open");
+    Avm2::dispatch_event(activation.context, open_evt, sound_object);
+    let progress_evt = Avm2EventObject::progress_event(&mut activation, "progress", total_len, total_len);
+    Avm2::dispatch_event(activation.context, progress_evt, sound_object);
+    sound.read_and_call_id3_event(&mut activation, id3);
+    let complete_evt = Avm2EventObject::bare_default_event(activation.context, "complete");
+    Avm2::dispatch_event(activation.context, complete_evt, sound_object);
 }
 
 /// Buffer video or audio into a NetStream.
@@ -1653,9 +1907,11 @@ impl<'gc> MovieLoader<'gc> {
         status: u16,
         redirected: bool,
         loader_url: Option<String>,
+        m148_file: Option<(&std::path::Path, usize)>,
     ) -> Result<(), Error> {
         let sniffed_type = ContentType::sniff(data);
-        let length = data.len();
+        // WiiFlash Mission 148 (B3): with a file, `data` is only the SWF header; the length is the file's
+        let length = m148_file.map_or(data.len(), |f| f.1);
 
         // Mission 91: a loaded image becomes AVM2 Bitmap/BitmapData objects, even under AVM1.
         if matches!(
@@ -1668,7 +1924,7 @@ impl<'gc> MovieLoader<'gc> {
         if sniffed_type == ContentType::Unknown
             && let Ok(data) = extract_swz(data)
         {
-            return Self::movie_loader_data(handle, uc, &data, url, status, redirected, loader_url);
+            return Self::movie_loader_data(handle, uc, &data, url, status, redirected, loader_url, None);
         }
         let (clip, vm_data) = match uc.load_manager.get_loader(handle) {
             Some(Self {
@@ -1712,17 +1968,40 @@ impl<'gc> MovieLoader<'gc> {
 
         let movie = match sniffed_type {
             ContentType::Swf => {
-                let mut movie = SwfMovieData::from_data(
-                    data,
-                    url.clone(),
-                    loader_url.clone(),
-                    load_bytes_info,
-                )?;
+                let mut movie = match m148_file {
+                    // WiiFlash Mission 148 (B3): decompressed straight from the file (as the root movie since Mission
+                    // 34): the whole compressed file is never in memory beside the body. Same decompressor, same bytes.
+                    Some((path, len)) => match std::fs::File::open(path) {
+                        Ok(f) => {
+                            wiiflash_m148_child::FROM_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            wiiflash_m148_child::FILE_KIB.fetch_add((len >> 10) as u32, std::sync::atomic::Ordering::Relaxed);
+                            SwfMovieData::from_reader(std::io::BufReader::with_capacity(64 << 10, f), len, url.clone(), loader_url.clone())?
+                        }
+                        Err(_) => {
+                            let d = std::fs::read(path).unwrap_or_default();
+                            SwfMovieData::from_data(&d, url.clone(), loader_url.clone(), load_bytes_info)?
+                        }
+                    },
+                    None => SwfMovieData::from_data(
+                        data,
+                        url.clone(),
+                        loader_url.clone(),
+                        load_bytes_info,
+                    )?,
+                };
 
                 if matches!(vm_data, MovieLoaderVMData::Avm1 { .. }) {
                     // If AVM1 loads a SWF, that SWF is always interpreted as
                     // AVM1, regardless of what it declares in its header.
                     movie.set_force_avm1();
+                }
+
+                // WiiFlash Mission 119 (S4/G5): large media of a loaded SWF may go to the SD media cache
+                if let Some(body) = movie.wiiflash_body_mut() {
+                    let sha = swf::wiiflash_spill::child_loaded(body, url.as_str());
+                    movie.wiiflash_set_sha(sha); // Mission 146 (E4)
+                } else if let Some(sha) = movie.wiiflash_seg_body_mut().map(|(core, segs)| swf::wiiflash_spill::child_loaded_seg(core, segs, url.as_str())) {
+                    movie.wiiflash_set_sha(sha); // Mission 149 (A): segmented body
                 }
 
                 movie
@@ -1757,7 +2036,7 @@ impl<'gc> MovieLoader<'gc> {
                 SwfMovieData::fake_with_compressed_len(
                     uc.root_swf.version(),
                     loader_url.clone(),
-                    data.len(),
+                    length,
                 ),
             );
 
@@ -1879,16 +2158,65 @@ impl<'gc> MovieLoader<'gc> {
 
                 // This will construct AVM2-side objects even under AVM1, but it doesn't matter,
                 // since Bitmap and BitmapData never have AVM1-side objects.
-                let bitmap = ruffle_render::utils::decode_define_bits_jpeg(data, None)?;
+                // WiiFlash Mission 148 (A2): a large loaded JPEG keeps its file bytes as the image source (as a library
+                // JPEG, M118/M122/M123): decoded row by row into row bands when its pixels are used, instead of a whole
+                // decoded image plus a whole colour copy (2 x 16.49 MiB for 2880x1501, both single blocks). JPEG only
+                // (opaque, as decode_jpeg without alpha: transparency false); PNG/GIF/JPEG-XR and small images as before.
+                // WiiFlash Mission 149 (B1/B2): a large loaded PNG or GIF too (PNG: rows straight into bands by the
+                // M142 row decoder, interlaced/damaged = one decode at first use; GIF: one decode at first use, its first
+                // frame as decode_gif): instead of the decoded image + its colour copy (two whole blocks) at load time.
+                // Transparency as the whole decode gives it (PNG: the normalized colour type; GIF: always RGBA).
+                let m148_fmt = ruffle_render::utils::determine_jpeg_tag_format(data);
+                let m149_on = crate::bitmap::bitmap_data::WIIFLASH_M149_IMG_SRC.load(std::sync::atomic::Ordering::Relaxed);
+                let m149_transparent = match m148_fmt {
+                    ruffle_render::utils::JpegTagFormat::Png if m149_on => ruffle_render::utils::wiiflash_png_transparent(data),
+                    ruffle_render::utils::JpegTagFormat::Gif if m149_on => Some(true),
+                    _ => None,
+                };
+                let m148_jpeg = crate::bitmap::bitmap_data::m148_on()
+                    && (m148_fmt == ruffle_render::utils::JpegTagFormat::Jpeg || m149_transparent.is_some());
+                let m148_dims = if m148_jpeg { ruffle_render::utils::decode_define_bits_jpeg_dimensions(data).ok() } else { None };
+                let m148_src = match m148_dims {
+                    Some((w, h))
+                        if w as u64 * h as u64 * 4 >= crate::bitmap::bitmap_data::WIIFLASH_M123_WBANDS_MIN as u64
+                            && w as u64 * h as u64 <= 16 << 20 =>
+                    {
+                        let mut v: Vec<u8> = Vec::new();
+                        if v.try_reserve_exact(data.len()).is_ok() {
+                            v.extend_from_slice(data);
+                            Some((w, h, v))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let bitmapdata = if let Some((w, h, v)) = m148_src {
+                    let src = crate::character::CompressedBitmap::Jpeg {
+                        data: crate::character::AssetBytes::Owned(v),
+                        alpha: None,
+                        width: w,
+                        height: h,
+                    };
+                    let mc = activation.gc();
+                    if m149_transparent.is_some() {
+                        crate::bitmap::bitmap_data::WIIFLASH_M149_IMG_SRC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        crate::bitmap::bitmap_data::WIIFLASH_M148_STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    BitmapData::m118_new_from_source(mc, w, h, m149_transparent.unwrap_or(false), src)
+                } else {
+                    let bitmap = ruffle_render::utils::decode_define_bits_jpeg(data, None)?;
 
-                let transparency = bitmap.format().supports_transparency();
-                let bitmapdata = BitmapData::new_with_pixels(
-                    activation.gc(),
-                    bitmap.width(),
-                    bitmap.height(),
-                    transparency,
-                    bitmap.as_colors().map(Color::from).collect(),
-                );
+                    let transparency = bitmap.format().supports_transparency();
+                    BitmapData::new_with_pixels(
+                        activation.gc(),
+                        bitmap.width(),
+                        bitmap.height(),
+                        transparency,
+                        bitmap.as_colors().map(Color::from).collect(),
+                    )
+                };
 
                 let bitmapdata_avm2 =
                     BitmapDataObject::from_bitmap_data(activation.context, bitmapdata);
@@ -2939,4 +3267,150 @@ pub fn upload_file<'gc>(
             Ok(())
         })
     })
+}
+
+/// WiiFlash Mission 147 (C2): recovery of a movie load whose parse was refused memory (physical beta 1.46: Jurassic
+/// Fight Club stayed at ~75 % loading a character: its body, 2.6-4.4 MB, is ONE contiguous block; M144 waited 8 x 30
+/// frames without making room for it and then returned the error without telling the movie, so the game waited forever).
+/// Now: (1) the loader asks for room (`NEED`); the player's safe point releases optional caches and evicts the cheapest
+/// adjacent run of idle reconstructible textures spanning the body (M138 window) and counts a pass; (2) the parse runs
+/// again only when a probe can reserve the body's size at once (progress), at most MAX_PARSES times; (3) after
+/// MAX_PASSES room passes without progress, or MAX_WAIT frames, the load fails under control: `movie_loader_error`
+/// (AVM1 onLoadError, AVM2 IOErrorEvent, loader released) and a SWFii message naming the file and the block size.
+/// Switch: m147-off.txt (= M144 behaviour).
+pub mod wiiflash_m147_load {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+    use std::sync::Mutex;
+    pub static ON: AtomicBool = AtomicBool::new(true);
+    pub fn on() -> bool {
+        ON.load(Relaxed)
+    }
+    pub const MAX_PARSES: u32 = 6;
+    pub const MAX_PASSES: u32 = 4;
+    pub const MAX_WAIT: u32 = 600;
+    /// Frames between two room requests answered (a pass is not repeated every frame).
+    pub const PASS_GAP: u32 = 8;
+    /// Contiguous bytes a pending load needs (largest pending; 0 = none). Set every waiting frame by the loader.
+    pub static NEED: AtomicUsize = AtomicUsize::new(0);
+    /// Room passes run by the player (it sets the pass's freed bytes in LAST_FREED).
+    pub static PASSES: AtomicU32 = AtomicU32::new(0);
+    pub static LAST_FREED: AtomicUsize = AtomicUsize::new(0);
+    /// Counters: parse retries run, loads recovered, controlled failures, probes refused
+    pub static RETRY_PARSES: AtomicU32 = AtomicU32::new(0);
+    pub static RECOVERED: AtomicU32 = AtomicU32::new(0);
+    pub static FAILED: AtomicU32 = AtomicU32::new(0);
+    pub static PROBES_REFUSED: AtomicU32 = AtomicU32::new(0);
+    static FAILURE: Mutex<Option<String>> = Mutex::new(None);
+    /// Bytes of the one block the parse needs: the declared uncompressed length for a compressed SWF, else the data length.
+    pub fn body_need(data: &[u8]) -> usize {
+        if data.len() >= 8 && matches!(&data[..3], b"CWS" | b"ZWS") {
+            (u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize).saturating_sub(8) // the body buffer
+        } else {
+            data.len()
+        }
+    }
+    /// Can `need` contiguous bytes be had right now (the parse's own request, made and given back at once)?
+    pub fn probe(need: usize) -> bool {
+        let mut v: Vec<u8> = Vec::new();
+        let ok = v.try_reserve_exact(need).is_ok();
+        drop(v);
+        if !ok {
+            PROBES_REFUSED.fetch_add(1, Relaxed);
+        }
+        ok
+    }
+    /// Waits until the body's block can be had (Ok) or the bound is reached (Err(reason)).
+    pub async fn wait_for_room(need: usize, parses: u32) -> Result<(), &'static str> {
+        if parses > MAX_PARSES {
+            return Err("still refused after repeated attempts");
+        }
+        let p0 = PASSES.load(Relaxed);
+        let mut frames = 0u32;
+        loop {
+            NEED.fetch_max(need, Relaxed);
+            super::wiiflash_m144_retry::FrameWait::default().await;
+            frames += 1;
+            let passes = PASSES.load(Relaxed).wrapping_sub(p0);
+            if passes > 0 && probe(need) {
+                NEED.store(0, Relaxed);
+                return Ok(());
+            }
+            if passes >= MAX_PASSES || frames >= MAX_WAIT {
+                NEED.store(0, Relaxed);
+                return Err(if passes >= MAX_PASSES { "no room could be made" } else { "timed out waiting for memory" });
+            }
+        }
+    }
+    pub fn note_failure(url: &str, need: usize, why: &str) {
+        let name = url.rsplit(['/', '\\']).next().unwrap_or(url);
+        let t = format!("Not enough memory to load {} ({} KiB in one block: {})", name, need >> 10, why);
+        tracing::error!("WiiFlash M147: {t}");
+        *FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+    }
+    /// WiiFlash Mission 149 (E3): an ActionScript 3 table of `url`'s code could not get its block: a controlled failure
+    /// (counted, logged, the player's on-screen notice), not "invalid bytecode".
+    pub fn note_abc_failure(url: &str, bytes: usize) {
+        FAILED.fetch_add(1, Relaxed);
+        let name = url.rsplit(['/', '\\']).next().unwrap_or(url);
+        let t = format!("Not enough memory to run the ActionScript of {} ({} KiB table in one block)", name, (bytes + 1023) >> 10);
+        tracing::error!("WiiFlash M149: {t}");
+        *FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+    }
+    /// The last controlled failure's message, once (for the player's on-screen notice).
+    pub fn take_failure() -> Option<String> {
+        FAILURE.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    pub fn line() -> String {
+        format!("load recovery {} (parse retries {}, recovered {}, controlled failures {}, room passes {}, probes refused {})",
+            on() as u8, RETRY_PARSES.load(Relaxed), RECOVERED.load(Relaxed), FAILED.load(Relaxed), PASSES.load(Relaxed),
+            PROBES_REFUSED.load(Relaxed))
+    }
+}
+
+/// WiiFlash Mission 144 (J): retries of movie loads whose parse failed only for memory. The executor runs until
+/// stalled, so a retry never wakes itself: it waits for `wake_frame`, called once per frame before the loader futures
+/// run (`Built::run_loads`). m144-loadretry-off.txt = M143 (the load fails).
+pub mod wiiflash_m144_retry {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+    pub static ON: AtomicBool = AtomicBool::new(true);
+    pub const MAX_TRIES: u32 = 8;
+    pub const WAIT_FRAMES: u32 = 30;
+    /// [retries, loads recovered after a retry, loads that still failed]
+    pub static RETRIED: AtomicU32 = AtomicU32::new(0);
+    pub static RECOVERED: AtomicU32 = AtomicU32::new(0);
+    pub static GAVE_UP: AtomicU32 = AtomicU32::new(0);
+    static WAITERS: Mutex<Vec<Waker>> = Mutex::new(Vec::new());
+    /// Wakes every waiting retry (once per frame, before the loader futures run).
+    pub fn wake_frame() {
+        let w = std::mem::take(&mut *WAITERS.lock().unwrap_or_else(|e| e.into_inner()));
+        for k in w {
+            k.wake();
+        }
+    }
+    pub fn line() -> String {
+        format!("movie loads retried after a memory refusal {} (loads recovered {}, still failed {})",
+            RETRIED.load(Relaxed), RECOVERED.load(Relaxed), GAVE_UP.load(Relaxed))
+    }
+    /// Pending until the next `wake_frame` (ready at once if the waiter list itself cannot grow: never spins).
+    #[derive(Default)]
+    pub struct FrameWait {
+        armed: bool,
+    }
+    impl std::future::Future for FrameWait {
+        type Output = ();
+        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.armed {
+                return Poll::Ready(());
+            }
+            self.armed = true;
+            let mut w = WAITERS.lock().unwrap_or_else(|e| e.into_inner());
+            if w.try_reserve(1).is_err() {
+                return Poll::Ready(());
+            }
+            w.push(cx.waker().clone());
+            Poll::Pending
+        }
+    }
 }

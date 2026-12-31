@@ -124,6 +124,7 @@ impl<'gc> ClassObject<'gc> {
         class_object.bind_methods(activation)?;
         class_object.validate_class(activation)?;
         class_object.run_class_initializer(activation)?;
+        class_object.m156_share_proto(activation.gc());
 
         Ok(class_object)
     }
@@ -143,10 +144,13 @@ impl<'gc> ClassObject<'gc> {
         let class_proto = class_object.allocate_prototype(activation.context, superclass_object);
         class_object.link_prototype(activation.context, class_proto);
 
+        // Mission 156 (E1): the type (prototype) and the vtable in one step
         let class_class_proto = activation.avm2().classes().class.prototype();
-        class_object.link_type(activation.gc(), class_class_proto);
-
-        class_object.into_finished_class(activation);
+        let class_vtable = class_object.finished_class_vtable(activation);
+        class_vtable.share_proto(activation.gc(), Some(class_class_proto));
+        class_object
+            .base()
+            .set_vtable_and_proto(activation.gc(), class_vtable, class_class_proto);
 
         class_object
     }
@@ -175,6 +179,8 @@ impl<'gc> ClassObject<'gc> {
         let scope = activation.create_scopechain();
 
         let mc = activation.gc();
+        // Mission 156 (E1): the temporary vtable below belongs to class objects without a prototype
+        c_class.vtable().share_proto(mc, None);
 
         let class_object = ClassObject(Gc::new(
             activation.gc(),
@@ -213,7 +219,9 @@ impl<'gc> ClassObject<'gc> {
         let mc = activation.gc();
         let class = self.inner_class_definition();
 
-        let vtable = VTable::new_with_interface_properties(
+        // WiiFlash Mission 144 (J1): one retry after the renderer's reclaim when memory was refused (this path
+        // cannot return an error: the expect below stays the last resort)
+        let vtable = VTable::m144_new_retry(
             class,
             self.superclass_object(),
             Some(self.instance_scope()),
@@ -244,6 +252,11 @@ impl<'gc> ClassObject<'gc> {
     /// This function is also when class trait validation happens. Verify
     /// errors will be raised at this time.
     pub fn into_finished_class(self, activation: &mut Activation<'_, 'gc>) {
+        let class_vtable = self.finished_class_vtable(activation);
+        self.set_vtable(activation.gc(), class_vtable);
+    }
+
+    fn finished_class_vtable(self, activation: &mut Activation<'_, 'gc>) -> VTable<'gc> {
         let i_class = self.inner_class_definition();
         let c_class = i_class
             .c_class()
@@ -261,9 +274,16 @@ impl<'gc> ClassObject<'gc> {
         );
         // If the vtable weren't valid, creation of the `Class` would have
         // thrown an error.
-        let class_vtable = class_vtable.expect("ClassObject VTable should be valid");
+        class_vtable.expect("ClassObject VTable should be valid")
+    }
 
-        self.set_vtable(activation.gc(), class_vtable);
+    /// WiiFlash Mission 156 (E1): from now on the instances' prototype stands once in their vtable. Only when the class is
+    /// complete: Function, Array, Date and Error get their real prototype from their class initializer, after a first
+    /// plain one; an object made before this call keeps its own prototype in its cold box.
+    pub fn m156_share_proto(self, mc: &Mutation<'gc>) {
+        if let Some(p) = self.0.prototype.get() {
+            self.instance_vtable().share_proto(mc, Some(p));
+        }
     }
 
     /// Link this class to a prototype.
@@ -688,6 +708,7 @@ impl<'gc> ClassObject<'gc> {
         let vector_star_cls = activation.avm2().classes().object_vector;
         let class_object =
             Self::from_class_partial(activation, parameterized_class, Some(vector_star_cls));
+        class_object.m156_share_proto(activation.gc()); // Mission 156 (E1): complete (no initializer runs)
 
         unlock!(
             Gc::write(activation.gc(), self.0),

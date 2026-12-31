@@ -263,14 +263,14 @@ impl Drawing {
                     DrawingPath::Fill(fill) => {
                         paths.push(DrawPath::Fill {
                             style: &fill.style,
-                            commands: fill.commands.to_owned(),
+                            commands: fill.commands.to_owned().into(),
                             winding_rule: fill.rule,
                         });
                     }
                     DrawingPath::Line(line) => {
                         paths.push(DrawPath::Stroke {
                             style: &line.style,
-                            commands: line.commands.to_owned(),
+                            commands: line.commands.to_owned().into(),
                             is_closed: line.is_closed,
                         });
                     }
@@ -280,7 +280,7 @@ impl Drawing {
             if let Some(fill) = &self.current_fill {
                 paths.push(DrawPath::Fill {
                     style: &fill.style,
-                    commands: fill.commands.to_owned(),
+                    commands: fill.commands.to_owned().into(),
                     winding_rule: fill.rule,
                 })
             }
@@ -295,7 +295,7 @@ impl Drawing {
                 };
                 paths.push(DrawPath::Stroke {
                     style: &line.style,
-                    commands,
+                    commands: commands.into(),
                     is_closed,
                 })
             }
@@ -310,7 +310,7 @@ impl Drawing {
                 };
                 paths.push(DrawPath::Stroke {
                     style: &line.style,
-                    commands,
+                    commands: commands.into(),
                     is_closed,
                 })
             }

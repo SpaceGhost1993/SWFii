@@ -25,6 +25,13 @@
 //!   base_url (swfii.txt), then games/x/level1.swf, x/level1.swf, level1.swf - and the first existing file is served.
 //!   ".." in a tail is refused, so a mapping can only reach files inside the main SWF's folder.
 //! - M4 one log line per request: "M117 fetch <requested> -> <file> -> <result> <bytes>" (diag ring + SD load log).
+//!
+//! Mission 133 (S1, switch m133-pageref-off.txt = the rules above exactly): a relative reference WITHOUT a path - empty,
+//! "?query" or "#fragment" only - names the embedding web page in Flash Player (relative URLs of a browser-embedded movie
+//! resolve against the page), never a SWF; SWFii has no host page, so such a load fails with Flash's normal "file not
+//! found" error. Before, RFC 3986 resolution against the movie's own URL turned it into the game SWF itself and a second
+//! copy of the game was loaded (Samurai Jack: holder.loadMovie(_root.trackerPath + "?id=" + time) with the page's
+//! trackerPath FlashVar missing -> "?id=..." -> the whole game again, parked on its title curtain above the HUD).
 use crate::diag;
 use ruffle_core::backend::navigator::{
     ErrorResponse, NavigationMethod, NavigatorBackend, NullExecutor, NullSpawner, OwnedFuture, Request,
@@ -229,6 +236,12 @@ impl SuccessResponse for FileResponse {
     }
 }
 
+/// Mission 133 (S1): a relative reference without a path (empty, "?..." or "#..." only) = the embedding web page.
+pub fn is_page_reference(raw: &str) -> bool {
+    let t = raw.trim();
+    t.is_empty() || t.starts_with('?') || t.starts_with('#')
+}
+
 fn denied(url: &str, why: &str) -> OwnedFuture<Box<dyn SuccessResponse>, ErrorResponse> {
     diag::net(&format!("WiiFlash fetch DENIED {url}: {why}"));
     async_return(Err(create_specific_fetch_error("WiiFlash: not loaded:", url, why)))
@@ -241,6 +254,12 @@ impl NavigatorBackend for SandboxNavigator {
 
     fn fetch(&self, request: Request) -> OwnedFuture<Box<dyn SuccessResponse>, ErrorResponse> {
         let raw = request.url().to_string();
+        if is_page_reference(&raw) && crate::m133::pageref_on() {
+            let m = format!("M133 fetch {raw:?} -> page-relative URL (no host web page) -> not found 0");
+            crate::m117::load_log(&m);
+            diag::net(&m);
+            return async_return(Err(create_specific_fetch_error("File not found:", &raw, "")));
+        }
         let url = match self.resolve_url(&raw) {
             Ok(u) => u,
             Err(e) => return denied(&raw, &format!("invalid URL ({e})")),
@@ -313,6 +332,31 @@ impl NavigatorBackend for SandboxNavigator {
         })
     }
 
+    /// Mission 119 (S2): the file `fetch` would serve (same URL resolution, sandbox, letter-case and folder mapping
+    /// rules, size cap), for a sound streamed in place. Misses return None, so `fetch` runs and logs them as before.
+    fn wiiflash_local_file(&self, request: &Request) -> Option<(PathBuf, u64)> {
+        let raw = request.url().to_string();
+        if is_page_reference(&raw) && crate::m133::pageref_on() {
+            return None; // Mission 133 (S1): fetch reports it
+        }
+        let url = self.resolve_url(&raw).ok()?;
+        let mf = crate::m117::multifile();
+        let path = match self.sandbox_path(&url) {
+            Ok(p) if mf => self.find_any_case(&p).unwrap_or(p),
+            Ok(p) => p,
+            Err(_) if mf => self.tail_candidates(&url).iter().find_map(|c| self.find_any_case(c))?,
+            Err(_) => return None,
+        };
+        let m = std::fs::metadata(&path).ok()?;
+        if !m.is_file() || m.len() > MAX_FETCH_BYTES {
+            return None;
+        }
+        let line = format!("M117 fetch {raw} -> {} -> streamed {}", self.shown_path(&path), m.len());
+        crate::m117::load_log(&line);
+        diag::net(&line);
+        Some((path, m.len()))
+    }
+
     fn resolve_url(&self, url: &str) -> Result<Url, ParseError> {
         match Url::parse(url) {
             Err(ParseError::RelativeUrlWithoutBase) => self.base.join(url),
@@ -344,6 +388,17 @@ impl NavigatorBackend for SandboxNavigator {
 
 #[cfg(test)]
 mod tests {
+    /// Mission 133 (S1): path-less relative references name the host web page (fixture: Samurai Jack's tracker load).
+    #[test]
+    fn m133_page_references() {
+        for r in ["", " ", "?id=1765330000000", "#top", "?", "  ?x=1"] {
+            assert!(super::is_page_reference(r), "{r:?}");
+        }
+        for r in ["game.swf", "./game.swf?x=1", "levels/l1.swf#a", "/sd/wiiflash/games/a.swf", "http://x/?id=1", "file:///sd/x.swf"] {
+            assert!(!super::is_page_reference(r), "{r:?}");
+        }
+    }
+
     use super::*;
 
     #[test]

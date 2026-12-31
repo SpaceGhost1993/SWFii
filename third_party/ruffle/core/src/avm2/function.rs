@@ -2,7 +2,7 @@ use crate::avm2::Multiname;
 use crate::avm2::activation::Activation;
 use crate::avm2::error::{Error, make_error_1001, make_error_1023};
 use crate::avm2::method::{Method, MethodKind, ParamConfig};
-use crate::avm2::object::{ClassObject, FunctionObject};
+use crate::avm2::object::{ClassObject, FunctionObject, Object};
 use crate::avm2::scope::ScopeChain;
 use crate::avm2::traits::TraitKind;
 use crate::avm2::value::Value;
@@ -11,6 +11,35 @@ use gc_arena::{Collect, Gc};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
+
+/// WiiFlash Mission 156 (E1): the bound receiver: nearly always an object; another value is kept in its own block.
+#[derive(Clone, Collect)]
+#[collect(no_drop)]
+enum Receiver<'gc> {
+    None,
+    Object(Object<'gc>),
+    Other(Box<Value<'gc>>),
+}
+
+impl<'gc> Receiver<'gc> {
+    fn new(v: Option<Value<'gc>>) -> Self {
+        match v {
+            None => Receiver::None,
+            Some(Value::Object(o)) => Receiver::Object(o),
+            Some(v) => Receiver::Other(Box::new(v)),
+        }
+    }
+    #[inline]
+    fn get(&self) -> Option<Value<'gc>> {
+        match self {
+            Receiver::None => None,
+            Receiver::Object(o) => Some(Value::Object(*o)),
+            Receiver::Other(v) => Some(**v),
+        }
+    }
+}
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<BoundMethod<'static>>() == 24);
 
 /// Represents a bound method.
 #[derive(Clone, Collect)]
@@ -28,7 +57,8 @@ pub struct BoundMethod<'gc> {
     /// `Some` value indicates a bound executable.
     ///
     /// This should never be `Value::Null` or `Value::Undefined`.
-    bound_receiver: Option<Value<'gc>>,
+    /// WiiFlash Mission 156 (E1): 8 bytes on the Wii instead of 16.
+    bound_receiver: Receiver<'gc>,
 
     /// The superclass of the bound class for this method.
     ///
@@ -48,7 +78,7 @@ impl<'gc> BoundMethod<'gc> {
         Self {
             method,
             scope,
-            bound_receiver: receiver,
+            bound_receiver: Receiver::new(receiver),
             bound_superclass: superclass,
         }
     }
@@ -60,7 +90,7 @@ impl<'gc> BoundMethod<'gc> {
         activation: &mut Activation<'_, 'gc>,
         callee: Option<FunctionObject<'gc>>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        let receiver = if let Some(receiver) = self.bound_receiver {
+        let receiver = if let Some(receiver) = self.bound_receiver.get() {
             receiver
         } else if matches!(unbound_receiver, Value::Null | Value::Undefined) {
             self.scope
@@ -250,7 +280,13 @@ pub fn exec<'gc>(
     let caller_dxns = activation.default_xml_namespace();
 
     let ret = match method.method_kind() {
-        MethodKind::Native { native_method, .. } => {
+        MethodKind::Native { native_method, m155_lean, .. } => {
+            // WiiFlash Mission 155 (D1): small natives without an activation of their own (m155_native.rs)
+            if *m155_lean
+                && let Some(value) = crate::avm2::m155_native::call(method, *native_method, receiver, &user_arguments, activation)
+            {
+                return Ok(value);
+            }
             let declared_arg_count = method.signature().len();
 
             // We must initialize the stack frame here so the lifetime works out
@@ -278,6 +314,7 @@ pub fn exec<'gc>(
 
             // Retrieve the arguments from the Activation's stack frame.
             let args_vec: Vec<_>;
+            let mut m130_buf = [Value::Undefined; 8];
             let args = if method.is_variadic() {
                 let signature = method.resolved_param_config();
 
@@ -286,9 +323,14 @@ pub fn exec<'gc>(
                 // just put them all on the AVM stack because ActionScript can
                 // use `Function.apply` to call a method with a massive number
                 // of arguments, which would overflow the AVM stack.
-                args_vec = activation.collect_all_arguments(signature, user_arguments);
-
-                FunctionArgs::from_slice(&args_vec)
+                // WiiFlash Mission 130 (D6): up to 8 arguments in a stack buffer
+                match activation.m130_collect_into(signature, user_arguments, &mut m130_buf) {
+                    Some(s) => FunctionArgs::from_slice(s),
+                    None => {
+                        args_vec = activation.collect_all_arguments(signature, user_arguments);
+                        FunctionArgs::from_slice(&args_vec)
+                    }
+                }
             } else {
                 // Non-variadic methods have exactly the number of declared
                 // arguments as arguments, so we can just take a slice into the
@@ -310,6 +352,10 @@ pub fn exec<'gc>(
 
             activation.context.avm2.push_call(mc, method);
 
+            // Mission 127 (B2, PC diagnostics only, WIIFLASH_M90_METHODS): native methods get their own rows, so their
+            // time is no longer hidden in the calling method's exclusive time.
+            #[cfg(not(target_os = "rvl-ios"))]
+            let _m90 = crate::wiiflash_profile::m90_methods::enter(method.wiiflash_key() | 2, || format!("[native] {}", method.wiiflash_label()));
             let result = native_method(&mut activation, receiver, args);
 
             activation.cleanup();
@@ -317,6 +363,44 @@ pub fn exec<'gc>(
             result
         }
         MethodKind::Bytecode { .. } => {
+            // WiiFlash Mission 131 (F1a): lean call from the method's plan (see crate::wiiflash_m129::M131_CALL)
+            let plan = method.m131_plan();
+            if plan != 0 && crate::wiiflash_m129::m131_call() && user_arguments.len() == ((plan >> 22) & 0x3f) as usize {
+                // WiiFlash Mission 155 (D4): a small method without an activation
+                if method.m155_small()
+                    && crate::wiiflash_m155::small_calls()
+                    && let Some(r) = crate::avm2::m155_lean::run(method, plan, scope, receiver, bound_superclass, &user_arguments, activation)
+                {
+                    return r;
+                }
+                crate::wiiflash_m129::m131_count(0);
+                let frame_size = (plan & 0xfff) as usize;
+                let num_locals = ((plan >> 12) & 0x3ff) as usize;
+                let init = if crate::wiiflash_m129::frameinit() { num_locals } else { frame_size };
+                let stack = activation.context.avm2.stack;
+                let stack_frame = stack.get_frame_init(frame_size, init);
+                let mut activation = Activation::from_nothing(activation.context);
+                if let Err(e) = activation.m131_init_fast(
+                    method,
+                    scope,
+                    receiver,
+                    user_arguments,
+                    stack_frame,
+                    bound_superclass,
+                    caller_dxns,
+                    num_locals,
+                    plan & (1 << 28) != 0,
+                ) {
+                    activation.cleanup();
+                    return Err(e);
+                }
+                activation.context.avm2.push_call(mc, method);
+                let result = activation.run_actions(method);
+                activation.cleanup();
+                activation.context.avm2.pop_call(mc);
+                return result;
+            }
+            crate::wiiflash_m129::m131_count(1);
             if method.body().is_none() {
                 return Err(make_error_1001(activation, method));
             }
@@ -342,6 +426,9 @@ pub fn exec<'gc>(
                 // we still need to call cleanup to dispose of the stack frame
                 activation.cleanup();
                 return Err(e);
+            }
+            if plan == 0 {
+                method.m131_make_plan();
             }
 
             #[cfg(feature = "tracy_avm")]
@@ -378,7 +465,7 @@ impl fmt::Debug for BoundMethod<'_> {
         fmt.debug_struct("BoundMethod")
             .field("method", &self.method)
             .field("scope", &self.scope)
-            .field("receiver", &self.bound_receiver)
+            .field("receiver", &self.bound_receiver.get())
             .finish()
     }
 }

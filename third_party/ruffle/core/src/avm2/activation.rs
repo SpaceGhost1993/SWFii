@@ -288,6 +288,33 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         all_arguments
     }
 
+    /// WiiFlash Mission 130 (D6): argument `i` as `collect_all_arguments` would place it (`i < max(signature, args)`).
+    #[inline]
+    fn m130_argument_at(&self, signature_len: usize, user_arguments: &FunctionArgs<'_, 'gc>, i: usize) -> Value<'gc> {
+        if i < signature_len {
+            self.stack.peek(signature_len - i - 1)
+        } else {
+            user_arguments.get_at(i)
+        }
+    }
+
+    /// WiiFlash Mission 130 (D6): `collect_all_arguments` into `buf` when they fit (None: they do not).
+    pub fn m130_collect_into<'b>(
+        &self,
+        signature: &[ResolvedParamConfig<'gc>],
+        user_arguments: FunctionArgs<'_, 'gc>,
+        buf: &'b mut [Value<'gc>],
+    ) -> Option<&'b [Value<'gc>]> {
+        let n = signature.len().max(user_arguments.len());
+        if n > buf.len() {
+            return None;
+        }
+        for (i, slot) in buf[..n].iter_mut().enumerate() {
+            *slot = self.m130_argument_at(signature.len(), &user_arguments, i);
+        }
+        Some(&buf[..n])
+    }
+
     /// Create an `arguments` or `rest` object for a given method. This function
     /// expects the rest of the arguments to already be on the AVM stack.
     #[inline(never)]
@@ -298,20 +325,16 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         user_arguments: FunctionArgs<'_, 'gc>,
         callee: Option<FunctionObject<'gc>>,
     ) -> ArrayObject<'gc> {
-        let all_arguments = self.collect_all_arguments(signature, user_arguments);
-
+        // WiiFlash Mission 130 (D6): filled directly (was: all arguments collected into a Vec, then copied)
+        let sl = signature.len();
         let args_array = if method.method().flags.contains(AbcMethodFlags::NEED_REST) {
-            if let Some(rest_args) = all_arguments.get(signature.len()..) {
-                ArrayStorage::from_args(rest_args)
-            } else {
-                ArrayStorage::new(0)
-            }
+            ArrayStorage::from_iter((sl..user_arguments.len().max(sl)).map(|i| self.m130_argument_at(sl, &user_arguments, i)))
         } else if method
             .method()
             .flags
             .contains(AbcMethodFlags::NEED_ARGUMENTS)
         {
-            ArrayStorage::from_args(&all_arguments[..user_arguments.len()])
+            ArrayStorage::from_iter((0..user_arguments.len()).map(|i| self.m130_argument_at(sl, &user_arguments, i)))
         } else {
             unreachable!();
         };
@@ -358,7 +381,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let num_locals = body.num_locals as usize;
 
         if let Some(bound_class) = method.bound_class() {
-            assert!(this.is_of_type(bound_class));
+            // WiiFlash Mission 129 (C4): the receiver's own class is the bound class in most calls (then is_of_type
+            // is true: has_class_in_chain starts with the class itself); otherwise the full check as before
+            let same = matches!(this, Value::Object(o) if o.instance_class() == bound_class) && bound_class.m129_not_builtin();
+            assert!(same || this.is_of_type(bound_class));
         }
 
         self.num_locals = num_locals;
@@ -403,6 +429,61 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             self.default_xml_namespace = caller_dxns;
         }
 
+        Ok(())
+    }
+
+    /// WiiFlash Mission 131 (F1a): `init_from_method` for a method with a call plan (`Method::m131_plan`: signature
+    /// resolved, code verified, not variadic, no dxns) called with exactly its declared number of arguments. The same
+    /// frame contents and fields as `init_from_method`; arguments of exactly the parameter's type are not coerced
+    /// (`coerce_to_type` would return them unchanged), others take `coerce_to_type`.
+    #[expect(clippy::too_many_arguments)]
+    #[inline]
+    pub fn m131_init_fast(
+        &mut self,
+        method: Method<'gc>,
+        outer: ScopeChain<'gc>,
+        this: Value<'gc>,
+        user_arguments: FunctionArgs<'_, 'gc>,
+        stack_frame: StackFrame<'a, 'gc>,
+        bound_superclass_object: Option<ClassObject<'gc>>,
+        caller_dxns: Option<AvmString<'gc>>,
+        num_locals: usize,
+        is_interpreter: bool,
+    ) -> Result<(), Error<'gc>> {
+        if let Some(bound_class) = method.bound_class() {
+            let same = matches!(this, Value::Object(o) if o.instance_class() == bound_class) && bound_class.m129_not_builtin();
+            assert!(same || this.is_of_type(bound_class));
+        }
+        self.num_locals = num_locals;
+        self.outer = outer;
+        self.caller_domain = Some(outer.domain());
+        self.caller_movie = Some(method.owner_movie());
+        self.bound_superclass_object = bound_superclass_object;
+        self.stack = stack_frame;
+        self.scope_depth = self.context.avm2.scope_stack.len();
+        self.is_interpreter = is_interpreter;
+
+        self.push_stack(this);
+        let signature = method.resolved_param_config();
+        for (i, param_config) in signature.iter().enumerate() {
+            let arg = user_arguments.get_at(i);
+            let coerced_arg = match param_config.param_type {
+                None => arg,
+                Some(class) => {
+                    let exact = match arg {
+                        Value::Integer(_) => class.is_builtin_int(),
+                        Value::Number(_) => class.is_builtin_number(),
+                        Value::Bool(_) => class.is_builtin_boolean(),
+                        Value::Object(o) => class.m129_not_builtin() && o.instance_class() == class,
+                        _ => false,
+                    };
+                    if exact { arg } else { arg.coerce_to_type(self, class)? }
+                }
+            };
+            self.push_stack(coerced_arg);
+        }
+        self.reset_stack();
+        self.default_xml_namespace = caller_dxns;
         Ok(())
     }
 
@@ -629,6 +710,38 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     pub fn run_actions(&mut self, method: Method<'gc>) -> Result<Value<'gc>, Error<'gc>> {
+        self.run_actions_at(method, 0, true)
+    }
+
+    /// WiiFlash Mission 155 (D4): sets up a call that m155_lean.rs started: `values` = locals, then operands.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn m155_init_resumed(
+        &mut self,
+        method: Method<'gc>,
+        outer: ScopeChain<'gc>,
+        values: &[Value<'gc>],
+        stack_frame: StackFrame<'a, 'gc>,
+        bound_superclass_object: Option<ClassObject<'gc>>,
+        caller_dxns: Option<AvmString<'gc>>,
+        num_locals: usize,
+        is_interpreter: bool,
+    ) {
+        self.num_locals = num_locals;
+        self.outer = outer;
+        self.caller_domain = Some(outer.domain());
+        self.caller_movie = Some(method.owner_movie());
+        self.bound_superclass_object = bound_superclass_object;
+        self.stack = stack_frame;
+        self.scope_depth = self.context.avm2.scope_stack.len();
+        self.is_interpreter = is_interpreter;
+        self.default_xml_namespace = caller_dxns;
+        for v in values {
+            self.push_stack(*v);
+        }
+    }
+
+    /// `ip`: the first operation (not 0 = m155_lean.rs did the ones before it); `start` = count the method's start.
+    pub(super) fn run_actions_at(&mut self, method: Method<'gc>, mut ip: usize, start: bool) -> Result<Value<'gc>, Error<'gc>> {
         let _cpu_profile = crate::wiiflash_profile::scope(crate::wiiflash_profile::AVM2);
         #[cfg(not(target_os = "rvl-ios"))] // Mission 90: PC diagnostics only
         let _m90 = crate::wiiflash_profile::m90_methods::enter(method.wiiflash_key(), || method.wiiflash_label());
@@ -637,14 +750,80 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let verified_info = method.get_verified_info();
         let opcodes = verified_info.parsed_code.as_slice();
 
-        self.timeout_check()?;
+        if start {
+            self.timeout_check()?;
+        }
 
-        let mut ip = 0;
+        #[cfg(not(target_os = "rvl-ios"))] // Mission 125 (E1): PC op histogram (WIIFLASH_M125_OPS)
+        let mut m125 = crate::wiiflash_profile::m125_ops::on().then(|| (u64::MAX, M125OpsDone(method.wiiflash_key(), 0, Some(method))));
+        // WiiFlash Mission 128 (F1/F3): stack-cached fast run (wiiflash_m128.rs; also the entry of the opt-in JIT, which
+        // finds hot loops at its backward branches); off with the PC op histogram, which
+        // counts every op in the loop below.
+        #[cfg(not(target_os = "rvl-ios"))]
+        let m128_fast = (crate::wiiflash_m128::stackcache() || crate::avm2::wiiflash_m128_jit::on()) && m125.is_none();
+        #[cfg(target_os = "rvl-ios")]
+        let m128_fast = crate::wiiflash_m128::stackcache() || crate::avm2::wiiflash_m128_jit::on();
+        let m128_tab = if m128_fast { m128_table() } else { None };
+
+        // WiiFlash Mission 155 (E2): jumps back until this call asks for (or runs) a compiled loop
+        // (Mission 156 (G1): 1 = the first jump back asks whether this method's loops are short but often started)
+        let mut m155_wait: u32 = if crate::avm2::wiiflash_m128_jit::loops() { if crate::avm2::wiiflash_m128_jit::short_on() { 1 } else { 8 } } else { u32::MAX };
+        let mut m156_first = m155_wait == 1;
+        // A taken branch (`ip` = the op after the branch)
+        macro_rules! jump {
+            ($to:expr) => {{
+                let from = ip - 1;
+                ip = $to;
+                if ip <= from {
+                    m155_wait -= 1;
+                    if m155_wait == 0 && std::mem::replace(&mut m156_first, false) && !crate::avm2::wiiflash_m128_jit::short_hot::<0>(opcodes.as_ptr() as usize) {
+                        m155_wait = 7;
+                    }
+                    if m155_wait == 0 {
+                        m155_wait = match self.m155_loop(opcodes, ip, from) {
+                            None => 16,
+                            Some((nip, err)) => {
+                                ip = nip;
+                                if let Some(error) = err {
+                                    ip = self.handle_err(method, ip, error)?;
+                                }
+                                1
+                            }
+                        };
+                    }
+                }
+            }};
+        }
 
         loop {
+            if let Some(t) = m128_tab {
+                if t[m128_tag(&opcodes[ip])] != 0 {
+                    let (nip, err) = self.m128_fast_run(opcodes, ip, t);
+                    ip = nip;
+                    // Mission 129 (C2): an op a JIT region ran through the generic helper failed; `ip` is just past
+                    // it, as after the interpreter's own dispatch of that op
+                    if let Some(error) = err {
+                        ip = self.handle_err(method, ip, error)?;
+                        continue;
+                    }
+                }
+            }
+            // WiiFlash Mission 155 (D9): the verifier only accepts code whose branches stay inside the method and that does
+            // not run off its end; checked again on the PC only
+            #[cfg(target_os = "rvl-ios")]
+            // SAFETY: see above
+            let op = unsafe { opcodes.get_unchecked(ip) };
+            #[cfg(not(target_os = "rvl-ios"))]
             let op = &opcodes[ip];
             ip += 1;
             avm_debug!(self.avm2(), "Opcode: {op:?}");
+            #[cfg(not(target_os = "rvl-ios"))]
+            if let Some((prev, done)) = m125.as_mut() {
+                let k = crate::wiiflash_profile::m125_ops::kind(op);
+                crate::wiiflash_profile::m125_ops::op(*prev, k, || { let d = format!("{op:?}"); d.split(|c: char| c == ' ' || c == '{' || c == '(').next().unwrap_or("").to_string() });
+                *prev = k;
+                done.1 += 1;
+            }
 
             let result = match op {
                 Op::PushDouble { value } => self.op_push_double(*value),
@@ -825,7 +1004,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::Jump { offset } => {
                     self.timeout_check()?;
 
-                    ip = *offset;
+                    jump!(*offset);
 
                     continue;
                 }
@@ -833,7 +1012,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     self.timeout_check()?;
 
                     if self.check_if_true() {
-                        ip = *offset;
+                        jump!(*offset);
                     }
 
                     continue;
@@ -842,7 +1021,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     self.timeout_check()?;
 
                     if !self.check_if_true() {
-                        ip = *offset;
+                        jump!(*offset);
                     }
 
                     continue;
@@ -851,16 +1030,299 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     self.timeout_check()?;
 
                     let _ = self.pop_stack();
-                    ip = *offset;
+                    jump!(*offset);
 
                     continue;
                 }
                 Op::LookupSwitch(lookup_switch) => {
                     self.timeout_check()?;
 
-                    ip = self.lookup_switch(lookup_switch);
+                    let to = self.lookup_switch(lookup_switch);
+                    jump!(to);
 
                     continue;
+                }
+
+                // WiiFlash Mission 125 (E2): fused ops (optimizer/wiiflash_m125_fuse.rs). `ip` is moved past an op of
+                // the sequence only once that op has completed, so an error is reported at the op that threw.
+                Op::M155ScopeSlot { index, slot } => {
+                    let v = self.scope_frame()[*index as usize].values();
+                    self.push_stack(v);
+                    ip += 1;
+                    self.op_get_slot(*slot as usize)
+                }
+                // WiiFlash Mission 155 (D10)
+                Op::M155DupIf { jump_if, pop_next, pop_taken, offset } => {
+                    ip += 1;
+                    self.timeout_check()?;
+                    if self.stack.peek(0).coerce_to_boolean() == *jump_if {
+                        if *pop_taken {
+                            let _ = self.pop_stack();
+                        }
+                        jump!(*offset);
+                    } else if *pop_next {
+                        let _ = self.pop_stack();
+                        ip += 1;
+                    }
+                    continue;
+                }
+                Op::M155HasNextIf { jump_if, object, index, offset } => {
+                    match self.op_has_next_2(*object as u32, *index as u32) {
+                        Ok(()) => {
+                            ip += 1;
+                            self.timeout_check()?;
+                            if self.check_if_true() == *jump_if {
+                                jump!(*offset);
+                            }
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::M155NextValue { object, index, class } => {
+                    let (o, i) = (self.local_register(*object as u32), self.local_register(*index as u32));
+                    ip += 2;
+                    let next = match (o, i) {
+                        // (as op_next_value and DictionaryObject::get_enumerant_value)
+                        (Value::Object(crate::avm2::object::Object::DictionaryObject(d)), Value::Integer(n)) if n > 0 => {
+                            let v = *d.base().values().value_at(n as usize).unwrap_or(&Value::Undefined);
+                            self.push_stack(v);
+                            Ok(())
+                        }
+                        _ => {
+                            self.push_stack(o);
+                            self.push_stack(i);
+                            self.op_next_value()
+                        }
+                    };
+                    match next {
+                        Ok(()) => {
+                            ip += 1;
+                            self.op_coerce(*class)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                // WiiFlash Mission 155.1 (E3); without the short way only the first half is done, the next op is still there
+                Op::M1551LocalGetter { local, index } => {
+                    let v = self.local_register(*local as u32);
+                    match crate::avm2::m155_native::field(v, *index as usize) {
+                        Some(v) => {
+                            self.push_stack(v);
+                            ip += 1;
+                        }
+                        None => self.push_stack(v),
+                    }
+                    continue;
+                }
+                Op::M1551VecGet { multiname } => {
+                    if let Some(Op::Coerce { class }) = opcodes.get(ip)
+                        && let Some(v) = crate::avm2::m155_native::element(self.stack.peek(1), self.stack.peek(0), *class)
+                    {
+                        let _ = self.pop_stack();
+                        self.stack.stack_top().set(v);
+                        ip += 1;
+                        continue;
+                    }
+                    self.op_get_property_fast(*multiname)
+                }
+                Op::M1551NotIf { jump_if, offset } => {
+                    ip += 3;
+                    self.timeout_check()?;
+                    if self.check_if_true() == *jump_if {
+                        jump!(*offset);
+                    }
+                    continue;
+                }
+                Op::M155LocalLocalSlot { a, b, slot } => {
+                    let v = self.local_register(*a as u32);
+                    self.push_stack(v);
+                    let v = self.local_register(*b as u32);
+                    self.push_stack(v);
+                    ip += 2;
+                    self.op_get_slot(*slot as usize)
+                }
+                Op::M155GlobalSlot { is_type, slot, script } => match self.op_get_script_globals(*script) {
+                    Ok(()) => {
+                        ip += 1;
+                        match self.op_get_slot(*slot as usize) {
+                            Ok(()) if *is_type => {
+                                ip += 1;
+                                self.op_is_type_late()
+                            }
+                            r => r,
+                        }
+                    }
+                    Err(e) => Err(e),
+                },
+                Op::M125LocalSlot { local, slot } => {
+                    // Mission 127 (B4): the push itself, not `let _ = self.op_get_local(..)`: the discarded Ok(()) was
+                    // stored and dropped through an out-of-line drop_glue call on every fused op (Wii profile: ~6%).
+                    let v = self.local_register(*local);
+                    self.push_stack(v);
+                    ip += 1;
+                    self.op_get_slot(*slot as usize)
+                }
+                Op::M125LocalLocal { a, b } => {
+                    let v = self.local_register(*a); // Mission 127 (B4): see M125LocalSlot
+                    self.push_stack(v);
+                    ip += 1;
+                    self.op_get_local(*b)
+                }
+                Op::M125SetLocalGetLocal { set, get } => {
+                    let v = self.pop_stack(); // Mission 127 (B4): see M125LocalSlot
+                    self.set_local_register(*set, v);
+                    ip += 1;
+                    self.op_get_local(*get)
+                }
+                Op::M125SlotSlot { a, b } => match self.op_get_slot(*a as usize) {
+                    Ok(()) => {
+                        ip += 1;
+                        self.op_get_slot(*b as usize)
+                    }
+                    Err(e) => Err(e),
+                },
+                Op::M125IfLocalTrue { local, offset } => {
+                    ip += 2;
+                    self.timeout_check()?;
+                    if self.local_register(*local).coerce_to_boolean() {
+                        jump!(*offset);
+                    }
+                    continue;
+                }
+                Op::M125IfLocalFalse { local, offset } => {
+                    ip += 2;
+                    self.timeout_check()?;
+                    if !self.local_register(*local).coerce_to_boolean() {
+                        jump!(*offset);
+                    }
+                    continue;
+                }
+                Op::M125IfPopTrue { offset } => {
+                    ip += 1;
+                    self.timeout_check()?;
+                    if self.check_if_true() {
+                        jump!(*offset);
+                    }
+                    continue;
+                }
+                Op::M125IfPopFalse { offset } => {
+                    ip += 1;
+                    self.timeout_check()?;
+                    if !self.check_if_true() {
+                        jump!(*offset);
+                    }
+                    continue;
+                }
+                // WiiFlash Mission 155 (D3)
+                Op::M155IfLocal { jump_if, local, offset } => {
+                    ip += 1;
+                    self.timeout_check()?;
+                    if self.local_register(*local).coerce_to_boolean() == *jump_if {
+                        jump!(*offset);
+                    }
+                    continue;
+                }
+                Op::M155IfSlot { jump_if, local, slot, offset } => {
+                    let v = self.local_register(*local as u32);
+                    self.push_stack(v);
+                    ip += 1;
+                    match self.op_get_slot(*slot as usize) {
+                        Ok(()) => {
+                            ip += 1;
+                            self.timeout_check()?;
+                            if self.check_if_true() == *jump_if {
+                                jump!(*offset);
+                            }
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                // WiiFlash Mission 127 (B4): compare-and-branch fusion. The comparison is the original op's own code
+                // (same coercions, same user calls such as valueOf, same errors at the comparison's position); then
+                // `ip` moves past it and the original branch runs (timeout check, pop, coerce_to_boolean, jump).
+                Op::M127CmpIf { cmp, jump_if, offset } => {
+                    // Mission 127 (B4b): two numbers (Integer/Number) are compared here, with the result the original
+                    // op computes for them (IEEE comparisons; NaN -> false); then the original branch runs on it.
+                    if let Some(t) = self.m127_num_cmp(*cmp) {
+                        let _ = self.pop_stack();
+                        let _ = self.pop_stack();
+                        self.push_stack(t);
+                        ip += 1;
+                        self.timeout_check()?;
+                        if self.check_if_true() == *jump_if {
+                            jump!(*offset);
+                        }
+                        continue;
+                    }
+                    // Mission 155 (D13): objects, null, strings, booleans
+                    if *cmp == 0
+                        && let Some(t) = self.stack.peek(1).m155_simple_eq(self.stack.peek(0))
+                    {
+                        let _ = self.pop_stack();
+                        let _ = self.pop_stack();
+                        ip += 1;
+                        self.timeout_check()?;
+                        if t == *jump_if {
+                            jump!(*offset);
+                        }
+                        continue;
+                    }
+                    let r = match *cmp {
+                        0 => self.op_equals(),
+                        1 => self.op_strict_equals(),
+                        2 => self.op_less_than(),
+                        3 => self.op_less_equals(),
+                        4 => self.op_greater_than(),
+                        _ => self.op_greater_equals(),
+                    };
+                    match r {
+                        Ok(()) => {
+                            ip += 1;
+                            self.timeout_check()?;
+                            if self.check_if_true() == *jump_if {
+                                jump!(*offset);
+                            }
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::M127NullIf { jump_if, offset } => {
+                    // Mission 127 (B4b): `x == null` for a primitive is decided here (null/undefined: true; number,
+                    // bool, string: false, as abstract_eq gives); an object (XML, XMLList, ...) takes abstract_eq.
+                    let quick = match self.stack.peek(0) {
+                        Value::Null | Value::Undefined => Some(true),
+                        Value::Integer(_) | Value::Number(_) | Value::Bool(_) | Value::String(_) => Some(false),
+                        // Mission 128 (G): abstract_eq(Object, Null) is false unless the object is XML/XMLList.
+                        Value::Object(o) if crate::wiiflash_m128::nullobj()
+                            && o.as_xml_object().is_none() && o.as_xml_list_object().is_none() => Some(false),
+                        _ => None,
+                    };
+                    if let Some(t) = quick {
+                        let _ = self.pop_stack();
+                        self.push_stack(t);
+                        ip += 2;
+                        self.timeout_check()?;
+                        if self.check_if_true() == *jump_if {
+                            jump!(*offset);
+                        }
+                        continue;
+                    }
+                    self.push_stack(Value::Null); // Mission 127 (B4): see M125LocalSlot
+                    ip += 1;
+                    match self.op_equals() {
+                        Ok(()) => {
+                            ip += 1;
+                            self.timeout_check()?;
+                            if self.check_if_true() == *jump_if {
+                                jump!(*offset);
+                            }
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
 
                 // Return ops
@@ -880,6 +1342,630 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 ip = self.handle_err(method, ip, error)?;
             }
         }
+    }
+
+    /// WiiFlash Mission 155 (E2): a jump back to `ip` was taken at `from`: runs the compiled loop if there is one (or
+    /// counts and compiles it). Some = where to go on, and an op's error (`ip` = after that op, as in `run_actions_at`).
+    #[inline(never)]
+    fn m155_loop(&mut self, opcodes: &[Op<'gc>], ip: usize, from: usize) -> Option<(usize, Option<Error<'gc>>)> {
+        use crate::avm2::wiiflash_m128_jit as jitm;
+        let mc = self.gc();
+        let data = self.stack.m128_data();
+        let sp = self.stack.len();
+        let ctr: *mut u32 = &mut *self.context.actions_since_timeout_check;
+        // SAFETY: the timeout counter of this player context (valid for the whole call)
+        let mut tc = unsafe { *ctr };
+        let mut err: Option<Error<'gc>> = None;
+        let mut octx = jitm::OpCtx {
+            act: self as *mut Self as *mut (),
+            ops: opcodes.as_ptr() as *const (),
+            nops: opcodes.len(),
+            tc: std::ptr::null_mut(),
+            err: &mut err as *mut Option<Error<'gc>> as *mut (),
+            exit: (0, 0),
+            tramp: m129_tramp,
+            lean: false,
+        };
+        let cx: *mut jitm::OpCtx = &mut octx;
+        let ran = jitm::backedge(opcodes, ip, from, sp, data, &mut tc, mc, cx);
+        jitm::short_ran::<0>(opcodes.as_ptr() as usize, ran.is_some());
+        let (nip, nsp) = ran?;
+        // a generic exit continues where OpCtx::exit says (see m128_fast_run)
+        // SAFETY: octx and err live in this frame; the region that wrote them has returned
+        let (nip, nsp) = if nip == u32::MAX as usize { unsafe { (*cx).exit } } else { (nip, nsp) };
+        unsafe { *ctr = tc };
+        self.stack.set_stack_pointer(nsp);
+        Some((nip, err))
+    }
+
+    /// WiiFlash Mission 129 (C2): executes ONE op exactly as `run_actions` dispatches it (the same `op_*` call; this
+    /// match is generated from run_actions' own arms, minus NewCatch, which needs the method; branches, returns and the
+    /// fused ops are not here). None = not such an op (nothing done). Used by the JIT's generic op helper so a compiled
+    /// region can run an op it does not translate without leaving the region.
+    #[inline(never)]
+    pub(crate) fn m129_exec_op(&mut self, op: &Op<'gc>) -> Option<Result<(), Error<'gc>>> {
+        Some(match op {
+                Op::PushDouble { value } => self.op_push_double(*value),
+                Op::PushFalse => self.op_push_false(),
+                Op::PushInt { value } => self.op_push_int(*value),
+                Op::PushNamespace { namespace } => self.op_push_namespace(*namespace),
+                Op::PushNull => self.op_push_null(),
+                Op::PushString { string } => self.op_push_string(*string),
+                Op::PushTrue => self.op_push_true(),
+                Op::PushUint { value } => self.op_push_uint(*value),
+                Op::PushUndefined => self.op_push_undefined(),
+                Op::Pop => self.op_pop(),
+                Op::Dup => self.op_dup(),
+                Op::GetLocal { index } => self.op_get_local(*index),
+                Op::SetLocal { index } => self.op_set_local(*index),
+                Op::StoreLocal { index } => self.op_store_local(*index),
+                Op::Kill { index } => self.op_kill(*index),
+                Op::Call { num_args } => self.op_call(*num_args),
+                Op::CallMethod {
+                    index,
+                    num_args,
+                    push_return_value,
+                } => self.op_call_method(*index, *num_args, *push_return_value),
+                Op::CallNative {
+                    method,
+                    num_args,
+                    push_return_value,
+                } => self.op_call_native(*method, *num_args, *push_return_value),
+                Op::CallProperty {
+                    multiname,
+                    num_args,
+                } => self.op_call_property(*multiname, *num_args),
+                Op::CallPropLex {
+                    multiname,
+                    num_args,
+                } => self.op_call_prop_lex(*multiname, *num_args),
+                Op::CallPropVoid {
+                    multiname,
+                    num_args,
+                } => self.op_call_prop_void(*multiname, *num_args),
+                Op::CallStatic { method, num_args } => self.op_call_static(*method, *num_args),
+                Op::CallSuper {
+                    multiname,
+                    num_args,
+                } => self.op_call_super(*multiname, *num_args),
+                Op::GetPropertyStatic { multiname } => self.op_get_property_static(*multiname),
+                Op::GetPropertyFast { multiname } => self.op_get_property_fast(*multiname),
+                Op::GetPropertySlow { multiname } => self.op_get_property_slow(*multiname),
+                Op::SetPropertyStatic { multiname } => self.op_set_property_static(*multiname),
+                Op::SetPropertyFast { multiname } => self.op_set_property_fast(*multiname),
+                Op::SetPropertySlow { multiname } => self.op_set_property_slow(*multiname),
+                Op::InitProperty { multiname } => self.op_init_property(*multiname),
+                Op::DeleteProperty { multiname } => self.op_delete_property(*multiname),
+                Op::GetSuper { multiname } => self.op_get_super(*multiname),
+                Op::SetSuper { multiname } => self.op_set_super(*multiname),
+                Op::In => self.op_in(),
+                Op::PushScope { .. } => self.op_push_scope(),
+                Op::PushWith => self.op_push_with(),
+                Op::PopScope => self.op_pop_scope(),
+                Op::GetOuterScope { index } => self.op_get_outer_scope(*index),
+                Op::GetScopeObject { index } => self.op_get_scope_object(*index),
+                // (its GetSlot follows it unchanged)
+                Op::M155ScopeSlot { index, .. } => self.op_get_scope_object(*index as usize),
+                Op::M155HasNextIf { object, index, .. } => self.op_has_next_2(*object as u32, *index as u32),
+                Op::M155GlobalSlot { script, .. } => self.op_get_script_globals(*script),
+                Op::FindDef { multiname } => self.op_find_def(*multiname),
+                Op::FindProperty { multiname } => self.op_find_property(*multiname),
+                Op::FindPropStrict { multiname } => self.op_find_prop_strict(*multiname),
+                Op::GetScriptGlobals { script } => self.op_get_script_globals(*script),
+                Op::GetDescendants { multiname } => self.op_get_descendants(*multiname),
+                Op::GetSlot { index } => self.op_get_slot(*index),
+                Op::SetSlot { index } => self.op_set_slot(*index),
+                Op::SetSlotCoerceI { index } => self.op_set_slot_coerce_i(*index),
+                Op::SetSlotNoCoerce { index } => self.op_set_slot_no_coerce(*index),
+                Op::SetGlobalSlot { index } => self.op_set_global_slot(*index),
+                Op::Construct { num_args } => self.op_construct(*num_args),
+                Op::ConstructProp {
+                    multiname,
+                    num_args,
+                } => self.op_construct_prop(*multiname, *num_args),
+                Op::ConstructSlot { index, num_args } => self.op_construct_slot(*index, *num_args),
+                Op::ConstructSuper { num_args } => self.op_construct_super(*num_args),
+                Op::NewActivation { activation_class } => self.op_new_activation(*activation_class),
+                Op::NewObject { num_args } => self.op_new_object(*num_args),
+                Op::NewFunction { method } => self.op_new_function(*method),
+                Op::NewClass { class } => self.op_new_class(*class),
+                Op::ApplyType { num_types } => self.op_apply_type(*num_types),
+                Op::NewArray { num_args } => self.op_new_array(*num_args),
+                Op::CoerceA => Ok(()),
+                Op::CoerceB => self.op_coerce_b(),
+                Op::CoerceD => self.op_coerce_d(),
+                Op::CoerceDSwapPop => self.op_coerce_d_swap_pop(),
+                Op::CoerceI => self.op_coerce_i(),
+                Op::CoerceISwapPop => self.op_coerce_i_swap_pop(),
+                Op::CoerceO => self.op_coerce_o(),
+                Op::CoerceS => self.op_coerce_s(),
+                Op::CoerceU => self.op_coerce_u(),
+                Op::CoerceUSwapPop => self.op_coerce_u_swap_pop(),
+                Op::ConvertO => self.op_convert_o(),
+                Op::ConvertS => self.op_convert_s(),
+                Op::Add { .. } => self.op_add(),
+                Op::AddI => self.op_add_i(),
+                Op::BitAnd => self.op_bitand(),
+                Op::BitNot => self.op_bitnot(),
+                Op::BitOr => self.op_bitor(),
+                Op::BitXor => self.op_bitxor(),
+                Op::DecLocal { index } => self.op_declocal(*index),
+                Op::DecLocalI { index } => self.op_declocal_i(*index),
+                Op::Decrement => self.op_decrement(),
+                Op::DecrementI => self.op_decrement_i(),
+                Op::Divide => self.op_divide(),
+                Op::IncLocal { index } => self.op_inclocal(*index),
+                Op::IncLocalI { index } => self.op_inclocal_i(*index),
+                Op::Increment => self.op_increment(),
+                Op::IncrementI => self.op_increment_i(),
+                Op::LShift => self.op_lshift(),
+                Op::Modulo => self.op_modulo(),
+                Op::Multiply => self.op_multiply(),
+                Op::MultiplyI => self.op_multiply_i(),
+                Op::Negate => self.op_negate(),
+                Op::NegateI => self.op_negate_i(),
+                Op::RShift => self.op_rshift(),
+                Op::Subtract { .. } => self.op_subtract(),
+                Op::SubtractI => self.op_subtract_i(),
+                Op::Swap => self.op_swap(),
+                Op::URShift => self.op_urshift(),
+                Op::StrictEquals => self.op_strict_equals(),
+                Op::Equals => self.op_equals(),
+                Op::GreaterEquals => self.op_greater_equals(),
+                Op::GreaterThan => self.op_greater_than(),
+                Op::LessEquals => self.op_less_equals(),
+                Op::LessThan => self.op_less_than(),
+                Op::Nop => Ok(()),
+                Op::Not => self.op_not(),
+                Op::HasNext => self.op_has_next(),
+                Op::HasNext2 {
+                    object_register,
+                    index_register,
+                } => self.op_has_next_2(*object_register, *index_register),
+                Op::NextName => self.op_next_name(),
+                Op::NextValue => self.op_next_value(),
+                Op::IsType { class } => self.op_is_type(*class),
+                Op::IsTypeLate => self.op_is_type_late(),
+                Op::AsType { class } => self.op_as_type(*class),
+                Op::AsTypeLate => self.op_as_type_late(),
+                Op::InstanceOf => self.op_instance_of(),
+                Op::Debug {
+                    is_local_register,
+                    register_name,
+                    register,
+                } => self.op_debug(*is_local_register, *register_name, *register),
+                Op::DebugFile { file_name } => self.op_debug_file(*file_name),
+                Op::DebugLine { line_num } => self.op_debug_line(*line_num),
+                Op::Bkpt => self.op_bkpt(),
+                Op::BkptLine { line_num } => self.op_bkpt_line(*line_num),
+                Op::Timestamp => self.op_timestamp(),
+                Op::TypeOf => self.op_type_of(),
+                Op::Dxns { string } => self.op_dxns(*string),
+                Op::DxnsLate => self.op_dxns_late(),
+                Op::EscXAttr => self.op_esc_xattr(),
+                Op::EscXElem => self.op_esc_elem(),
+                Op::Coerce { class } => self.op_coerce(*class),
+                Op::CoerceSwapPop { class } => self.op_coerce_swap_pop(*class),
+                Op::CheckFilter => self.op_check_filter(),
+                Op::Si8 => self.op_si8(),
+                Op::Si16 => self.op_si16(),
+                Op::Si32 => self.op_si32(),
+                Op::Sf32 => self.op_sf32(),
+                Op::Sf64 => self.op_sf64(),
+                Op::Li8 => self.op_li8(),
+                Op::Li16 => self.op_li16(),
+                Op::Li32 => self.op_li32(),
+                Op::Lf32 => self.op_lf32(),
+                Op::Lf64 => self.op_lf64(),
+                Op::Sxi1 => self.op_sxi1(),
+                Op::Sxi8 => self.op_sxi8(),
+                Op::Sxi16 => self.op_sxi16(),
+                Op::Throw => self.op_throw(),
+            _ => return None,
+        })
+    }
+
+    /// WiiFlash Mission 128 (F1/F3): stack-cached fast run. Executes consecutive simple ops from `ip` with the
+    /// operand-stack pointer (`sp`) and the timeout counter (`tc`) in locals, and returns the ip of the first op it did
+    /// not execute, with both written back. It executes an op only when it can do exactly what that op's arm in
+    /// `run_actions` does: no user code, no allocation, no error is possible on the values it accepts. Otherwise it
+    /// stops BEFORE the op (nothing of the op done) and the original arm runs it, so results, errors and the ip an error
+    /// is reported at are unchanged. A branch whose timeout check would reach the 10000-action boundary is also left to
+    /// the original arm (which resets the counter, runs the escape point and checks the time). Fused ops advance `ip` as
+    /// their original arms do (past every op of the sequence they completed).
+    #[inline(always)]
+    fn m128_fast_run(&mut self, opcodes: &[Op<'gc>], mut ip: usize, tab: &[u8; 256]) -> (usize, Option<Error<'gc>>) {
+        use crate::avm2::wiiflash_m128_jit as jitm;
+        let mc = self.gc();
+        let data = self.stack.m128_data();
+        let mut sp = self.stack.len();
+        // Mission 129: a raw pointer (a region's generic op calls reach the same counter through the Activation)
+        let ctr: *mut u32 = &mut *self.context.actions_since_timeout_check;
+        // SAFETY: the timeout counter of this player context (valid for the whole call)
+        let mut tc = unsafe { *ctr };
+        let jit = jitm::on();
+        // Mission 129 (C2): what a region's generic op calls need; `err` receives an op's error
+        let mut err: Option<Error<'gc>> = None;
+        let mut octx = jitm::OpCtx {
+            act: self as *mut Self as *mut (),
+            ops: opcodes.as_ptr() as *const (),
+            nops: opcodes.len(),
+            tc: std::ptr::null_mut(),
+            err: &mut err as *mut Option<Error<'gc>> as *mut (),
+            exit: (0, 0),
+            tramp: m129_tramp,
+            lean: false,
+        };
+        let cx: *mut jitm::OpCtx = &mut octx;
+        // `gen!(r)`: a region result; the generic exit (u32::MAX) continues where OpCtx::exit says, and an op error
+        // ends the fast run (the caller hands it to handle_err)
+        macro_rules! genx {
+            ($nip:expr, $nsp:expr) => {
+                if $nip == u32::MAX as usize {
+                    // SAFETY: octx lives in this frame; the region that wrote it has returned
+                    let (eip, esp) = unsafe { (*cx).exit };
+                    ip = eip;
+                    sp = esp;
+                    if err.is_some() {
+                        // SAFETY: as at the normal end below
+                        unsafe { *ctr = tc };
+                        self.stack.set_stack_pointer(sp);
+                        return (ip, err.take());
+                    }
+                } else {
+                    ip = $nip;
+                    sp = $nsp;
+                }
+            };
+        }
+        if jit {
+            // Mission 128 (E): a region of this loop may continue right after the op the last region exited at
+            let mut t2 = tc;
+            if let Some((nip, nsp)) = jitm::resume(opcodes, ip, sp, data, &mut t2, mc, cx) {
+                tc = t2;
+                genx!(nip, nsp);
+            }
+            tc = t2;
+            // Mission 129 (C1): a region for the whole method at its entry
+            if ip == 0 && jitm::M129_METHODS.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut t2 = tc;
+                if let Some((nip, nsp)) = jitm::method_entry(opcodes, sp, data, &mut t2, mc, cx) {
+                    tc = t2;
+                    genx!(nip, nsp);
+                }
+                tc = t2;
+            }
+        }
+        // `back!(target)`: a backward branch was taken to `ip`: with the JIT on, a compiled region for this loop head
+        // may run (it returns the ip/stack pointer to continue at and updates the timeout counter).
+        macro_rules! back {
+            ($from:expr) => {
+                if jit && ip < $from {
+                    // A copy: taking `&mut tc` itself would keep the counter in memory in the whole fast run.
+                    let mut t2 = tc;
+                    if let Some((nip, nsp)) = jitm::backedge(opcodes, ip, $from, sp, data, &mut t2, mc, cx) {
+                        tc = t2;
+                        genx!(nip, nsp);
+                    }
+                    tc = t2;
+                }
+            };
+        }
+        // `tick!()`: the original branch's timeout_check when it does not reach the boundary, else stop before the op.
+        macro_rules! tick {
+            () => {
+                if tc + 1 >= 10000 {
+                    break;
+                }
+                tc += 1;
+            };
+        }
+        loop {
+            let op = &opcodes[ip];
+            match tab[m128_tag(op)] {
+                1 => {
+                    let Op::GetLocal { index } = op else { break };
+                    data[sp].set(data[*index as usize].get());
+                    sp += 1;
+                    ip += 1;
+                }
+                2 => {
+                    let Op::SetLocal { index } = op else { break };
+                    sp -= 1;
+                    data[*index as usize].set(data[sp].get());
+                    ip += 1;
+                }
+                3 => {
+                    let Op::StoreLocal { index } = op else { break };
+                    data[*index as usize].set(data[sp - 1].get());
+                    ip += 1;
+                }
+                4 => {
+                    let Op::Kill { index } = op else { break };
+                    data[*index as usize].set(Value::Undefined);
+                    ip += 1;
+                }
+                5 => {
+                    let Op::PushInt { value } = op else { break };
+                    data[sp].set((*value).into());
+                    sp += 1;
+                    ip += 1;
+                }
+                6 => {
+                    let Op::PushUint { value } = op else { break };
+                    data[sp].set((*value).into());
+                    sp += 1;
+                    ip += 1;
+                }
+                7 => {
+                    let Op::PushDouble { value } = op else { break };
+                    data[sp].set((*value).into());
+                    sp += 1;
+                    ip += 1;
+                }
+                8 => {
+                    if !matches!(op, Op::PushTrue) { break; }
+                    data[sp].set(true.into());
+                    sp += 1;
+                    ip += 1;
+                }
+                9 => {
+                    if !matches!(op, Op::PushFalse) { break; }
+                    data[sp].set(false.into());
+                    sp += 1;
+                    ip += 1;
+                }
+                10 => {
+                    if !matches!(op, Op::PushNull) { break; }
+                    data[sp].set(Value::Null);
+                    sp += 1;
+                    ip += 1;
+                }
+                11 => {
+                    if !matches!(op, Op::PushUndefined) { break; }
+                    data[sp].set(Value::Undefined);
+                    sp += 1;
+                    ip += 1;
+                }
+                12 => {
+                    let Op::PushString { string } = op else { break };
+                    data[sp].set((*string).into());
+                    sp += 1;
+                    ip += 1;
+                }
+                13 => {
+                    if !matches!(op, Op::Pop) { break; }
+                    sp -= 1;
+                    ip += 1;
+                }
+                14 => {
+                    if !matches!(op, Op::Dup) { break; }
+                    data[sp].set(data[sp - 1].get());
+                    sp += 1;
+                    ip += 1;
+                }
+                15 => {
+                    if !matches!(op, Op::Swap) { break; }
+                    let v2 = data[sp - 1].get();
+                    let v1 = data[sp - 2].get();
+                    data[sp - 2].set(v2);
+                    data[sp - 1].set(v1);
+                    ip += 1;
+                }
+                16 => {
+                    if !matches!(op, Op::Not) { break; }
+                    let b = data[sp - 1].get().coerce_to_boolean();
+                    data[sp - 1].set((!b).into());
+                    ip += 1;
+                }
+                17 => {
+                    let Op::GetSlot { index } = op else { break };
+                    if let Value::Object(o) = data[sp - 1].get() {
+                        data[sp - 1].set(o.get_slot(*index));
+                        ip += 1;
+                    } else {
+                        break;
+                    }
+                }
+                18 => {
+                    let Op::IncLocalI { index } = op else { break };
+                    if let Value::Integer(n) = data[*index as usize].get() {
+                        data[*index as usize].set(n.wrapping_add(1).into());
+                        ip += 1;
+                    } else {
+                        break;
+                    }
+                }
+                19 => {
+                    let Op::DecLocalI { index } = op else { break };
+                    if let Value::Integer(n) = data[*index as usize].get() {
+                        data[*index as usize].set(n.wrapping_sub(1).into());
+                        ip += 1;
+                    } else {
+                        break;
+                    }
+                }
+                20 => {
+                    if !matches!(op, Op::AddI) { break; }
+                    if let (Value::Integer(a), Value::Integer(b)) = (data[sp - 2].get(), data[sp - 1].get()) {
+                        sp -= 1;
+                        data[sp - 1].set(a.wrapping_add(b).into());
+                        ip += 1;
+                    } else {
+                        break;
+                    }
+                }
+                21 => {
+                    if !matches!(op, Op::SubtractI) { break; }
+                    if let (Value::Integer(a), Value::Integer(b)) = (data[sp - 2].get(), data[sp - 1].get()) {
+                        sp -= 1;
+                        data[sp - 1].set(a.wrapping_sub(b).into());
+                        ip += 1;
+                    } else {
+                        break;
+                    }
+                }
+                22 => {
+                    if !matches!(op, Op::IncrementI) { break; }
+                    if let Value::Integer(n) = data[sp - 1].get() {
+                        data[sp - 1].set(n.wrapping_add(1).into());
+                        ip += 1;
+                    } else {
+                        break;
+                    }
+                }
+                23 => {
+                    if !matches!(op, Op::DecrementI) { break; }
+                    if let Value::Integer(n) = data[sp - 1].get() {
+                        data[sp - 1].set(n.wrapping_sub(1).into());
+                        ip += 1;
+                    } else {
+                        break;
+                    }
+                }
+                24 => {
+                    if !matches!(op, Op::CoerceA | Op::Nop) { break; }
+                    ip += 1;
+                }
+                25 => {
+                    let Op::Jump { offset } = op else { break };
+                    tick!();
+                    let from = ip;
+                    ip = *offset;
+                    back!(from);
+                }
+                26 => {
+                    let Op::IfTrue { offset } = op else { break };
+                    tick!();
+                    sp -= 1;
+                    let from = ip;
+                    ip = if data[sp].get().coerce_to_boolean() { *offset } else { ip + 1 };
+                    back!(from);
+                }
+                27 => {
+                    let Op::IfFalse { offset } = op else { break };
+                    tick!();
+                    sp -= 1;
+                    let from = ip;
+                    ip = if !data[sp].get().coerce_to_boolean() { *offset } else { ip + 1 };
+                    back!(from);
+                }
+                28 => {
+                    let Op::PopJump { offset } = op else { break };
+                    tick!();
+                    sp -= 1;
+                    let from = ip;
+                    ip = *offset;
+                    back!(from);
+                }
+                29 => {
+                    let Op::M125LocalSlot { local, slot } = op else { break };
+                    let v = data[*local as usize].get();
+                    if let Value::Object(o) = v {
+                        data[sp].set(o.get_slot(*slot as usize));
+                        sp += 1;
+                        ip += 2;
+                    } else {
+                        // The push is done; the sequence's own GetSlot (next op) then stops this run.
+                        data[sp].set(v);
+                        sp += 1;
+                        ip += 1;
+                    }
+                }
+                30 => {
+                    let Op::M125LocalLocal { a, b } = op else { break };
+                    data[sp].set(data[*a as usize].get());
+                    data[sp + 1].set(data[*b as usize].get());
+                    sp += 2;
+                    ip += 2;
+                }
+                31 => {
+                    let Op::M125SetLocalGetLocal { set, get } = op else { break };
+                    sp -= 1;
+                    data[*set as usize].set(data[sp].get());
+                    data[sp].set(data[*get as usize].get());
+                    sp += 1;
+                    ip += 2;
+                }
+                32 => {
+                    let Op::M125SlotSlot { a, b } = op else { break };
+                    if let Value::Object(o) = data[sp - 1].get() {
+                        let v = o.get_slot(*a as usize);
+                        if let Value::Object(o2) = v {
+                            data[sp - 1].set(o2.get_slot(*b as usize));
+                            ip += 2;
+                        } else {
+                            // First read done; the sequence's own GetSlot (next op) then stops this run.
+                            data[sp - 1].set(v);
+                            ip += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                33 => {
+                    let Op::M125IfLocalTrue { local, offset } = op else { break };
+                    tick!();
+                    let from = ip;
+                    ip = if data[*local as usize].get().coerce_to_boolean() { *offset } else { ip + 3 };
+                    back!(from);
+                }
+                34 => {
+                    let Op::M125IfLocalFalse { local, offset } = op else { break };
+                    tick!();
+                    let from = ip;
+                    ip = if !data[*local as usize].get().coerce_to_boolean() { *offset } else { ip + 3 };
+                    back!(from);
+                }
+                35 => {
+                    let Op::M125IfPopTrue { offset } = op else { break };
+                    tick!();
+                    sp -= 1;
+                    let from = ip;
+                    ip = if data[sp].get().coerce_to_boolean() { *offset } else { ip + 2 };
+                    back!(from);
+                }
+                36 => {
+                    let Op::M125IfPopFalse { offset } = op else { break };
+                    tick!();
+                    sp -= 1;
+                    let from = ip;
+                    ip = if !data[sp].get().coerce_to_boolean() { *offset } else { ip + 2 };
+                    back!(from);
+                }
+                37 => {
+                    let Op::M127CmpIf { cmp, jump_if, offset } = op else { break };
+                    let Some(t) = crate::wiiflash_m128::num_cmp(*cmp, data[sp - 2].get(), data[sp - 1].get()) else {
+                        break;
+                    };
+                    tick!();
+                    sp -= 2;
+                    let from = ip;
+                    ip = if t == *jump_if { *offset } else { ip + 2 };
+                    back!(from);
+                }
+                38 => {
+                    let Op::M127NullIf { jump_if, offset } = op else { break };
+                    let t = match data[sp - 1].get() {
+                        Value::Null | Value::Undefined => true,
+                        Value::Integer(_) | Value::Number(_) | Value::Bool(_) | Value::String(_) => false,
+                        Value::Object(o) if crate::wiiflash_m128::nullobj()
+                            && o.as_xml_object().is_none() && o.as_xml_list_object().is_none() => false,
+                        _ => break,
+                    };
+                    tick!();
+                    sp -= 1;
+                    let from = ip;
+                    ip = if t == *jump_if { *offset } else { ip + 3 };
+                    back!(from);
+                }
+                _ => break,
+            }
+        }
+        // SAFETY: see above
+        unsafe { *ctr = tc };
+        self.stack.set_stack_pointer(sp);
+        (ip, None)
     }
 
     /// If a local exception handler exists for the error, use it to handle
@@ -935,6 +2021,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         *self.context.actions_since_timeout_check += 1;
         if *self.context.actions_since_timeout_check >= 10000 {
             *self.context.actions_since_timeout_check = 0;
+            crate::wiiflash_m121::point(); // Mission 121 (B1): escape safe point for loops without calls
             if self.context.update_start.elapsed() >= self.context.max_execution_duration {
                 return Err(
                     "A script in this movie has taken too long to execute and has been terminated."
@@ -1059,10 +2146,23 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         // However, the optimizer can still generate it.
 
+        // WiiFlash Mission 155.1 (E3): a getter that only reads a slot
+        if arg_count == 0 && push_return_value {
+            let top = self.stack.stack_top();
+            if let Some(value) = crate::avm2::m155_native::field(top.get(), index) {
+                top.set(value);
+                return Ok(());
+            }
+        }
+
         let args = self.get_args(arg_count);
         let receiver = self.pop_stack().null_check(self, None)?;
 
-        let value = receiver.call_method_with_args(index, args, self)?;
+        // WiiFlash Mission 155 (D11): the calls that need no activation, without the general call's layers
+        let value = match crate::avm2::m155_native::direct(receiver, index, &args, self) {
+            Some(value) => value?,
+            None => receiver.call_method_with_args(index, args, self)?,
+        };
 
         if push_return_value {
             self.push_stack(value);
@@ -1372,6 +2472,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                             let _ = self.pop_stack();
                             let _ = self.pop_stack();
                             let _ = self.pop_stack();
+                            let grow = dictionary.base().values().wiiflash_growth(&crate::avm2::dynamic_map::DynamicKey::Object(name_object));
+                            crate::wiiflash_m1552::room_for(self, &[grow])?; // WiiFlash Mission 156 (J1)
                             dictionary.set_property_by_object(name_object, value, self.gc());
 
                             return Ok(());
@@ -1685,7 +2787,22 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
+    /// Mission 127 (B5): GetSlot on an object (the only case that succeeds without an error) inline in run_actions; the
+    /// original code, out of line, for everything else (null/undefined: the same error). Same result and errors.
+    /// Wii profile (w2): op_get_slot was an out-of-line call from 4 dispatch arms (GetSlot, M125LocalSlot, M125SlotSlot
+    /// x2) that spilled the 16-byte top Value to its stack frame through null_check's Result.
+    #[inline(always)]
     fn op_get_slot(&mut self, index: usize) -> Result<(), Error<'gc>> {
+        let stack_top = self.stack.stack_top();
+        if let Value::Object(object) = stack_top.get() {
+            stack_top.set(object.get_slot(index));
+            return Ok(());
+        }
+        self.op_get_slot_slow(index)
+    }
+
+    #[inline(never)]
+    fn op_get_slot_slow(&mut self, index: usize) -> Result<(), Error<'gc>> {
         let stack_top = self.stack.stack_top();
 
         let object = stack_top
@@ -1812,6 +2929,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         // Create the activation object. Activation objects don't have prototypes,
         // and we can give it the Class's vtable because `Class::for_activation`
         // ensures there are only slots on the vtable.
+        activation_class.vtable().share_proto(self.gc(), None); // Mission 156 (E1)
         let instance = ScriptObject::custom_object(
             self.gc(),
             activation_class,
@@ -2051,16 +3169,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             (Value::Integer(n1), Value::Number(n2)) => (n1 as f64 + n2).into(),
             (Value::Number(n1), Value::Integer(n2)) => (n1 + n2 as f64).into(),
             (Value::Number(n1), Value::Number(n2)) => (n1 + n2).into(),
-            (Value::String(s), value2) => Value::String(AvmString::concat(
-                self.gc(),
-                s,
-                value2.coerce_to_string(self)?,
-            )),
-            (value1, Value::String(s)) => Value::String(AvmString::concat(
-                self.gc(),
-                value1.coerce_to_string(self)?,
-                s,
-            )),
+            (Value::String(s), value2) => Value::String({ let r = value2.coerce_to_string(self)?; crate::wiiflash_m1552::concat(self, s, r)? }),
+            (value1, Value::String(s)) => Value::String({ let l = value1.coerce_to_string(self)?; crate::wiiflash_m1552::concat(self, l, s)? }),
             (Value::Object(value1), Value::Object(value2))
                 if (value1.as_xml_list_object().is_some() || value1.as_xml_object().is_some())
                     && (value2.as_xml_list_object().is_some()
@@ -2077,16 +3187,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 let prim_value2 = value2.coerce_to_primitive(None, self)?;
 
                 match (prim_value1, prim_value2) {
-                    (Value::String(s), value2) => Value::String(AvmString::concat(
-                        self.gc(),
-                        s,
-                        value2.coerce_to_string(self)?,
-                    )),
-                    (value1, Value::String(s)) => Value::String(AvmString::concat(
-                        self.gc(),
-                        value1.coerce_to_string(self)?,
-                        s,
-                    )),
+                    (Value::String(s), value2) => Value::String({ let r = value2.coerce_to_string(self)?; crate::wiiflash_m1552::concat(self, s, r)? }),
+                    (value1, Value::String(s)) => Value::String({ let l = value1.coerce_to_string(self)?; crate::wiiflash_m1552::concat(self, l, s)? }),
                     (value1, value2) => Value::Number(
                         value1.coerce_to_number(self)? + value2.coerce_to_number(self)?,
                     ),
@@ -2242,7 +3344,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let value2 = self.pop_stack().coerce_to_number(self)?;
         let value1 = self.pop_stack().coerce_to_number(self)?;
 
-        self.push_stack(value1 % value2);
+        self.push_stack(crate::ecma_conversions::wiiflash_rem(value1, value2));
 
         Ok(())
     }
@@ -2367,6 +3469,39 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
+    /// Mission 127 (B4b): the M127CmpIf comparison of the two top stack values when both are numbers (cmp: 0 Equals,
+    /// 2 LessThan, 3 LessEquals, 4 GreaterThan, 5 GreaterEquals; 1 StrictEquals is never answered here). Equals:
+    /// Integer == Integer, else coerce_to_number of both (= the f64 values) ==. The relational ops are abstract_lt with
+    /// NaN -> false (lt, gt) or !(.. .unwrap_or(true)) (le, ge): the IEEE <, <=, >, >= of the f64 values.
+    #[inline(always)]
+    fn m127_num_cmp(&self, cmp: u8) -> Option<bool> {
+        if cmp == 1 {
+            return None;
+        }
+        let (a, b) = match (self.stack.peek(1), self.stack.peek(0)) {
+            (Value::Integer(a), Value::Integer(b)) => {
+                return Some(match cmp {
+                    0 => a == b,
+                    2 => a < b,
+                    3 => a <= b,
+                    4 => a > b,
+                    _ => a >= b,
+                })
+            }
+            (Value::Integer(a), Value::Number(b)) => (a as f64, b),
+            (Value::Number(a), Value::Integer(b)) => (a, b as f64),
+            (Value::Number(a), Value::Number(b)) => (a, b),
+            _ => return None,
+        };
+        Some(match cmp {
+            0 => a == b,
+            2 => a < b,
+            3 => a <= b,
+            4 => a > b,
+            _ => a >= b,
+        })
+    }
+
     fn check_if_true(&mut self) -> bool {
         let value = self.pop_stack();
 
@@ -2382,6 +3517,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     fn op_equals(&mut self) -> Result<(), Error<'gc>> {
+        // Mission 127 (B4c, TRIED - NO GAIN): an inline number fast path here measured -0.25% in Dolphin (w9 60398b40 vs
+        // w7, whole Run 3 route) and was removed.
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
@@ -2494,8 +3631,19 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 cur_index = 0;
             }
             Value::Object(obj) => {
+                cur_index = if let crate::avm2::object::Object::DictionaryObject(d) = obj {
+                    // WiiFlash Mission 155 (D7): `for each` over a Dictionary, without the per-type dispatch
+                    d.base().get_next_enumerant(cur_index)
+                } else {
+                    obj.get_next_enumerant(cur_index, self)?
+                };
+                if cur_index != 0 {
+                    // (the object register keeps its value; no prototype is needed)
+                    self.push_stack(true);
+                    self.set_local_register(index_register, cur_index);
+                    return Ok(());
+                }
                 object = obj.proto();
-                cur_index = obj.get_next_enumerant(cur_index, self)?;
             }
             value => {
                 let proto = value.proto(self);
@@ -3077,5 +4225,203 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn op_throw(&mut self) -> Result<(), Error<'gc>> {
         let error_val = self.pop_stack();
         Err(Error::from_value(self, error_val))
+    }
+}
+
+/// Mission 125 (E1, PC only): records a method's op count when its run ends (any return or error path).
+#[cfg(not(target_os = "rvl-ios"))]
+struct M125OpsDone<'gc>(usize, u64, Option<Method<'gc>>);
+#[cfg(not(target_os = "rvl-ios"))]
+impl Drop for M125OpsDone<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.2.take() {
+            crate::wiiflash_profile::m125_ops::method(self.0, || m.wiiflash_label(), self.1);
+        }
+    }
+}
+
+/// WiiFlash Mission 128 (F1/F3): the first byte of an op (its enum tag), used only as an index into `m128_table`.
+/// A wrong value only changes which arm the fast run tries (each arm checks its op variant and stops otherwise).
+#[inline(always)]
+fn m128_tag(op: &Op<'_>) -> usize {
+    // SAFETY: reading the first byte of a 16-byte plain-data enum value (its tag, validated in `m128_table`).
+    unsafe { *(op as *const Op<'_> as *const u8) as usize }
+}
+
+/// WiiFlash Mission 128 (F1/F3): op tag -> dense arm index of `m128_fast_run` (0 = not handled there), so the fast
+/// run's match is a jump table (Mission 128 w1: a sparse match on Op compiled to a compare tree on the Wii). Built
+/// once from sample ops; None (stack cache off) if the tag is not a per-variant constant first byte.
+fn m128_table() -> Option<&'static [u8; 256]> {
+    static T: std::sync::OnceLock<Option<[u8; 256]>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        if std::mem::size_of::<Op<'_>>() != 16 {
+            return None;
+        }
+        // (two samples of each variant with different fields, arm index)
+        let samples: Vec<(Op<'static>, Op<'static>, u8)> = vec![
+            (Op::GetLocal { index: 0 }, Op::GetLocal { index: 7 }, 1),
+            (Op::SetLocal { index: 0 }, Op::SetLocal { index: 7 }, 2),
+            (Op::StoreLocal { index: 0 }, Op::StoreLocal { index: 7 }, 3),
+            (Op::Kill { index: 0 }, Op::Kill { index: 7 }, 4),
+            (Op::PushInt { value: 0 }, Op::PushInt { value: -7 }, 5),
+            (Op::PushUint { value: 0 }, Op::PushUint { value: 7 }, 6),
+            (Op::PushDouble { value: 0.0 }, Op::PushDouble { value: -7.5 }, 7),
+            (Op::PushTrue, Op::PushTrue, 8),
+            (Op::PushFalse, Op::PushFalse, 9),
+            (Op::PushNull, Op::PushNull, 10),
+            (Op::PushUndefined, Op::PushUndefined, 11),
+            (Op::Pop, Op::Pop, 13),
+            (Op::Dup, Op::Dup, 14),
+            (Op::Swap, Op::Swap, 15),
+            (Op::Not, Op::Not, 16),
+            (Op::GetSlot { index: 0 }, Op::GetSlot { index: 7 }, 17),
+            (Op::IncLocalI { index: 0 }, Op::IncLocalI { index: 7 }, 18),
+            (Op::DecLocalI { index: 0 }, Op::DecLocalI { index: 7 }, 19),
+            (Op::AddI, Op::AddI, 20),
+            (Op::SubtractI, Op::SubtractI, 21),
+            (Op::IncrementI, Op::IncrementI, 22),
+            (Op::DecrementI, Op::DecrementI, 23),
+            (Op::CoerceA, Op::CoerceA, 24),
+            (Op::Nop, Op::Nop, 24),
+            (Op::Jump { offset: 0 }, Op::Jump { offset: 7 }, 25),
+            (Op::IfTrue { offset: 0 }, Op::IfTrue { offset: 7 }, 26),
+            (Op::IfFalse { offset: 0 }, Op::IfFalse { offset: 7 }, 27),
+            (Op::PopJump { offset: 0 }, Op::PopJump { offset: 7 }, 28),
+            (Op::M125LocalSlot { local: 0, slot: 0 }, Op::M125LocalSlot { local: 7, slot: 3 }, 29),
+            (Op::M125LocalLocal { a: 0, b: 0 }, Op::M125LocalLocal { a: 7, b: 3 }, 30),
+            (Op::M125SetLocalGetLocal { set: 0, get: 0 }, Op::M125SetLocalGetLocal { set: 7, get: 3 }, 31),
+            (Op::M125SlotSlot { a: 0, b: 0 }, Op::M125SlotSlot { a: 7, b: 3 }, 32),
+            (Op::M125IfLocalTrue { local: 0, offset: 0 }, Op::M125IfLocalTrue { local: 7, offset: 3 }, 33),
+            (Op::M125IfLocalFalse { local: 0, offset: 0 }, Op::M125IfLocalFalse { local: 7, offset: 3 }, 34),
+            (Op::M125IfPopTrue { offset: 0 }, Op::M125IfPopTrue { offset: 7 }, 35),
+            (Op::M125IfPopFalse { offset: 0 }, Op::M125IfPopFalse { offset: 7 }, 36),
+            (Op::M127CmpIf { cmp: 0, jump_if: false, offset: 0 }, Op::M127CmpIf { cmp: 5, jump_if: true, offset: 7 }, 37),
+            (Op::M127NullIf { jump_if: false, offset: 0 }, Op::M127NullIf { jump_if: true, offset: 7 }, 38),
+        ];
+        let mut t = [0u8; 256];
+        let mut seen = [false; 256];
+        for (x, y, k) in &samples {
+            let (tx, ty) = (m128_tag(x), m128_tag(y));
+            if tx != ty || (seen[tx] && t[tx] != *k) {
+                return None;
+            }
+            seen[tx] = true;
+            t[tx] = *k;
+        }
+        // A non-fast op must not share a tag with a fast one.
+        for other in [Op::ReturnVoid { return_type: None }, Op::Throw, Op::CoerceD, Op::Equals, Op::NextName] {
+            if t[m128_tag(&other)] != 0 {
+                return None;
+            }
+        }
+        Some(t)
+    })
+    .as_ref()
+}
+
+/// WiiFlash Mission 129 (C2): the generic op call of a JIT region (`wiiflash_m128_jit::m129_jit_op` calls it through
+/// OpCtx::tramp): op `ip` of the region's method runs through `Activation::m129_exec_op` with the region's stack pointer
+/// `sp` and timeout counter; 1 = done and the stack pointer is `want`; 0 = the region must end (OpCtx::exit: where to
+/// continue; an error is stored in OpCtx::err).
+///
+/// WiiFlash Mission 156 (G1): `CallMethod` / `CallNative` of a compiled region without the layers of the interpreter's
+/// own op (m129_jit_op, m129_tramp, m129_exec_op, op_call_method): a getter's slot, a small method, a native. The same
+/// steps in the same order. `cell` = the receiver, its arguments follow. Some(true) = done; Some(false) = leave the region
+/// (OpCtx::exit and err are set); None = nothing was done, the interpreter's op decides.
+/// # Safety
+/// As `m129_tramp`; `cell` = the frame cell of the op's receiver (`sp` cells of the frame are initialised).
+pub(crate) unsafe fn m156_call(c: &mut crate::avm2::wiiflash_m128_jit::OpCtx, cell: *mut Value<'static>, ip: usize, sp: usize) -> Option<bool> {
+    // SAFETY: see the function's contract
+    unsafe {
+        let op = &*(c.ops as *const Op<'static>).add(ip);
+        let receiver = *cell;
+        let (n, push) = match op {
+            Op::CallMethod { index, num_args: 0, push_return_value: true } => {
+                if let Some(v) = crate::avm2::m155_native::field(receiver, *index) {
+                    *cell = v;
+                    return Some(true);
+                }
+                (0, true)
+            }
+            Op::CallMethod { num_args, push_return_value, .. } | Op::CallNative { num_args, push_return_value, .. } => (*num_args as usize, *push_return_value),
+            _ => return None,
+        };
+        if matches!(receiver, Value::Null | Value::Undefined) {
+            return None;
+        }
+        let act = &mut *(c.act as *mut Activation<'static, 'static>);
+        let args = FunctionArgs::from_slice(std::slice::from_raw_parts(cell.add(1), n));
+        *act.context.actions_since_timeout_check = *c.tc;
+        if !c.lean {
+            // (the operands stay below the stack pointer: a nested activation starts above them)
+            act.stack.set_stack_pointer(sp);
+        }
+        let r = match op {
+            Op::CallNative { method, .. } => Ok(method(act, receiver, args).expect("FastCall methods should not return Err")),
+            Op::CallMethod { index, .. } if c.lean => Ok(crate::avm2::m155_native::leaf(receiver, *index, &args, act)?),
+            Op::CallMethod { index, .. } => crate::avm2::m155_native::direct(receiver, *index, &args, act)?,
+            _ => return None,
+        };
+        *c.tc = *act.context.actions_since_timeout_check;
+        match r {
+            Ok(v) => {
+                if push {
+                    *cell = v;
+                }
+                Some(true)
+            }
+            Err(e) => {
+                *(c.err as *mut Option<Error<'static>>) = Some(e);
+                c.exit = (ip + 1, sp - n - 1);
+                Some(false)
+            }
+        }
+    }
+}
+
+/// WiiFlash Mission 156 (G1): the generic op of a region that runs on a small call's frame (m155_lean.rs): it leaves the
+/// region before the op, and the small call's own loop goes on there.
+/// # Safety
+/// None needed (it only writes `c`).
+pub(crate) unsafe fn m156_lean_tramp(c: &mut crate::avm2::wiiflash_m128_jit::OpCtx, ip: usize, sp: usize, _want: usize) -> u32 {
+    c.exit = (ip, sp);
+    0
+}
+
+/// # Safety
+/// `c` is the OpCtx of the `m128_fast_run` whose region is running (its Activation, ops and error slot are alive and
+/// that fast run does not touch them until the region returns); lifetimes are erased only for the call.
+unsafe fn m129_tramp(c: &mut crate::avm2::wiiflash_m128_jit::OpCtx, ip: usize, sp: usize, want: usize) -> u32 {
+    // SAFETY: see the function's contract
+    unsafe {
+        let act = &mut *(c.act as *mut Activation<'static, 'static>);
+        let ops = std::slice::from_raw_parts(c.ops as *const Op<'static>, c.nops);
+        let tcp = c.tc;
+        *act.context.actions_since_timeout_check = *tcp;
+        act.stack.set_stack_pointer(sp);
+        #[cfg(not(target_os = "rvl-ios"))]
+        if crate::avm2::wiiflash_m128_jit::pcstats::ON.load(std::sync::atomic::Ordering::Relaxed) {
+            use crate::avm2::wiiflash_m128_jit::pcstats;
+            pcstats::add(&pcstats::GEN, pcstats::name(&ops[ip]));
+        }
+        let r = act.m129_exec_op(&ops[ip]);
+        *tcp = *act.context.actions_since_timeout_check;
+        let nsp = act.stack.len();
+        match r {
+            Some(Ok(())) if nsp == want => 1,
+            Some(Ok(())) => {
+                c.exit = (ip + 1, nsp);
+                0
+            }
+            Some(Err(e)) => {
+                *(c.err as *mut Option<Error<'static>>) = Some(e);
+                c.exit = (ip + 1, nsp);
+                0
+            }
+            None => {
+                c.exit = (ip, sp);
+                0
+            }
+        }
     }
 }

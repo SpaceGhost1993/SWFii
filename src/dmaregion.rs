@@ -48,6 +48,9 @@ impl Arena for HookArena<'_> {
         (self.0.arena_hi)()
     }
     fn set_hi(&mut self, v: u32) {
+        if v > (self.0.arena_hi)() {
+            MEMO.store(usize::MAX, Relaxed); // Mission 153 (B6): newlib can grow again
+        }
         (self.0.set_arena_hi)(v)
     }
 }
@@ -62,6 +65,22 @@ pub unsafe fn install(hooks: Hooks, base: usize) {
     unsafe { *SHARED.1.get() = Some(hooks) };
     BASE.store(base, Relaxed);
     ON.store(true, Release);
+    let _ = wiiflash_gx::device::M138_SPANS.set(m138_free_spans); // Mission 138 (A): window eviction
+}
+
+/// Mission 138 (A, window eviction): the region's free blocks as host addresses (start, size) in address order, for the
+/// renderer's contiguity-aware texture eviction (gx device::M138_SPANS). 0 when the region is not installed. No allocation.
+pub fn m138_free_spans(out: &mut [(usize, usize)]) -> usize {
+    if !ON.load(Acquire) {
+        return 0;
+    }
+    let mut t = [(0u32, 0u32); crate::dmaregion_core::NFREE];
+    let n = with(|r, _| r.free_spans(&mut t)).min(out.len());
+    let base = BASE.load(Relaxed);
+    for i in 0..n {
+        out[i] = (base + t[i].0 as usize, t[i].1 as usize);
+    }
+    n
 }
 
 pub fn installed() -> bool {
@@ -123,11 +142,310 @@ pub unsafe fn alloc(l: Layout, zero: bool) -> *mut u8 {
         }
         DECLINED_MAX.fetch_max(size, Relaxed);
     }
+    // Mission 124 (D): small requests from the small-object pool (pages from newlib); declined = newlib as before
+    if crate::m124pool::ON.load(Relaxed) {
+        let p = unsafe { crate::m124pool::alloc(&l, zero, pool_page, pool_page_free) };
+        if !p.is_null() {
+            return p;
+        }
+    }
+    // Mission 153 (B6): newlib refused a request of this size and has had nothing back since: the region first
+    if memo_hopeless(l.size()) {
+        let q = unsafe { overflow(l, zero) };
+        if !q.is_null() {
+            M153_N[m153n::MEMO_HELD].fetch_add(1, Relaxed);
+            return q;
+        }
+    }
     let p = unsafe { sys::alloc(l, zero) };
     if p.is_null() {
-        return unsafe { overflow(l, zero) };
+        memo_note(l.size());
+        return unsafe { rescue(l, zero) };
     }
     p
+}
+
+/// newlib refused `l`: the overflow tiers, the emergency reserve, its pieces, then (Mission 153) the critical pass. One
+/// chain for `alloc` and `realloc` (before M153 a refused realloc only had the overflow tiers).
+#[cold]
+#[inline(never)]
+unsafe fn rescue(l: Layout, zero: bool) -> *mut u8 {
+    let q = unsafe { overflow(l, zero) };
+    if !q.is_null() {
+        return q;
+    }
+    // Mission 131 (R1): refused by newlib and every overflow tier: free the emergency reserve, try once more
+    if reserve_release() {
+        let r = unsafe { sys::alloc(l, zero) };
+        if !r.is_null() {
+            RES_STATS[3].fetch_add(1, Relaxed);
+            return r;
+        }
+        let r = unsafe { overflow(l, zero) };
+        if !r.is_null() || !M153_SHARE.load(Relaxed) {
+            return r;
+        }
+    } else {
+        // Mission 134 (C1): no whole reserve, but pieces: free one piece at a time and try again after each
+        while piece_release() {
+            let r = unsafe { sys::alloc(l, zero) };
+            if !r.is_null() {
+                PIECE_STATS[3].fetch_add(1, Relaxed);
+                return r;
+            }
+        }
+    }
+    // Mission 153 (C1): the caller may be infallible (a NULL here ends the program): any gap of the region that fits,
+    // without the rules that keep room for graphics (a refused texture is shown later or smaller, never fatal)
+    if M153_SHARE.load(Relaxed) && l.size() < OVERFLOW_MIN {
+        let r = unsafe { shared(l, zero, true) };
+        if !r.is_null() {
+            M153_N[m153n::CRITICAL].fetch_add(1, Relaxed);
+            LAST_OVF.store(0, Relaxed);
+        }
+        return r;
+    }
+    std::ptr::null_mut()
+}
+
+// ------------------------------------------------------------------------------- Mission 131 (R1) emergency reserve
+/// One newlib block held while a game runs. When a request is refused by newlib AND every overflow tier, the block is
+/// freed and the request tried once more: a contiguous hole of RESERVE bytes among fragmented free pieces. (Run 3 route,
+/// update 3020: ByteArray.compress -> miniz HashBuffers, 64 KiB zeroed, refused with 1.8 MB free in 11,876 pieces,
+/// largest 54 KiB; every build is within ~100 KiB of that point.) Taken back at the game loop's memory safe point when
+/// the Rust heap has RESERVE_ROOM below its limit. A sys (newlib) block: not in the Rust heap count, so the heap limit
+/// and every heap reading are unchanged. m131-reserve-off.txt = no reserve.
+pub const RESERVE: usize = 384 << 10;
+pub const RESERVE_ROOM: usize = 2 << 20;
+const RESERVE_LAYOUT: Layout = unsafe { Layout::from_size_align_unchecked(RESERVE, 8) };
+static RES_PTR: AtomicUsize = AtomicUsize::new(0);
+static RES_ON: AtomicBool = AtomicBool::new(true);
+/// Safe points to skip after a refused refill (no contiguous RESERVE bytes then: a refused newlib request every frame
+/// helps nobody).
+const RES_BACKOFF: u32 = 120;
+static RES_WAIT: AtomicU32 = AtomicU32::new(0);
+/// taken / released on a refusal / refill attempts refused / retried requests served after a release
+pub static RES_STATS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+pub fn m131_reserve_set(on: bool) {
+    RES_ON.store(on, Relaxed);
+}
+pub fn m131_reserve_on() -> bool {
+    RES_ON.load(Relaxed)
+}
+pub fn m131_reserve_held() -> bool {
+    RES_PTR.load(Relaxed) != 0
+}
+/// Frees the reserve (true = there was one).
+fn reserve_release() -> bool {
+    let p = RES_PTR.swap(0, AcqRel);
+    if p == 0 {
+        return false;
+    }
+    // SAFETY: the block m131_reserve_tick took with the same layout, freed once (swap)
+    unsafe { sys::dealloc(p as *mut u8, RESERVE_LAYOUT) };
+    RES_STATS[1].fetch_add(1, Relaxed);
+    true
+}
+/// At the game loop's memory safe point: (re)takes the reserve when it is on, not held and `room` (the Rust heap is
+/// at least RESERVE_ROOM below its limit); releases it when switched off.
+pub fn m131_reserve_tick(room: bool) {
+    if !RES_ON.load(Relaxed) {
+        reserve_release();
+        return;
+    }
+    if RES_PTR.load(Relaxed) != 0 || !room {
+        return;
+    }
+    let w = RES_WAIT.load(Relaxed);
+    if w > 0 {
+        RES_WAIT.store(w - 1, Relaxed);
+        return;
+    }
+    // SAFETY: plain newlib allocation (freed by reserve_release)
+    let p = unsafe { sys::alloc(RESERVE_LAYOUT, false) };
+    if p.is_null() {
+        RES_STATS[2].fetch_add(1, Relaxed);
+        RES_WAIT.store(RES_BACKOFF, Relaxed);
+        return;
+    }
+    if RES_PTR.compare_exchange(0, p as usize, AcqRel, Relaxed).is_err() {
+        // SAFETY: just allocated, never published
+        unsafe { sys::dealloc(p, RESERVE_LAYOUT) };
+        return;
+    }
+    RES_STATS[0].fetch_add(1, Relaxed);
+}
+
+/// Mission 144 (A4): the reserve and its pieces belong to the game session ("held while a game runs") but were only
+/// released on a refusal, so the last one taken stayed wherever the game's heap had a hole: physical Wii beta 1.43,
+/// SM63 -> game list: the 393,224-byte reserve block at 0x910ba278 (17 MB into MEM2) split MEM2 and the largest
+/// obtainable block was 35,495 KiB of 53,007 (the automatic restart that then froze). Released at session end, before
+/// the trim; the next game's loop takes them again at its first safe point. m144-sessionreserve-off.txt = M143.
+pub static M144_SESSION_RELEASE: AtomicBool = AtomicBool::new(true);
+/// sessions that released the reserve / pieces released at session end
+pub static M144_RELEASED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+pub fn m144_session_release() {
+    if !M144_SESSION_RELEASE.load(Relaxed) {
+        return;
+    }
+    if reserve_release() {
+        M144_RELEASED[0].fetch_add(1, Relaxed);
+    }
+    let n = m134_pieces_held() as u32;
+    pieces_release_all();
+    M144_RELEASED[1].fetch_add(n, Relaxed);
+    RES_WAIT.store(0, Relaxed);
+    PIECE_WAIT.store(0, Relaxed);
+}
+
+// ------------------------------------------------------------------------------- Mission 134 (C1) reserve pieces
+/// When the whole RESERVE block cannot be taken back (fragmented heap: Wii export 19, Super Mario 63: "refill refused",
+/// then a 64 KiB zeroed request in the renderer was fatal with 63 KiB the largest free piece), up to PIECES blocks of
+/// PIECE bytes are held instead (never more than RESERVE in all, never while the whole block is held). A refused request
+/// frees them one at a time and is tried again after each: every piece is a contiguous hole of PIECE bytes.
+/// m134-pieces-off.txt (or m131-reserve-off.txt) = no pieces.
+pub const PIECE: usize = 96 << 10;
+pub const PIECES: usize = 4;
+const PIECE_LAYOUT: Layout = unsafe { Layout::from_size_align_unchecked(PIECE, 8) };
+static PIECE_PTR: [AtomicUsize; PIECES] = [const { AtomicUsize::new(0) }; PIECES];
+static PIECE_ON: AtomicBool = AtomicBool::new(true);
+static PIECE_WAIT: AtomicU32 = AtomicU32::new(0);
+/// pieces taken / released on a refusal / piece refills refused / retried requests served after a piece release
+pub static PIECE_STATS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+pub fn m134_pieces_set(on: bool) {
+    PIECE_ON.store(on, Relaxed);
+}
+pub fn m134_pieces_held() -> usize {
+    PIECE_PTR.iter().filter(|p| p.load(Relaxed) != 0).count()
+}
+/// Frees one held piece (true = there was one).
+fn piece_release() -> bool {
+    for s in PIECE_PTR.iter().rev() {
+        let p = s.swap(0, AcqRel);
+        if p != 0 {
+            // SAFETY: a block piece_tick took with PIECE_LAYOUT, freed once (swap)
+            unsafe { sys::dealloc(p as *mut u8, PIECE_LAYOUT) };
+            PIECE_STATS[1].fetch_add(1, Relaxed);
+            return true;
+        }
+    }
+    false
+}
+fn pieces_release_all() {
+    while piece_release() {}
+}
+/// At the memory safe point, after m131_reserve_tick: with the whole reserve held, pieces are given back; without it
+/// (refused), one missing piece is taken per safe point while `room` holds (backoff after a refused piece).
+pub fn m134_piece_tick(room: bool) {
+    if !PIECE_ON.load(Relaxed) || !RES_ON.load(Relaxed) || RES_PTR.load(Relaxed) != 0 {
+        pieces_release_all();
+        return;
+    }
+    if !room {
+        return;
+    }
+    let w = PIECE_WAIT.load(Relaxed);
+    if w > 0 {
+        PIECE_WAIT.store(w - 1, Relaxed);
+        return;
+    }
+    let Some(slot) = PIECE_PTR.iter().find(|p| p.load(Relaxed) == 0) else { return };
+    // SAFETY: plain newlib allocation (freed by piece_release)
+    let p = unsafe { sys::alloc(PIECE_LAYOUT, false) };
+    if p.is_null() {
+        PIECE_STATS[2].fetch_add(1, Relaxed);
+        PIECE_WAIT.store(RES_BACKOFF, Relaxed);
+        return;
+    }
+    if slot.compare_exchange(0, p as usize, AcqRel, Relaxed).is_err() {
+        // SAFETY: just allocated, never published
+        unsafe { sys::dealloc(p, PIECE_LAYOUT) };
+        return;
+    }
+    PIECE_STATS[0].fetch_add(1, Relaxed);
+}
+pub fn m134_pieces_line() -> String {
+    format!("pieces {} (held {} of {} x {} KiB, taken {}, released {}, refill refused {}, served {})", PIECE_ON.load(Relaxed) as u8,
+        m134_pieces_held(), PIECES, PIECE >> 10, PIECE_STATS[0].load(Relaxed), PIECE_STATS[1].load(Relaxed),
+        PIECE_STATS[2].load(Relaxed), PIECE_STATS[3].load(Relaxed))
+}
+
+const POOL_PAGE: Layout = unsafe { Layout::from_size_align_unchecked(crate::m124pool::PAGE, 8) };
+unsafe fn pool_page() -> *mut u8 {
+    // Mission 140 (PC fault injection only): pages bypass the global allocator's refusal hook; WIIFLASH_M138_EXACT=<POOL_PAGE>
+    #[cfg(not(target_os = "rvl-ios"))]
+    if crate::m138_refuse(crate::m124pool::PAGE, 8) {
+        return std::ptr::null_mut();
+    }
+    // Mission 139 (C2/C3): pages carved from chunks (src/m139pool.rs) when switched on
+    if crate::m139pool::CHUNK_PAGES.load(Relaxed) != 0 || crate::m139pool::C[4].load(Relaxed) != 0 {
+        return unsafe { crate::m139pool::page(m139_sys_alloc) };
+    }
+    // Mission 153 (B3/B6): a page newlib cannot give comes from a gap of the region. Before, every small request of a full
+    // heap asked newlib for a page in vain (one failed sbrk each) and then took a loose piece of the fragmented heap.
+    let share = M153_POOLPAGES.load(Relaxed) && M153_SHARE.load(Relaxed);
+    if share && memo_hopeless(crate::m124pool::PAGE) {
+        let q = region_page();
+        if !q.is_null() {
+            return q;
+        }
+    }
+    let p = unsafe { sys::alloc(POOL_PAGE, false) };
+    if p.is_null() && share {
+        memo_note(crate::m124pool::PAGE);
+        return region_page();
+    }
+    p
+}
+/// Mission 153 (B3): a pool page from a gap of the region (never grows it, keeps the last large gap), or null.
+fn region_page() -> *mut u8 {
+    if !ON.load(Acquire) || shared_live() + crate::m124pool::PAGE > SHARE_MAX {
+        return std::ptr::null_mut();
+    }
+    match with(|r, _| {
+        if !r.may_lend(LEND_SPARE) {
+            return Err(SmallRefusal::Table);
+        }
+        r.alloc_in_gap(crate::m124pool::PAGE as u32, SMALL_KEEP_LARGEST, SMALL_TABLE_STOP).map(|a| (a, calm(r)))
+    }) {
+        Ok((a, c)) => {
+            M153_N[m153n::POOL_PAGES].fetch_add(1, Relaxed);
+            let n = RG_PAGES.fetch_add(1, Relaxed) + 1;
+            RG_PAGES_PEAK.fetch_max(n, Relaxed);
+            if !c {
+                M153_HARD.fetch_add(1, Relaxed);
+            }
+            (BASE.load(Relaxed) + a as usize) as *mut u8
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+unsafe fn pool_page_free(p: *mut u8) {
+    if owns(p) {
+        RG_PAGES.fetch_sub(1, Relaxed);
+        let a = (p as usize - BASE.load(Relaxed)) as u32;
+        with(|r, h| r.free(a, crate::m124pool::PAGE as u32, &mut HookArena(h)));
+        return;
+    }
+    memo_freed(crate::m124pool::PAGE);
+    if crate::m139pool::C[0].load(Relaxed) != 0 {
+        return unsafe { crate::m139pool::page_free(p, m139_sys_free) };
+    }
+    unsafe { sys::dealloc(p, POOL_PAGE) }
+}
+unsafe fn m139_sys_alloc(l: Layout) -> *mut u8 {
+    unsafe { sys::alloc(l, false) }
+}
+/// Mission 139: newlib free (for src/m139pool.rs).
+pub unsafe fn m139_sys_free(p: *mut u8, l: Layout) {
+    unsafe { sys::dealloc(p, l) }
+}
+/// Mission 124 (D): gives the pool's kept empty pages back to newlib.
+pub fn pool_release_spare() -> usize {
+    // Mission 153: and the tessellation's kept slot pages
+    ruffle_render::tessellator::wiiflash_m153_scratch::release();
+    crate::m124pool::release_spare(pool_page_free)
 }
 
 /// Mission 100: why the overflow tiers declined the last request (crate::m100 OVF_* codes; 0 = held or not tried).
@@ -253,6 +571,9 @@ unsafe fn small_overflow(l: Layout, zero: bool) -> *mut u8 {
     if !SMALL_ON.load(Relaxed) || !OVF_ON.load(Relaxed) || !ON.load(Acquire) {
         return refuse(6);
     }
+    if M153_SHARE.load(Relaxed) {
+        return unsafe { shared(l, zero, false) };
+    }
     let min = if TINY_ON.load(Relaxed) { TINY_MIN } else { SMALL_MIN };
     if l.size() < TINY_MIN && SLAB_ON.load(Relaxed) {
         // Mission 116 (G10): below 256 B the slab tier serves it from 64 KiB region slabs (exact size classes)
@@ -296,6 +617,223 @@ unsafe fn small_overflow(l: Layout, zero: bool) -> *mut u8 {
     }
 }
 
+// ------------------------------------------------------------------------------------- Mission 153 shared region memory
+/// Mission 153 (B2/B3/B5): the region's free gaps are ordinary memory for every request below 64 KiB that newlib refuses.
+/// Physical FATAL of beta 1.52 (FPAW2, bonus room): a 4,096-byte Vec refused with 15,913 KiB free in 25 gaps of the region
+/// (largest 10,123 KiB), because the small tier stopped at a fixed 2 MiB (SMALL_CAP). Now:
+/// - up to SLAB2_LIMIT bytes: blocks of one size class cut from 64 KiB slabs (one gap split per slab, not per block; a slab
+///   whose last block is freed goes back to the region at once); larger ones: a gap of their own;
+/// - bounded by SHARE_MAX bytes instead of 2 MiB; the last gap of 512 KiB and the free-table reserve stay for graphics;
+/// - `critical` (nothing else is left and the caller may be infallible): any gap that fits;
+/// - a request held while the region has plenty (`calm`) is no longer an alarm for the pressure controller (it evicted
+///   textures and caches after every such request, which then had to be rebuilt).
+/// Nothing is reserved in advance and live blocks never move. m153-share-off.txt = the M94/M96/M116 tiers.
+pub static M153_SHARE: AtomicBool = AtomicBool::new(true);
+/// Pool pages from the region (m153-poolpages-off.txt).
+pub static M153_POOLPAGES: AtomicBool = AtomicBool::new(true);
+/// Most bytes the region lends to requests below 64 KiB (slabs + own gaps + pool pages); the critical pass ignores it.
+pub const SHARE_MAX: usize = 12 << 20;
+/// "Plenty": a held request leaves at least this much free, with a gap of CALM_GAP.
+const CALM_FREE: u64 = 4 << 20;
+const CALM_GAP: u32 = 1 << 20;
+const CRITICAL_TABLE_STOP: usize = 1000;
+/// Free-table entries never used up by lent blocks (Region::may_lend); fewer for the critical pass.
+const LEND_SPARE: usize = 256;
+const LEND_SPARE_CRITICAL: usize = 32;
+/// Region pages lent to the small-object pool now / most at once.
+static RG_PAGES: AtomicU32 = AtomicU32::new(0);
+static RG_PAGES_PEAK: AtomicU32 = AtomicU32::new(0);
+/// Requests held although the region was short, and critical passes (crate::m94::refusals).
+static M153_HARD: AtomicU32 = AtomicU32::new(0);
+pub mod m153n {
+    pub const HELD: usize = 0;
+    pub const HELD_CALM: usize = 1;
+    pub const CRITICAL: usize = 2;
+    pub const POOL_PAGES: usize = 3;
+    pub const MEMO_HELD: usize = 4;
+    pub const MEMO_SET: usize = 5;
+    pub const REFUSED: usize = 6;
+    pub const INPLACE: usize = 7;
+}
+pub static M153_N: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static SHARE_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn calm(r: &Region) -> bool {
+    r.free_bytes() >= CALM_FREE && r.largest_free() >= CALM_GAP
+}
+/// Region bytes lent to requests below 64 KiB now.
+pub fn shared_live() -> usize {
+    SM_LIVE.load(Relaxed) + SLAB_LIVE_SLABS.load(Relaxed) as usize * SLAB_SIZE as usize + RG_PAGES.load(Relaxed) as usize * crate::m124pool::PAGE
+}
+/// What the pressure controller counts of the held requests.
+pub fn m153_hard() -> u32 {
+    M153_HARD.load(Relaxed)
+}
+/// [lent now, most lent, pool pages now, most pool pages, slabs now, most slabs]
+pub fn m153_live() -> [usize; 6] {
+    [shared_live(), SHARE_PEAK.load(Relaxed), RG_PAGES.load(Relaxed) as usize, RG_PAGES_PEAK.load(Relaxed) as usize,
+     SLAB_LIVE_SLABS.load(Relaxed) as usize, SLAB_PEAK.load(Relaxed) as usize]
+}
+
+/// One request below 64 KiB from the region's gaps (see M153_SHARE).
+#[cold]
+#[inline(never)]
+unsafe fn shared(l: Layout, zero: bool, critical: bool) -> *mut u8 {
+    let refuse = |i: usize| {
+        SM_REFUSED[i].fetch_add(1, Relaxed);
+        M153_N[m153n::REFUSED].fetch_add(1, Relaxed);
+        LAST_OVF.store(crate::m100::OVF_TIER_SMALL | i, Relaxed);
+        std::ptr::null_mut()
+    };
+    if !SMALL_ON.load(Relaxed) || !OVF_ON.load(Relaxed) || !ON.load(Acquire) {
+        return refuse(6);
+    }
+    if l.align() > ALIGN as usize {
+        return refuse(1);
+    }
+    let size = l.size().max(1) as u32;
+    let (keep, stop) = if critical { (u32::MAX, CRITICAL_TABLE_STOP) } else { (SMALL_KEEP_LARGEST, SMALL_TABLE_STOP) };
+    let spare = if critical { LEND_SPARE_CRITICAL } else { LEND_SPARE };
+    let mut slab = false;
+    let mut c = true;
+    let mut got = None;
+    if size as usize <= SLAB2_LIMIT && SLAB_ON.load(Relaxed) {
+        let block = slab_class(size, l.align() as u32);
+        let grow = critical || shared_live() + SLAB_SIZE as usize <= SHARE_MAX;
+        got = with(|r, _| {
+            // SAFETY: inside the critical section
+            let t = unsafe { &mut *SLABS.0.get() };
+            let a = slab_get(t, r, block, grow && r.may_lend(spare), keep, stop);
+            c = calm(r);
+            a
+        });
+        slab = got.is_some();
+    }
+    if got.is_none() {
+        if !critical && shared_live() + size as usize > SHARE_MAX {
+            return refuse(2);
+        }
+        match with(|r, _| {
+            if !r.may_lend(spare) {
+                return Err(SmallRefusal::Table);
+            }
+            r.alloc_in_gap(size, keep, stop).map(|a| (a, calm(r)))
+        }) {
+            Ok((a, k)) => {
+                got = Some(a);
+                c = k;
+            }
+            Err(SmallRefusal::NoGap) => return refuse(3),
+            Err(SmallRefusal::Table) => return refuse(4),
+            Err(SmallRefusal::LastLargeGap) => return refuse(5),
+        }
+    }
+    let Some(a) = got else { return refuse(3) };
+    let p = (BASE.load(Relaxed) + a as usize) as *mut u8;
+    if zero {
+        unsafe { std::ptr::write_bytes(p, 0, l.size()) };
+    }
+    SM_N.fetch_add(1, Relaxed);
+    SM_BYTES.fetch_add(l.size(), Relaxed);
+    if l.size() < SMALL_MIN {
+        TINY_N.fetch_add(1, Relaxed);
+        TINY_BYTES.fetch_add(l.size(), Relaxed);
+    }
+    if slab {
+        SLAB_N.fetch_add(1, Relaxed);
+    } else if small_tier(&l) {
+        let live = SM_LIVE.fetch_add(l.size(), Relaxed) + l.size();
+        SM_PEAK.fetch_max(live, Relaxed);
+    }
+    SHARE_PEAK.fetch_max(shared_live(), Relaxed);
+    M153_N[m153n::HELD].fetch_add(1, Relaxed);
+    if c && !critical {
+        M153_N[m153n::HELD_CALM].fetch_add(1, Relaxed);
+    } else {
+        M153_HARD.fetch_add(1, Relaxed);
+    }
+    p
+}
+
+/// Mission 153 (B6): the smallest size newlib refused since it last had memory back (usize::MAX = none), and the bytes
+/// freed to it since. A request of that size or more goes to the region first; if the region declines, newlib is asked as
+/// always: nothing is ever refused because of this note. Progress = as many bytes freed to newlib as were refused.
+/// (Physical FATAL of beta 1.52: 2,735 of 3,121 sbrk calls had failed.) m153-memo-off.txt = every request asks newlib first.
+pub static M153_MEMO: AtomicBool = AtomicBool::new(true);
+static MEMO: AtomicUsize = AtomicUsize::new(usize::MAX);
+static MEMO_FREED: AtomicUsize = AtomicUsize::new(0);
+#[inline]
+fn memo_hopeless(size: usize) -> bool {
+    size >= MEMO.load(Relaxed)
+}
+#[cold]
+fn memo_note(size: usize) {
+    if M153_MEMO.load(Relaxed) && M153_SHARE.load(Relaxed) {
+        MEMO.fetch_min(size, Relaxed);
+        MEMO_FREED.store(0, Relaxed);
+        M153_N[m153n::MEMO_SET].fetch_add(1, Relaxed);
+    }
+}
+/// `size` bytes went back to newlib.
+#[inline]
+fn memo_freed(size: usize) {
+    let m = MEMO.load(Relaxed);
+    if m != usize::MAX && MEMO_FREED.fetch_add(size, Relaxed) + size >= m {
+        MEMO.store(usize::MAX, Relaxed);
+    }
+}
+/// Memory went back by another way (a trim, the end of a game).
+pub fn m153_memo_clear() {
+    MEMO.store(usize::MAX, Relaxed);
+}
+
+/// Largest request served from slabs, and the block size for `n` bytes: 16-byte steps to 256, then four steps per
+/// doubling (at most a fifth of a block unused); blocks above 256 bytes are multiples of 64, so aligned to 32.
+pub const SLAB2_LIMIT: usize = 8 << 10;
+fn slab_class(n: u32, align: u32) -> u32 {
+    if n <= 256 {
+        return ((n + 15) & !15).next_multiple_of(align.max(16));
+    }
+    let k = 31 - (n - 1).leading_zeros();
+    let step = 1u32 << (k - 2);
+    (n + step - 1) & !(step - 1)
+}
+/// A block of class `block`: from the slab with room at the highest address (the region gives memory back at its low
+/// end), else from a new slab (`grow`).
+fn slab_get(t: &mut Slabs2, r: &mut Region, block: u32, grow: bool, keep: u32, stop: usize) -> Option<u32> {
+    let base = BASE.load(Relaxed);
+    for e in t.s[..t.n].iter_mut().rev() {
+        if e.block == block && let Some(a) = slab_take(e, base) {
+            return Some(a);
+        }
+    }
+    if !grow || t.n == SLAB_MAX {
+        return None;
+    }
+    let start = r.alloc_in_gap(SLAB_SIZE, keep, stop).ok()?;
+    let i = t.s[..t.n].partition_point(|e| e.start < start);
+    t.s.copy_within(i..t.n, i + 1);
+    t.s[i] = Slab { start, block, live: 0, bump: 0, free: SLAB_NONE };
+    t.n += 1;
+    SLAB_TAKEN.fetch_add(1, Relaxed);
+    let n = SLAB_LIVE_SLABS.fetch_add(1, Relaxed) + 1;
+    SLAB_PEAK.fetch_max(n, Relaxed);
+    slab_take(&mut t.s[i], base)
+}
+/// Index of the slab holding region address `a`.
+fn slab_find(t: &Slabs2, a: u32) -> Option<usize> {
+    let i = t.s[..t.n].partition_point(|e| e.start <= a);
+    (i > 0 && a < t.s[i - 1].start + SLAB_SIZE).then(|| i - 1)
+}
+/// Block size of `p` when it is a slab block.
+#[cold]
+#[inline(never)]
+fn slab_block(p: *mut u8) -> Option<usize> {
+    let a = (p as usize - BASE.load(Relaxed)) as u32;
+    // SAFETY: inside the critical section
+    with(|_, _| unsafe { let t = &*SLABS.0.get(); slab_find(t, a).map(|i| t.s[i].block as usize) })
+}
+
 // ------------------------------------------------------------------------------------------ Mission 116 slab tier
 /// Mission 116 (G10): newlib refusals below TINY_MIN bytes (AVM1 objects, strings, small Vecs: the SM63 attract-demo
 /// FATAL was a 168-byte request while the region had ~6 MB free and newlib had no piece left) are served from slabs:
@@ -306,7 +844,9 @@ unsafe fn small_overflow(l: Layout, zero: bool) -> *mut u8 {
 /// region's critical section (no allocation). Every request reaching it was refused by newlib first. Off switch:
 /// sd:/wiiflash/m116-slab-off.txt / m116-off.txt = M115 (refused below 256 B).
 pub const SLAB_SIZE: u32 = 64 << 10;
-pub const SLAB_MAX: usize = 48;
+/// (Mission 153: 192 entries = the 12 MiB of SHARE_MAX, kept in address order; the M116 limit of 48 with m153-share-off.txt)
+pub const SLAB_MAX: usize = 192;
+const SLAB_MAX_M116: usize = 48;
 const SLAB_NONE: u32 = u32::MAX;
 static SLAB_ON: AtomicBool = AtomicBool::new(true);
 pub fn set_slab(on: bool) {
@@ -337,10 +877,14 @@ struct Slab {
     /// free list head (region address of a freed block; its first 4 bytes hold the next one)
     free: u32,
 }
-struct Slabs(UnsafeCell<[Slab; SLAB_MAX]>);
+struct Slabs2 {
+    s: [Slab; SLAB_MAX],
+    n: usize,
+}
+struct Slabs(UnsafeCell<Slabs2>);
 // SAFETY: only touched inside the region's critical section (`with`).
 unsafe impl Sync for Slabs {}
-static SLABS: Slabs = Slabs(UnsafeCell::new([Slab { start: SLAB_NONE, block: 0, live: 0, bump: 0, free: SLAB_NONE }; SLAB_MAX]));
+static SLABS: Slabs = Slabs(UnsafeCell::new(Slabs2 { s: [Slab { start: SLAB_NONE, block: 0, live: 0, bump: 0, free: SLAB_NONE }; SLAB_MAX], n: 0 }));
 
 /// Takes one block from `e` (free list first, then never-used space).
 fn slab_take(e: &mut Slab, base: usize) -> Option<u32> {
@@ -372,20 +916,8 @@ unsafe fn slab_alloc(l: Layout, zero: bool) -> *mut u8 {
     let got = with(|r, _| {
         // SAFETY: inside the critical section
         let t = unsafe { &mut *SLABS.0.get() };
-        for e in t.iter_mut() {
-            if e.start != SLAB_NONE && e.block == block {
-                if let Some(a) = slab_take(e, base) {
-                    return Some(a);
-                }
-            }
-        }
-        let slot = t.iter().position(|e| e.start == SLAB_NONE)?;
-        let start = r.alloc_in_gap(SLAB_SIZE, SMALL_KEEP_LARGEST, SMALL_TABLE_STOP).ok()?;
-        t[slot] = Slab { start, block, live: 0, bump: 0, free: SLAB_NONE };
-        SLAB_TAKEN.fetch_add(1, Relaxed);
-        let n = SLAB_LIVE_SLABS.fetch_add(1, Relaxed) + 1;
-        SLAB_PEAK.fetch_max(n, Relaxed);
-        slab_take(&mut t[slot], base)
+        let grow = t.n < SLAB_MAX_M116;
+        slab_get(t, r, block, grow, SMALL_KEEP_LARGEST, SMALL_TABLE_STOP)
     });
     match got {
         Some(a) => {
@@ -412,13 +944,14 @@ unsafe fn slab_free(p: *mut u8) -> bool {
     with(|r, h| {
         // SAFETY: inside the critical section
         let t = unsafe { &mut *SLABS.0.get() };
-        let Some(e) = t.iter_mut().find(|e| e.start != SLAB_NONE && a >= e.start && a < e.start + SLAB_SIZE) else {
-            return false;
-        };
+        let Some(i) = slab_find(t, a) else { return false };
+        let e = &mut t.s[i];
+        debug_assert!((a - e.start) % e.block == 0 && e.live > 0);
         e.live -= 1;
         if e.live == 0 {
             let start = e.start;
-            *e = Slab { start: SLAB_NONE, block: 0, live: 0, bump: 0, free: SLAB_NONE };
+            t.s.copy_within(i + 1..t.n, i);
+            t.n -= 1;
             r.free(start, SLAB_SIZE, &mut HookArena(h));
             SLAB_RETURNED.fetch_add(1, Relaxed);
             SLAB_LIVE_SLABS.fetch_sub(1, Relaxed);
@@ -451,9 +984,13 @@ pub unsafe fn dealloc(p: *mut u8, l: Layout) {
     if crate::m101_trace::take_dealloc(p) {
         return; // Mission 101 (PC trace): the traced SWF body's own VirtualAlloc region
     }
+    if unsafe { crate::m124pool::free(p, l.size(), pool_page_free) } {
+        return;
+    }
     if owns(p) {
         // Mission 116 (G10): a slab block (only blocks below TINY_MIN can be; the table says for sure)
-        if l.size() < TINY_MIN && SLAB_LIVE_SLABS.load(Relaxed) != 0 && unsafe { slab_free(p) } {
+        // (Mission 153: up to SLAB2_LIMIT)
+        if l.size() <= SLAB2_LIMIT && SLAB_LIVE_SLABS.load(Relaxed) != 0 && unsafe { slab_free(p) } {
             return;
         }
         if small_tier(&l) {
@@ -463,7 +1000,8 @@ pub unsafe fn dealloc(p: *mut u8, l: Layout) {
         with(|r, h| r.free(a, l.size() as u32, &mut HookArena(h)));
         return;
     }
-    unsafe { sys::dealloc(p, l) }
+    unsafe { sys::dealloc(p, l) };
+    memo_freed(l.size());
 }
 
 /// # Safety
@@ -473,6 +1011,29 @@ pub unsafe fn realloc(p: *mut u8, l: Layout, new: usize) -> *mut u8 {
     #[cfg(windows)]
     if let Some(q) = crate::m101_trace::take_realloc(p, &l, new) {
         return q;
+    }
+    // Mission 124 (D): a pool block stays where it is while the new size fits its block; else move (alloc, copy, free)
+    if let Some(block) = crate::m124pool::owns(p, l.size()) {
+        if new <= block && new <= crate::m124pool::MAX_LIMIT && (new * 2 > block || new < 8) {
+            crate::m124pool::note_resize(l.size(), new);
+            return p;
+        }
+        let nl = unsafe { Layout::from_size_align_unchecked(new, l.align()) };
+        let q = unsafe { alloc(nl, false) };
+        if !q.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(p, q, l.size().min(new));
+                dealloc(p, l);
+            }
+        }
+        return q;
+    }
+    // Mission 153: a slab block stays while the new size fits it (and uses more than half of it)
+    if l.size() <= SLAB2_LIMIT && new <= SLAB2_LIMIT && SLAB_LIVE_SLABS.load(Relaxed) != 0 && owns(p)
+        && let Some(b) = slab_block(p) && new <= b && new * 2 > b
+    {
+        M153_N[m153n::INPLACE].fetch_add(1, Relaxed);
+        return p;
     }
     if owns(p) || wants(&l, new) {
         // region involved: allocate, copy, free (what std does for over-aligned layouts anyway)
@@ -490,7 +1051,8 @@ pub unsafe fn realloc(p: *mut u8, l: Layout, new: usize) -> *mut u8 {
     if q.is_null() && new > l.size() {
         // Mission 92: newlib could not grow it (p is still valid): move it into the region if that has room.
         let nl = unsafe { Layout::from_size_align_unchecked(new, l.align()) };
-        let r = unsafe { overflow(nl, false) };
+        memo_note(new);
+        let r = unsafe { if M153_SHARE.load(Relaxed) { rescue(nl, false) } else { overflow(nl, false) } };
         if !r.is_null() {
             unsafe {
                 std::ptr::copy_nonoverlapping(p, r, l.size());
@@ -520,6 +1082,21 @@ pub fn stats() -> [u64; 18] {
         [r.span() as u64, r.live as u64, r.blocks as u64, r.free_bytes(), r.free_count() as u64, r.largest_free() as u64,
          r.peak_span as u64, r.allocs, r.frees, r.fallbacks[0], r.fallbacks[1], r.fallbacks[2], r.fallbacks[3], r.returned,
          r.lost, DECLINED_MAX.load(Relaxed) as u64, r.foreign, r.adopted]
+    })
+}
+
+/// Mission 141 (A2 census): [lo, hi, lowest live block address (0 = empty), live, blocks, free bytes inside]. The
+/// region can give memory back to newlib only down to its lowest live block: everything below that block's end and
+/// above newlib's top is the "arena left" part of the largest obtainable block.
+pub fn m141_census() -> [u32; 6] {
+    if !ON.load(Acquire) {
+        return [0; 6];
+    }
+    with(|r, _| {
+        let mut f = [(0u32, 0u32); 1];
+        let n = r.free_spans(&mut f);
+        let lowest = if r.blocks == 0 { 0 } else if n == 1 && f[0].0 == r.lo { f[0].0 + f[0].1 } else { r.lo };
+        [r.lo, r.hi, lowest, r.live, r.blocks, r.free_bytes().min(u32::MAX as u64) as u32]
     })
 }
 
@@ -582,10 +1159,24 @@ mod m92_overflow_tests {
     use super::*;
     /// The region is global: tests that use it run one at a time.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Mission 153: these tests describe the 1.52 tiers (now the m153-share-off path).
+    struct Old152(bool, bool);
+    impl Old152 {
+        fn on() -> Self {
+            Self(M153_SHARE.swap(false, Relaxed), M153_MEMO.swap(false, Relaxed))
+        }
+    }
+    impl Drop for Old152 {
+        fn drop(&mut self) {
+            M153_SHARE.store(self.0, Relaxed);
+            M153_MEMO.store(self.1, Relaxed);
+        }
+    }
 
     #[test]
     fn m94_small_tier_holds_refused_small_blocks_in_existing_gaps() {
         let _l = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _old = Old152::on();
         if !installed() {
             assert!(install_pc_simulation(8 << 20));
         }
@@ -643,6 +1234,7 @@ mod m92_overflow_tests {
     #[test]
     fn m96_tiny_tier_holds_refused_requests_below_16k() {
         let _l = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _old = Old152::on();
         if !installed() {
             assert!(install_pc_simulation(8 << 20));
         }
@@ -699,6 +1291,7 @@ mod m92_overflow_tests {
     #[test]
     fn m116_slab_tier_serves_refused_tiny_requests() {
         let _l = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _old = Old152::on();
         if !installed() {
             assert!(install_pc_simulation(8 << 20));
         }
@@ -782,6 +1375,7 @@ mod m92_overflow_tests {
     #[test]
     fn m94_small_tier_live_cap() {
         let _l = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _old = Old152::on();
         if !installed() {
             assert!(install_pc_simulation(8 << 20));
         }
@@ -853,21 +1447,32 @@ mod sys {
     #[inline]
     pub unsafe fn alloc(l: Layout, zero: bool) -> *mut u8 {
         #[cfg(target_os = "rvl-ios")]
-        return unsafe { if zero { System.alloc_zeroed(l) } else { System.alloc(l) } };
+        {
+            let p = unsafe { if zero { System.alloc_zeroed(l) } else { System.alloc(l) } };
+            if crate::m124pool::SITES { crate::m124pool::sites::big(p, l.size()); }
+            return p;
+        }
         #[cfg(not(target_os = "rvl-ios"))]
         return unsafe { crate::wiimodel::alloc(l, zero) };
     }
     #[inline]
     pub unsafe fn dealloc(p: *mut u8, l: Layout) {
         #[cfg(target_os = "rvl-ios")]
-        unsafe { System.dealloc(p, l) };
+        {
+            if crate::m124pool::SITES { crate::m124pool::sites::big_free(p); }
+            unsafe { System.dealloc(p, l) };
+        }
         #[cfg(not(target_os = "rvl-ios"))]
         unsafe { crate::wiimodel::dealloc(p, l) };
     }
     #[inline]
     pub unsafe fn realloc(p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         #[cfg(target_os = "rvl-ios")]
-        return unsafe { System.realloc(p, l, new) };
+        {
+            let q = unsafe { System.realloc(p, l, new) };
+            if crate::m124pool::SITES && !q.is_null() { crate::m124pool::sites::big_free(p); crate::m124pool::sites::big(q, new); }
+            return q;
+        }
         #[cfg(not(target_os = "rvl-ios"))]
         return unsafe { crate::wiimodel::realloc(p, l, new) };
     }

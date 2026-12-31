@@ -42,6 +42,7 @@ macro_rules! avm_debug {
 }
 
 pub mod activation;
+pub mod wiiflash_m128_jit; // Mission 128 (E): experimental AVM2 -> PowerPC translator
 mod amf;
 pub mod api_version;
 mod array;
@@ -59,6 +60,8 @@ mod flv;
 mod function;
 pub mod globals;
 mod index;
+pub(crate) mod m155_lean;
+pub(crate) mod m155_native; // Mission 155 (D1)
 mod metadata;
 mod method;
 mod multiname;
@@ -69,6 +72,9 @@ mod optimizer;
 mod parameters;
 pub mod property;
 mod property_map;
+pub mod packed_value; // WiiFlash Mission 130 (B3)
+#[cfg(feature = "wiiflash_split_slots")]
+mod m156_slots; // WiiFlash Mission 156 (F1)
 mod qname;
 mod regexp;
 mod scope;
@@ -172,6 +178,10 @@ pub struct Avm2<'gc> {
     /// currently present on the display list. This list keeps track of that.
     broadcast_list: FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>,
 
+    /// WiiFlash Mission 155 (A1): which broadcast events ever got a listener (1 enterFrame, 2 frameConstructed,
+    /// 4 exitFrame, 8 any other).
+    m155_heard: u8,
+
     alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
     class_to_alias_map: FnvHashMap<Class<'gc>, AvmString<'gc>>,
 
@@ -238,6 +248,7 @@ impl<'gc> Avm2<'gc> {
             native_custom_constructor_table: Default::default(),
             native_fast_call_list: Default::default(),
             broadcast_list: Default::default(),
+            m155_heard: 0,
 
             alias_to_class_map: Default::default(),
             class_to_alias_map: Default::default(),
@@ -401,6 +412,16 @@ impl<'gc> Avm2<'gc> {
     ///
     /// Attempts to register the same listener for the same event will also do
     /// nothing.
+    /// WiiFlash Mission 155 (A1): no object ever listened to this broadcast event (bit of `m155_heard`), so creating
+    /// and broadcasting it would do nothing.
+    pub fn m155_no_listener(&self, bit: u8) -> bool {
+        let none = self.m155_heard & bit == 0 && crate::wiiflash_m155::quiet_events();
+        if none {
+            crate::wiiflash_m155::EVENTS_SAVED.add(1);
+        }
+        none
+    }
+
     pub fn register_broadcast_listener(
         context: &mut UpdateContext<'gc>,
         object: Object<'gc>,
@@ -410,6 +431,16 @@ impl<'gc> Avm2<'gc> {
             return;
         }
 
+        // Mission 155 (A1)
+        context.avm2.m155_heard |= if &event_name == b"enterFrame" {
+            1
+        } else if &event_name == b"frameConstructed" {
+            2
+        } else if &event_name == b"exitFrame" {
+            4
+        } else {
+            8
+        };
         let bucket = context.avm2.broadcast_list.entry(event_name).or_default();
 
         for entry in bucket.iter() {
@@ -535,7 +566,27 @@ impl<'gc> Avm2<'gc> {
         movie: SwfMovie<'gc>,
     ) -> Result<Option<Script<'gc>>, Error<'gc>> {
         let _memtag = crate::memtag::scope(crate::memtag::ABC);
-        let mut reader = Reader::new(data);
+        let abc_at = crate::wiiflash_m120::abc_in_movie(data, movie);
+        // WiiFlash Mission 156 (E1): a program kept compressed is unpacked whole for this one reading
+        let mut m156_whole: Vec<u8> = Vec::new();
+        let data = if swf::wiiflash_pack::abc::is_packed(data) {
+            let mut w = swf::wiiflash_pack::abc::whole(data, &[]);
+            if w.is_none() {
+                context.renderer.wiiflash_reclaim(swf::wiiflash_pack::abc::MAX);
+                w = swf::wiiflash_pack::abc::whole(data, &[]);
+            }
+            let Some(w) = w else {
+                let n = movie.url().to_string();
+                crate::loader::wiiflash_m147_load::note_abc_failure(&n, data.len());
+                let mut activation = Activation::from_nothing(context);
+                return Err(make_error_1107(&mut activation));
+            };
+            m156_whole = w;
+            &m156_whole[..]
+        } else {
+            data
+        };
+        let mut reader = if abc_at.is_some() { Reader::new_wiiflash_ranges(data) } else { Reader::new(data) };
         let _parse_tag = crate::memtag::scope(crate::memtag::ABC_PARSE); // Mission 115: parse vs translation (PC memprof)
         let abc = reader.read();
         drop(_parse_tag);
@@ -548,11 +599,21 @@ impl<'gc> Avm2<'gc> {
                 let mut activation = Activation::from_nothing(context);
                 return Err(make_error_1027(&mut activation, method_index, method_count));
             }
+            // WiiFlash Mission 149 (E3): out of memory is not invalid bytecode: a controlled failure, told to the player
+            // (on-screen notice, as a movie that cannot be loaded); the script raises the same VerifyError as before
+            Err(AbcParseError::OutOfMemory { bytes }) => {
+                let n = movie.url().to_string();
+                crate::loader::wiiflash_m147_load::note_abc_failure(&n, bytes);
+                let mut activation = Activation::from_nothing(context);
+                return Err(make_error_1107(&mut activation));
+            }
             Err(_) => {
                 let mut activation = Activation::from_nothing(context);
                 return Err(make_error_1107(&mut activation));
             }
         };
+
+        drop(std::mem::take(&mut m156_whole)); // its parts are taken from the movie's packed data from now on
 
         let mut activation = Activation::from_domain(context, domain);
         // Make sure we have the correct domain for code that tries to access it
@@ -564,7 +625,7 @@ impl<'gc> Avm2<'gc> {
         }
 
         let num_scripts = abc.scripts.len();
-        let tunit = TranslationUnit::from_abc(abc, domain, name, movie, activation.gc());
+        let tunit = TranslationUnit::from_abc(abc, domain, name, movie, abc_at, activation.gc());
         // WiiFlash Mission 116 (R3): game ABCs register their class and definition names only; a class or script is
         // built when a lookup first needs it (avm2/domain.rs WIIFLASH_M116_LAZY_ABC). The script to run now (not
         // LAZY_INITIALIZE) is loaded here as before. Off = every class and script loaded now (Ruffle's eager path).
@@ -611,7 +672,8 @@ impl<'gc> Avm2<'gc> {
         domain: Domain<'gc>,
         movie: SwfMovie<'gc>,
     ) {
-        let mut reader = Reader::new(data);
+        let abc_at = crate::wiiflash_m120::abc_in_movie(data, movie);
+        let mut reader = if abc_at.is_some() { Reader::new_wiiflash_ranges(data) } else { Reader::new(data) };
         let abc = {
             let _t = crate::memtag::scope(crate::memtag::AVM2G_PARSE);
             match reader.read() {
@@ -626,7 +688,7 @@ impl<'gc> Avm2<'gc> {
         // domain using `activation.domain()`
         activation.set_outer(ScopeChain::new(domain));
 
-        let tunit = TranslationUnit::from_abc(abc, domain, None, movie, activation.gc());
+        let tunit = TranslationUnit::from_abc(abc, domain, None, movie, abc_at, activation.gc());
 
         globals::init_early_classes(&mut activation, tunit).expect("Early classes should load");
 
@@ -778,4 +840,9 @@ pub trait Avm2StrRepresentable: Sized {
         &self,
         context: &impl crate::string::HasStringContext<'gc>,
     ) -> AvmString<'gc>;
+}
+
+/// WiiFlash Mission 131: bytes of one method's GC data (see `crate::wiiflash_m129::m131_method_size`).
+pub(crate) fn wiiflash_m131_method_size() -> usize {
+    method::Method::m131_data_size()
 }

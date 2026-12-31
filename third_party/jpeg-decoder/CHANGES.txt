@@ -1,0 +1,15 @@
+jpeg-decoder 0.3.2, as modified for SWFii (the Wii Flash player). Licence unchanged: MIT OR Apache-2.0 (LICENSE-MIT,
+LICENSE-APACHE in this folder). Upstream: https://github.com/image-rs/jpeg-decoder (crates.io jpeg-decoder 0.3.2).
+CHANGES-DIFF.txt (in the source zip shipped with SWFii) holds the complete change against the upstream crate.
+
+Changes (all in src/):
+- Mission 47: images are always decoded on the calling thread (the Wii's libogc threads cannot be detached).
+- Mission 49: optional 4-bytes-per-pixel output for 3-component images; optional release of progressive coefficient
+  buffers while decoding.
+- Mission 122: wiiflash_decode_rows - output rows handed to the caller one at a time (no whole output image).
+- Mission 133: WiiflashPlanes - a decoded image kept as its component planes; rows produced on demand.
+- Mission 138: reuse of the per-row upsampler line buffers and coefficient rows (fewer allocations).
+- Mission 142: WiiflashStream - baseline images decoded one MCU row strip at a time as rows are pulled; windowed
+  upsampling over the planes.
+- Mission 145: exact PowerPC-friendly rewrites (same output for every input): YCbCr line conversion over equal-length
+  slices with a branchless clamp, H2V2 upsampling without per-sample bounds checks, branchless IDCT clamp.

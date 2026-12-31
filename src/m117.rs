@@ -23,7 +23,7 @@ pub static KBD_POINTER: AtomicBool = AtomicBool::new(true);
 pub static SILENT_BOOT: AtomicBool = AtomicBool::new(true);
 
 fn sw_at(dir: &str, name: &str) -> bool {
-    std::fs::metadata(format!("{dir}/{name}")).is_ok()
+    crate::devcfg::marker_in(dir, &format!("{name}"))
 }
 
 /// Reads the switches from `dir` (the Wii: "sd:/wiiflash", after the SD card is mounted).
@@ -97,7 +97,7 @@ pub fn session_start(main: &str, spoof: Option<&str>) {
     LOAD_LINES.store(0, Relaxed);
     TRACE_LINES.store(0, Relaxed);
     #[cfg(target_os = "rvl-ios")]
-    if multifile() {
+    if multifile() && crate::m145d::auto_on() {
         let mut h = format!("SWFii load log: {main}");
         if let Some(s) = spoof {
             h.push_str(&format!(" (reported URL {s})"));
@@ -114,7 +114,9 @@ pub fn session_start(main: &str, spoof: Option<&str>) {
 pub fn load_log(line: &str) {
     let n = LOAD_LINES.fetch_add(1, Relaxed);
     #[cfg(target_os = "rvl-ios")]
-    if n < LOAD_LOG_MAX {
+    if !crate::m145d::auto_on() {
+        // Mission 145 (I): no automatic load log
+    } else if n < LOAD_LOG_MAX {
         append("sd:/wiiflash/load-log.txt", line, false);
     } else if n == LOAD_LOG_MAX {
         append("sd:/wiiflash/load-log.txt", "(load log full: later requests are not written)", false);
@@ -141,7 +143,7 @@ pub fn trace_log(line: &str) {
 }
 
 // ---- M3 spoofed movie URL of the game being started (set by the Wii launcher / PC harness before build_player)
-static SPOOF: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub(crate) static SPOOF: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub fn set_spoof(u: Option<String>) {
     *SPOOF.lock().unwrap_or_else(|e| e.into_inner()) = u;
 }
@@ -152,7 +154,7 @@ pub fn spoof() -> Option<String> {
 /// M5: game-folder remarks of a list scan (invalid swfii.txt, ignored keys) go to SD:/wiiflash/folders-log.txt.
 pub fn folder_notes(notes: &[String]) {
     #[cfg(target_os = "rvl-ios")]
-    if swfii_txt() || crate::m118::auto_folders() {
+    if (swfii_txt() || crate::m118::auto_folders()) && crate::m145d::auto_on() {
         // Mission 118: also the automatic folder lines ("SD: folder ...") and the scan summary
         let lines: Vec<&String> = notes.iter().filter(|n| n.contains("swfii.txt") || n.contains("is not listed")
             || (crate::m118::auto_folders() && (n.contains(": folder ") || n.starts_with("Mission 118 scan")))).collect();

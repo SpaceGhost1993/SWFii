@@ -240,6 +240,28 @@ impl Metrics {
         self.0.total_gcs.get()
     }
 
+    /// WiiFlash Mission 124 (K): the artificial debt term (to put it back after a bounded collection slice).
+    pub fn wiiflash_artificial(&self) -> f64 {
+        self.0.artificial_debt.get()
+    }
+    /// WiiFlash Mission 124 (K): set the artificial debt term.
+    pub fn wiiflash_set_artificial(&self, v: f64) {
+        self.0.artificial_debt.set(v);
+    }
+    /// WiiFlash Mission 124 (K): set the artificial debt so that `allocation_debt()` is exactly `amount` work units
+    /// (marking/tracing/freeing credits, weighted by the pacing factors): the next `cycle_debt` does that much work and
+    /// returns (or returns earlier when the cycle ends). Works in every phase, Sleeping included (it wakes the collector).
+    pub fn wiiflash_force_debt(&self, amount: f64) {
+        let pacing = self.0.pacing.get();
+        let credits = self.0.marked_gcs.get() as f64 * pacing.mark_factor
+            + self.0.traced_gcs.get() as f64 * pacing.trace_factor
+            + self.0.remembered_gcs.get() as f64 * pacing.keep_factor
+            + self.0.dropped_gcs.get() as f64 * pacing.drop_factor
+            + self.0.freed_gcs.get() as f64 * pacing.free_factor;
+        let natural = self.0.allocated_gcs.get() as f64 - self.0.wakeup_amount.get();
+        self.0.artificial_debt.set(amount + credits - natural);
+    }
+
     /// Adjust the allocation debt artificially.
     #[inline]
     pub fn adjust_debt(&self, amt: f64) {
@@ -350,6 +372,72 @@ impl Metrics {
 }
 
 // Mission16: PC investigation only; no pacing, header, barrier or lifetime changes.
+/// Mission 120 (M1, diagnostic memprof builds only, PC and Wii): LIVE GC objects per Rust type, in plain statics so a
+/// debugger snapshot can read them (symbols `gc_arena::metrics::live_types::{NAME_PTR, NAME_LEN, COUNT, BYTES}`).
+/// Bytes = the GC allocation (header + value; the allocator's own chunk overhead is not included). Up to `CAP` types;
+/// the rest are summed in slot CAP-1 under the name "(other types)". Single-threaded use (the GC arena is not shared).
+#[cfg(feature = "wiiflash-live-types")]
+pub mod live_types {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    pub const CAP: usize = 160;
+    #[allow(clippy::declare_interior_mutable_const)]
+    const Z: AtomicUsize = AtomicUsize::new(0);
+    pub static NAME_PTR: [AtomicUsize; CAP] = [Z; CAP];
+    pub static NAME_LEN: [AtomicUsize; CAP] = [Z; CAP];
+    pub static COUNT: [AtomicUsize; CAP] = [Z; CAP];
+    pub static BYTES: [AtomicUsize; CAP] = [Z; CAP];
+    pub static USED: AtomicUsize = Z;
+    const OTHER: &str = "(other types)";
+    fn slot(name: &'static str) -> usize {
+        let p = name.as_ptr() as usize;
+        let used = USED.load(Relaxed);
+        for i in 0..used {
+            if NAME_PTR[i].load(Relaxed) == p {
+                return i;
+            }
+        }
+        // the same type can have several copies of its name string: compare the text too
+        for i in 0..used {
+            let (q, l) = (NAME_PTR[i].load(Relaxed), NAME_LEN[i].load(Relaxed));
+            if l == name.len() && unsafe { core::slice::from_raw_parts(q as *const u8, l) } == name.as_bytes() {
+                return i;
+            }
+        }
+        if used < CAP - 1 {
+            NAME_PTR[used].store(p, Relaxed);
+            NAME_LEN[used].store(name.len(), Relaxed);
+            USED.store(used + 1, Relaxed);
+            return used;
+        }
+        NAME_PTR[CAP - 1].store(OTHER.as_ptr() as usize, Relaxed);
+        NAME_LEN[CAP - 1].store(OTHER.len(), Relaxed);
+        CAP - 1
+    }
+    pub fn add(name: &'static str, bytes: usize) {
+        let i = slot(name);
+        COUNT[i].fetch_add(1, Relaxed);
+        BYTES[i].fetch_add(bytes, Relaxed);
+    }
+    pub fn sub(name: &'static str, bytes: usize) {
+        let i = slot(name);
+        COUNT[i].fetch_sub(1, Relaxed);
+        BYTES[i].fetch_sub(bytes, Relaxed);
+    }
+    /// (name, live count, live bytes), largest first.
+    pub fn rows() -> alloc::vec::Vec<(&'static str, usize, usize)> {
+        let n = if NAME_LEN[CAP - 1].load(Relaxed) > 0 { CAP } else { USED.load(Relaxed) };
+        let mut v: alloc::vec::Vec<_> = (0..n)
+            .filter(|&i| NAME_LEN[i].load(Relaxed) > 0)
+            .map(|i| {
+                let s = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(NAME_PTR[i].load(Relaxed) as *const u8, NAME_LEN[i].load(Relaxed))) };
+                (s, COUNT[i].load(Relaxed), BYTES[i].load(Relaxed))
+            })
+            .collect();
+        v.sort_by(|a, b| b.2.cmp(&a.2));
+        v
+    }
+}
+
 #[cfg(all(feature="wiiflash-types",target_os="rvl-ios"))]
 compile_error!("Type attribution is a PC-only diagnostic and must not enter the Wii build");
 #[cfg(feature="wiiflash-types")]

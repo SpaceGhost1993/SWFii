@@ -464,7 +464,23 @@ pub fn get_bytes<'gc>(
     let correct_header_length = ba_write.len() - 2;
     ba_write.set_position(correct_header_length);
     // WiiFlash Mission 118 (R4): media payloads the frontend keeps on the SD card are put back (the exact original body)
-    let wiiflash_body: std::borrow::Cow<'_, [u8]> = if swf::wiiflash_spill::active() {
+    // WiiFlash Mission 149 (A): a segmented body is given back whole in its original form (markers resolved)
+    let wiiflash_body: std::borrow::Cow<'_, [u8]> = if let Some(segs) = root.wiiflash_segs() {
+        let mut out = Vec::new();
+        let r = out.try_reserve_exact(segs.logical_len()).map_err(|_| "no memory".to_string()).and_then(|_| {
+            swf::wiiflash_seg::for_each_logical(root.data(), Some(segs), &mut |b| {
+                out.extend_from_slice(b);
+                Ok(())
+            }, &mut |c, p| swf::wiiflash_spill::expand_payload(c, p))
+        });
+        match r {
+            Ok(()) => std::borrow::Cow::Owned(out),
+            Err(e) => {
+                tracing::error!("LoaderInfo.bytes: the SWF body could not be put together ({e})");
+                std::borrow::Cow::Borrowed(root.data())
+            }
+        }
+    } else if swf::wiiflash_spill::active() {
         match swf::wiiflash_spill::expand(root.data()) {
             Ok(v) => std::borrow::Cow::Owned(v),
             Err(e) => {

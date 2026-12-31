@@ -571,7 +571,7 @@ impl<'gc> Avm1Function<'gc> {
 
         if let Some(before)=setup_before {crate::wiiflash_profile::setup_alloc(before,frame.gc().metrics().wiiflash_counters());}
         drop(_setup);
-        let result = frame.run_actions(self.data.clone());
+        let result = frame.run_actions_ref(&self.data); // Mission 140 (B): no SwfSlice clone per call
         if let Some(kept) = m63_kept {
             // Free again only while provably untouched; otherwise this function stops sharing for good.
             let reusable = if self.wiiflash_m109_locals && !self.wiiflash_m63_eligible && !self.wiiflash_m109_eligible {

@@ -4,7 +4,7 @@ use super::*;
 use core::ffi::c_char;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use wiiflash_gx::ogc::OgcDevice;
 use wiiflash_gx::device::GxDevice as _;
 
@@ -31,7 +31,8 @@ unsafe extern "C" {
     fn wiiflash_host_mem_raw(out: *mut u32);
     fn wiiflash_host_largest_block() -> u32;
     fn wiiflash_host_fatal() -> !;
-    fn wiiflash_host_vsync();
+    #[link_name = "wiiflash_host_vsync"]
+    fn wiiflash_host_vsync_c();
     fn wiiflash_host_audio_start() -> i32;
     fn wiiflash_host_audio_stop();
     fn wiiflash_host_audio_thread_prio();
@@ -64,6 +65,14 @@ unsafe extern "C" {
     fn wiiflash_m98_trim(pad: u32) -> u32;
     fn wiiflash_m98_stack_paint(on: u32);
     fn wiiflash_m98_stacks(out: *mut u32, n: u32) -> u32;
+}
+
+/// Mission 144 (B4): every menu, picker, prompt and game-list loop waits here once per retrace: each wait counts as
+/// start-up progress for the restart watchdog (a person choosing a controller after an automatic restart submits no GX
+/// frame and allocates nothing; physical beta 1.43: the watchdog called that a stall after 20 s).
+unsafe fn wiiflash_host_vsync() {
+    crate::m1161::ACT.fetch_add(1, Relaxed);
+    unsafe { wiiflash_host_vsync_c() }
 }
 
 /// Mission 98: thread stacks and how much of each was ever used (an upper bound: the top ~1 KiB and a 4 KiB margin at
@@ -101,7 +110,8 @@ pub extern "C" fn wiiflash_mem_context(out: *mut u32) {
     }
 }
 /// Mission 47: return addresses above the allocator at the last failure (map them with the ELF's symbol table).
-static FAIL_RA: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+/// Mission 150 (D1): 24 return addresses (was 8: the Raze 3 failure's 8 ended inside core::fmt, its caller unknown).
+static FAIL_RA: [AtomicU32; 24] = [const { AtomicU32::new(0) }; 24];
 /// sbrk event: seq, incr, ret, A1Lo, A2Lo, thread, loop, stage, 5 return addresses. Thread event: seq, stack, ok,
 /// thread, loop, stage, 5 return addresses.
 const SBRK_W: usize = 13;
@@ -147,7 +157,7 @@ fn audio_prio() {
 
 /// Audio state for the whole session (set once at startup).
 static AUDIO_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static AUDIO_NOTE: Mutex<String> = Mutex::new(String::new());
+pub(crate) static AUDIO_NOTE: Mutex<String> = Mutex::new(String::new());
 fn audio_on() -> bool {
     AUDIO_ON.load(Relaxed)
 }
@@ -186,9 +196,179 @@ fn emit(args: core::fmt::Arguments) {
     let _ = l.write_fmt(args);
     l.buf[l.len] = b'\n';
     l.buf[l.len + 1] = 0;
+    if CRASH_CAPTURE.load(Relaxed) {
+        crash_capture(&l.buf[..l.len + 1]); // Mission 141 (I): the FATAL screen's text, no allocation
+    }
     unsafe { wiiflash_host_puts(l.buf.as_ptr() as *const c_char) };
 }
 macro_rules! say { ($($t:tt)*) => { emit(format_args!($($t)*)) } }
+
+// ------------------------------------------------- Mission 141 (I): crash report text
+static CRASH_CAPTURE: AtomicBool = AtomicBool::new(false);
+static IN_OOM: AtomicBool = AtomicBool::new(false);
+struct CrashBuf(core::cell::UnsafeCell<[u8; 8192]>);
+// SAFETY: written only by the thread in the OOM hook (IN_OOM admits one), read after it stops writing.
+unsafe impl Sync for CrashBuf {}
+static CRASH_BUF: CrashBuf = CrashBuf(core::cell::UnsafeCell::new([0; 8192]));
+static CRASH_LEN: AtomicUsize = AtomicUsize::new(0);
+fn crash_capture(b: &[u8]) {
+    if b.first() == Some(&0x1b) {
+        return; // console control (clear screen)
+    }
+    let at = CRASH_LEN.load(Relaxed);
+    let n = b.len().min(8192 - at);
+    // SAFETY: see CrashBuf
+    unsafe { (&mut *CRASH_BUF.0.get())[at..at + n].copy_from_slice(&b[..n]) };
+    CRASH_LEN.store(at + n, Relaxed);
+}
+/// Mission 141 (I): the captured FATAL text to SD:/wiiflash/diagnostics/ (see m141::diag), when it is safe enough.
+fn m141_crash_save(largest: u32) {
+    CRASH_CAPTURE.store(false, Relaxed);
+    use crate::m141::diag;
+    if !diag::CRASH_ON.load(Relaxed) {
+        return;
+    }
+    // Mission 144 (K): the boot-time crash reserve goes back to the heap first (physical beta 1.43 JFC: no report could
+    // be saved after the heap ran out); then 48 KiB (writer stack, file structures) is enough
+    let largest = if crate::m144k::reserve_release() { unsafe { wiiflash_host_largest_block() }.max(largest) } else { largest };
+    // Mission 156 (L): the writer's stack is the reserve's other half; only without it the heap must have room for one
+    let stack = crate::m144k::crash_stack();
+    if stack.is_null() && largest < 48 << 10 {
+        diag::STATS[3].fetch_add(1, Relaxed);
+        say!(" crash report not saved (only {} KiB obtainable)", largest / 1024);
+        return;
+    }
+    // Mission 156 (L): the writer allocates nothing itself (static path, static text, plain open/write/close: libfat's own
+    // small file structure is all), tries twice, and leaves its step and error code behind. The physical 1.55.2 crash
+    // (Run 3, 16 KiB obtainable) only said "card busy or not writable", although a diagnostics write takes 50 ms there.
+    // The device's own lock decides who may use the card; a writer that waits for it is left alone after the bounded wait.
+    static PATH: CrashPath = CrashPath(core::cell::UnsafeCell::new([0; 64]));
+    let path: &'static [u8] = {
+        // SAFETY: one thread in the OOM hook (IN_OOM); the writer only reads it, after this
+        let p = unsafe { &mut *PATH.0.get() };
+        let mut l = StackLine { buf: [0; 240], len: 0 };
+        let _ = write!(l, "{}/crash-{:016x}.txt", diag::DIR, unsafe { wiiflash_m105_timebase() });
+        let n = l.len.min(63);
+        p[..n].copy_from_slice(&l.buf[..n]);
+        p[n] = 0;
+        // SAFETY: as above
+        unsafe { &(&*PATH.0.get())[..n + 1] }
+    };
+    CRASH_STEP.store(0, Relaxed);
+    // A short-lived writer (never joined: the process ends at this screen; libogc has no detach). Bounded wait.
+    let work = || {
+        // SAFETY: written before the thread exists (PATH above), only read here
+        let path: &'static [u8] = unsafe { &*PATH.0.get() };
+        CRASH_WRITER.store(unsafe { wiiflash_m156_thread() }, Relaxed);
+        for round in 0..2 {
+            // SAFETY: static, NUL-terminated path; static text of known length; the C side only stores the step
+            let r = unsafe { wiiflash_m156_crash_write(path.as_ptr() as *const c_char, CRASH_BUF.0.get() as *const u8, CRASH_LEN.load(Relaxed) as u32, &CRASH_STEP) };
+            if r == 0 {
+                CRASH_STEP.store(100, Relaxed);
+                return;
+            }
+            CRASH_ERR.store(r, Relaxed);
+            if round == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        }
+        CRASH_STEP.fetch_add(200, Relaxed);
+    };
+    extern "C" fn on_reserve(work: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        // SAFETY: `work` is the `fn()` passed to wiiflash_m156_start below
+        let f: fn() = unsafe { core::mem::transmute(work) };
+        f();
+        core::ptr::null_mut()
+    }
+    let started = if stack.is_null() {
+        let t = std::thread::Builder::new().name("m141-crash".into()).stack_size(32 << 10).spawn(work);
+        let ok = t.is_ok();
+        std::mem::forget(t);
+        ok
+    } else {
+        let f: fn() = work;
+        // SAFETY: a 32-byte aligned block of STACK_BYTES that nothing else uses and nobody frees; `f` captures nothing
+        unsafe { wiiflash_m156_start(on_reserve, f as *mut core::ffi::c_void, stack as *mut core::ffi::c_void, crate::m144k::STACK_BYTES as u32) == 0 }
+    };
+    // up to 3 s, and up to 8 s while the writer is getting further
+    let (mut seen, mut quiet, mut total) = (0, 0, 0);
+    while started && total < 160 && quiet < 60 {
+        let s = CRASH_STEP.load(Relaxed);
+        if s >= 100 {
+            break;
+        }
+        (seen, quiet) = if s != seen { (s, 0) } else { (seen, quiet + 1) };
+        total += 1;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let step = CRASH_STEP.load(Relaxed);
+    let ok = step == 100;
+    diag::STATS[if ok { 2 } else { 3 }].fetch_add(1, Relaxed);
+    if ok {
+        say!(" crash report saved: {}", core::str::from_utf8(&path[3..path.len() - 1]).unwrap_or("diagnostics"));
+    } else if !started {
+        say!(" crash report not saved (its writer could not start; {} KiB obtainable)", unsafe { wiiflash_host_largest_block() } / 1024);
+    } else {
+        let what = ["the writer did not run", "waiting for the card: opening the file", "waiting for the card: writing", "waiting for the card: closing"][(step % 100).min(3) as usize];
+        let refused = CRASH_REFUSED.load(Relaxed);
+        if refused != 0 {
+            say!(" crash report not saved ({} B refused in its writer, step {})", refused, step % 100);
+        } else if step >= 200 {
+            say!(" crash report not saved (card error {} at step {})", CRASH_ERR.load(Relaxed), step % 100);
+        } else {
+            say!(" crash report not saved ({what})");
+        }
+    }
+}
+struct CrashPath(core::cell::UnsafeCell<[u8; 64]>);
+// SAFETY: written by the one thread in the OOM hook before the writer thread exists, then only read
+unsafe impl Sync for CrashPath {}
+/// Mission 156 (L): step of the crash report writer (1 open, 2 write, 3 close, 100 done, 200 + step = failed twice), its
+/// last error code, its thread, and the size of a request refused inside it.
+static CRASH_STEP: AtomicU32 = AtomicU32::new(0);
+static CRASH_ERR: AtomicU32 = AtomicU32::new(0);
+static CRASH_WRITER: AtomicU32 = AtomicU32::new(0);
+static CRASH_REFUSED: AtomicU32 = AtomicU32::new(0);
+unsafe extern "C" {
+    fn wiiflash_m156_thread() -> u32;
+    fn wiiflash_m156_start(entry: extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void, arg: *mut core::ffi::c_void, stack: *mut core::ffi::c_void, bytes: u32) -> i32;
+    fn wiiflash_m156_crash_write(path: *const c_char, text: *const u8, len: u32, step: &AtomicU32) -> u32;
+    fn wiiflash_m156_park() -> !;
+}
+
+/// Mission 144 (K): one checkpoint (src/m144k.rs). Critical part without allocation; the summary lines only with memory.
+fn m144k_write(state: &str, game: &str, game_loop: u32, rec: Option<&recorder::Recorder>, texts: &[String]) {
+    let largest = unsafe { wiiflash_host_largest_block() };
+    let m = mem();
+    let ph = HB_PHASE.load(Relaxed) as usize;
+    crate::m144k::write(state, game, largest, &mut |w| {
+        let _ = write!(w, "phase {} | play loops {} (process loops {}) | memory: malloc heap {} KiB, in use {} KiB, free {} KiB, largest obtainable {} KiB, MEM1 left {} KiB, MEM2 left {} KiB | Rust {} KiB (peak {}) | GX buffers {} KiB",
+            PHASES.get(ph).copied().unwrap_or("?"), game_loop, HB_LOOPS.load(Relaxed), m[0] / 1024, m[1] / 1024, m[2] / 1024, largest / 1024,
+            m[3] / 1024, m[4] / 1024, kib(heap_current()), kib(heap_peak()), kib(wiiflash_gx::device_bytes_live()));
+        let f = &crate::m45::FAIL;
+        let _ = write!(w, "\nallocation failures {} (last: {} B, reason {}, at play loop {}) | full-resolution tiles: textures {} KiB, codes {} KiB | small-object pool: live pages {}, live blocks {}",
+            crate::m45::FAILS.load(Relaxed), f[0].load(Relaxed), crate::m45::REASONS.get(f[3].load(Relaxed)).copied().unwrap_or("?"), f[5].load(Relaxed),
+            wiiflash_gx::backend::M140_TILE_LIVE.load(Relaxed) >> 10, wiiflash_gx::m142tile::COLD_LIVE.load(Relaxed) >> 10,
+            crate::m124pool::C[crate::m124pool::c::LIVE_PAGES].load(Relaxed), crate::m124pool::C[crate::m124pool::c::LIVE_BLOCKS].load(Relaxed));
+        if let Some(r) = rec {
+            let _ = w.write_str("\n");
+            r.m144_partial(w);
+        }
+    }, &mut |w| {
+        let _ = writeln!(w, "start-up steps: {}", crate::m1161::rcrumbs_text());
+        if let Some(l) = crate::m124::session_lines().last() {
+            let _ = writeln!(w, "memory points: {l}");
+        }
+        for (k, l) in [("M139", crate::m139::line()), ("M140", crate::m140::line()), ("M141", crate::m141::line()), ("M142", crate::m142::line()),
+                       ("M143", crate::m143::line()), ("M144", crate::m144::line()), ("M144 switches", crate::m144::switches_line()), ("M145 diagnostics", crate::m145d::line()), ("M145", crate::m145::line()), ("M146", crate::m146::line()), ("M147", crate::m147::line()), ("M148", crate::m148::line()), ("M149", crate::m149::line()), ("M150", crate::m150::line()), ("M151", crate::m151::line()), ("M152", crate::m152::line()), ("M153", crate::m153::line()), ("M154", crate::m154::line()), ("M155", crate::m155::line())] {
+            let _ = writeln!(w, "{k}: {l}");
+        }
+        let _ = writeln!(w, "Developer settings: {}", crate::devcfg::all_lines().join(" | "));
+        for t in texts {
+            let _ = writeln!(w, "{t}");
+        }
+    });
+}
 
 // ------------------------------------------------- Mission #11 freeze watchdog
 /// Play-loop heartbeat: incremented once per loop iteration.
@@ -198,7 +378,10 @@ static HB_PHASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 static HB_FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const PHASES: [&str; 8] = ["idle", "input", "Ruffle tick/run_frame", "render (prepare+submit+present)",
     "diagnostics page", "pause menu", "unload", "loop end"];
-fn phase(p: u32) { HB_PHASE.store(p, Relaxed); }
+fn phase(p: u32) {
+    HB_PHASE.store(p, Relaxed);
+    if p == 5 { crate::m152t::NOT_PLAY.store(true, Relaxed); } // Mission 152 (D1): menu/report time is not loading
+}
 
 // ------------------------------------------- Mission 45: crash-time memory record
 /// malloc's state measured by the allocator the moment an allocation failed (before the OOM hook prints anything):
@@ -237,8 +420,8 @@ static FAIL_CLS: [AtomicU32; 24] = [const { AtomicU32::new(0) }; 24];
 /// Mission 46: the largest block now comes from the walk (no malloc/free trials, so measuring changes nothing).
 fn fail_probe() {
     // Mission 47 first: the callers of the failing allocation (frames above m45::failed and the allocator).
-    let mut ra = [0u32; 8];
-    unsafe { wiiflash_backtrace(ra.as_mut_ptr(), 8) };
+    let mut ra = [0u32; 24];
+    unsafe { wiiflash_backtrace(ra.as_mut_ptr(), 24) };
     for (f, v) in FAIL_RA.iter().zip(ra) {
         f.store(v, Relaxed);
     }
@@ -366,6 +549,7 @@ pub fn heap_walk_text() -> String {
         }
     }
     s += &format!("  Largest in-use blocks KiB: {:?}\n", w.largest.map(|x| x / 1024));
+    s += &format!("  Largest live Rust blocks (M147, owner when made): {}\n", crate::m45::live_line());
     s
 }
 
@@ -380,8 +564,23 @@ fn start_watchdog() {
         // Mission 115 (O3.a): work seen while the loop is stalled (newlib allocation count, Rust heap), lock-free reads
         let work = || { let mut t = [0u32; 4]; unsafe { wiiflash_host_mem_tracked(t.as_mut_ptr()) }; (t[3], heap_current()) };
         let (mut last_work, mut idle) = (work(), 0u32);
+        // Mission 121 (B1): the HOME escape while a stall screen is shown (100 ms samples; src/m121.rs)
+        let mut esc = crate::m121::Escape::Off;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            for _ in 0..5 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                crate::m152t::sample(); // Mission 152 (D1)
+                if crate::m121::ESCAPING.load(Relaxed) {
+                    // the player thread is leaving: no more console output from here (it shuts everything down)
+                    crate::m121::WD_PARKED.store(true, Relaxed);
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(1000));
+                    }
+                }
+                if reported && esc != crate::m121::Escape::Off {
+                    esc = crate::m121::escape_step(esc, crate::m121::buttons_held(), &mut ruffle_core::wiiflash_m121::request);
+                }
+            }
             let loops = HB_LOOPS.load(Relaxed);
             let ph = HB_PHASE.load(Relaxed);
             let w = work();
@@ -395,6 +594,7 @@ fn start_watchdog() {
                 last_loops = loops;
                 stalled_s = 0;
                 reported = false;
+                esc = crate::m121::Escape::Off;
                 continue;
             }
             stalled_s += 1; // half-seconds
@@ -403,6 +603,7 @@ fn start_watchdog() {
                 continue;
             }
             if !reported {
+                esc = crate::m121::escape_start(); // Mission 121 (B1)
                 unsafe { wgx_show_console(1) };
                 crate::m115::WD_SHOWN.store(true, Relaxed);
                 if step == crate::m115::Watch::Loading { crate::m115::WD_NOTICES.fetch_add(1, Relaxed); } else { WD_REPORTS.fetch_add(1, Relaxed); }
@@ -418,6 +619,10 @@ fn start_watchdog() {
                 say!("  This game does a lot of work before its next picture.");
                 say!("  Please wait: it continues by itself. Nothing is frozen.");
                 say!("");
+                if let Some(h) = crate::m121::hint(esc) {
+                    say!("{h}"); // Mission 121 (B1)
+                    say!("");
+                }
                 say!("  (loop {} frame {} | {} | {} | work {} | Rust heap {} KiB of {} KiB)", loops, HB_FRAME.load(Relaxed),
                     PHASES.get(ph as usize).copied().unwrap_or("?"), cat, w.0, kib(heap_current()), kib(heap_limit()));
                 continue;
@@ -429,6 +634,9 @@ fn start_watchdog() {
                 let st = unsafe { wgx_debug_stage() } as usize;
                 say!("\x1b[2J\x1b[1;1H");
                 say!("[watchdog] NO PROGRESS for {} s - loop {} frame {}", stalled_s / 2, loops, HB_FRAME.load(Relaxed));
+                if let Some(h) = crate::m121::hint(esc) {
+                    say!("{h}"); // Mission 121 (B1)
+                }
                 say!("[watchdog] loop phase: {}", PHASES.get(ph as usize).copied().unwrap_or("?"));
                 say!("[watchdog] Ruffle profiler category: {}", cat);
                 say!("[watchdog] GX step: {} | GX frames presented {}", gx.get(st).copied().unwrap_or("?"), unsafe { wgx_debug_frames() });
@@ -590,7 +798,7 @@ fn scan() -> (Vec<Game>, Vec<String>) {
                                 if fg.kind == crate::gamefolder::Kind::Multi {
                                     folders[1] += 1;
                                     notes.push(format!("{tag}: folder {fname}: {} .swf files, start file {}", fg.choices.len(),
-                                        if fg.main.is_empty() { "chosen at the first start".to_string() } else { format!("{} (remembered)", fg.main) }));
+                                        if fg.main.is_empty() { "chosen at the first start".to_string() } else { format!("{} (remembered or detected)", fg.main) }));
                                 } else if fg.dir != fg.top {
                                     notes.push(format!("{tag}: folder {fname}: looked through to {}", fg.dir.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())));
                                 }
@@ -710,6 +918,7 @@ fn selector(games: &mut Vec<Game>, notes: &mut Vec<String>, sel: &mut usize, mes
     let mut dirty = true;
     let mut repeat = 0u32;
     loop {
+        m144_late_settle_tick(); // Mission 144 (A5)
         if *sel >= games.len().max(1) {
             *sel = games.len().saturating_sub(1);
         }
@@ -820,7 +1029,7 @@ static CLASSIC_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static LAST_CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Mission 80: Restart Game: the game (sha256) and the controls in effect when it was closed (also unsaved changes),
 /// used again by the restarted game without the controller list or the configure question.
-static RESTART_PROFILE: std::sync::Mutex<Option<(String, gamepad::Profile)>> = std::sync::Mutex::new(None);
+pub(crate) static RESTART_PROFILE: std::sync::Mutex<Option<(String, gamepad::Profile)>> = std::sync::Mutex::new(None);
 
 /// Mission 79: theme images (swfii_game_browser_<4x3|16x9>_BASE_<NAME>.png) beside boot.dol. The first folder that
 /// holds at least one theme file is used (SD first, then USB).
@@ -878,6 +1087,73 @@ fn theme_texture(dir: &str, t: &crate::browser::Theme, aspect: crate::browser::A
     let (cw, ch) = aspect.canvas();
     // The PNG bytes are freed when this returns; only the texture is kept.
     crate::browser::background_texture(&png, cw, ch).map_err(|e| format!("{file}: {e}"))
+}
+
+/// Mission 155.1 (C1): the saved theme, its list and its picture. A step that fails for a reason that can pass (the card
+/// did not answer, a damaged read, no room yet) is tried `tries` times, with the freed heap trimmed in between; a
+/// theme that really is not there (or has no picture for this design) is not. The owner's choice is never replaced by
+/// another theme. Every failure goes to the session log with the memory at that moment.
+struct ThemeLoad {
+    themes: Vec<crate::browser::Theme>,
+    dir: String,
+    index: usize,
+    tex: Option<wiiflash_gx::texels::TexImage>,
+    /// what the status line says (None = shown as chosen)
+    note: Option<String>,
+    /// worth another try later
+    again: bool,
+    /// the saved choice (kept when settings are written while its picture is missing)
+    wanted: Option<String>,
+}
+fn theme_load(aspect: crate::browser::Aspect, tries: u32) -> ThemeLoad {
+    let mut out = ThemeLoad { themes: Vec::new(), dir: String::new(), index: 0, tex: None, note: None, again: false, wanted: None };
+    for k in 0..tries.max(1) {
+        if k > 0 {
+            crate::m98::trim(2);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        let pref = crate::browser::load_theme_pref_checked(Path::new(BROWSER_PREFS)).and_then(|p| {
+            if crate::m1551::theme_test_fail() { Err("test: refused read".to_string()) } else { Ok(p) }
+        });
+        (out.themes, out.dir) = theme_scan();
+        out.tex = None;
+        let why = match pref {
+            Err(e) => { out.index = out.themes.len(); out.again = true; Some(format!("Theme settings not readable ({e})")) }
+            Ok(p) => {
+                let (i, note) = crate::browser::initial_theme(&out.themes, p.as_deref());
+                out.index = i;
+                out.wanted = p.or_else(|| out.themes.get(i).map(|t| t.key.clone()));
+                match out.themes.get(i) {
+                    Some(t) => match theme_texture(&out.dir, t, aspect) {
+                        Ok(tex) => { out.tex = Some(tex); None }
+                        Err(e) => { out.again = t.file(aspect).is_some(); Some(format!("Theme {}: {e}", t.name())) }
+                    },
+                    None if out.themes.is_empty() => { out.again = true; Some(format!("No themes found in {}", out.dir)) }
+                    None => { out.again = note.is_some(); note } // "None (black)" chosen: no note
+                }
+            }
+        };
+        match why {
+            None => {
+                if out.tex.is_some() { crate::appdir::ui_note(true); }
+                if k > 0 || crate::m1551::theme_failed() {
+                    crate::m1551::theme_event(&format!("shown (try {})", k + 1));
+                }
+                out.note = None;
+                out.again = false;
+                return out;
+            }
+            Some(w) => {
+                crate::appdir::ui_note(false);
+                say!("[M79] {w}; plain black background");
+                crate::m1551::theme_event(&format!("NOT shown (try {}): {w} | largest obtainable {} KiB | {}", k + 1, unsafe { wiiflash_host_largest_block() } / 1024,
+                    if out.again { "tried again" } else { "final" }));
+                out.note = Some(format!("{w}. Plain black background."));
+                if !out.again { return out; }
+            }
+        }
+    }
+    out
 }
 
 /// Preview images: <games folder>/<game name>.png|.jpg|.jpeg|.gif, or the same name in <games folder>/previews/.
@@ -952,6 +1228,10 @@ fn music_startup() {
     }
     crate::music::set_prefs(crate::browser::load_music_prefs(Path::new(BROWSER_PREFS)));
     crate::music::set_shuffle(crate::browser::load_music_shuffle(Path::new(BROWSER_PREFS)));
+    // Mission 119 (C2): browser.txt media_cache_mib (missing: 512)
+    if let Some(n) = std::fs::read(BROWSER_PREFS).ok().and_then(|b| crate::spill::parse_limit(&String::from_utf8_lossy(&b))) {
+        crate::spill::LIMIT_MIB.store(n, Relaxed);
+    }
     music_rescan();
     say!("[M88 music] {}", crate::music::status_line());
 }
@@ -978,6 +1258,25 @@ fn music_rescan() -> usize {
             0
         }
     }
+}
+
+/// Mission 155.1 (H1): the diagnostic bundle (src/bundle.rs), only when chosen in a menu.
+fn export_bundle(from: &str) -> String {
+    let r = crate::bundle::write_in("sd:", &|w| {
+        writeln!(w, "Written by: {} (build #{}) from the {from}", crate::recorder::BUILD_ID, crate::recorder::BUILD_STAMP)?;
+        writeln!(w, "Restarts in this chain: {} | largest obtainable block now: {} KiB (fresh {} KiB) | Rust heap {} KiB", crate::m116::COUNT.load(Relaxed),
+            unsafe { wiiflash_host_largest_block() } / 1024, crate::m141::ret::FRESH_KIB.load(Relaxed), kib(heap_current()))?;
+        writeln!(w, "Return policy: {}", crate::m141::ret::line())?;
+        writeln!(w, "Mission 155.1: {}", crate::m1551::line())?;
+        writeln!(w, "Previous restart: {}", crate::m142::PREVIOUS_RESTART.lock().map(|p| if p.is_empty() { "completed, or none made".to_string() } else { p.clone() }).unwrap_or_default())?;
+        writeln!(w, "Developer settings: {}", crate::devcfg::all_lines().join(" | "))
+    });
+    let s = match r {
+        Ok(d) => d.text(),
+        Err(e) => format!("Diagnostic bundle NOT saved: {e}"),
+    };
+    say!("[M155.1] {s}");
+    s
 }
 
 fn gx_browser(games: &mut Vec<Game>, notes: &mut Vec<String>, sel: &mut usize, message: &mut Option<String>) -> Option<Choice> {
@@ -1007,26 +1306,17 @@ fn gx_browser(games: &mut Vec<Game>, notes: &mut Vec<String>, sel: &mut usize, m
     let (cw, ch) = aspect.canvas();
     let color = crate::browser::load_prefs(Path::new(BROWSER_PREFS));
     // Mission 79: themes are listed by name only; just the chosen theme's image for THIS design is decoded.
-    let (themes, theme_dir) = theme_scan();
-    let pref = crate::browser::load_theme_pref(Path::new(BROWSER_PREFS));
-    let (theme_i, mut theme_note) = crate::browser::initial_theme(&themes, pref.as_deref());
-    let bg = match themes.get(theme_i) {
-        Some(t) => match theme_texture(&theme_dir, t, aspect) {
-            Ok(tex) => { crate::appdir::ui_note(true); Some(tex) }
-            Err(e) => {
-                crate::appdir::ui_note(false);
-                say!("[M79] theme {}: {e}; plain black background", t.key);
-                theme_note = Some(format!("Theme {}: {e}. Plain black background.", t.name()));
-                None
-            }
-        },
-        None if themes.is_empty() => {
-            theme_note.get_or_insert_with(|| format!("No themes found in {theme_dir}: plain black background"));
-            None
+    // Mission 155.1 (C1): with bounded further tries (here, then at the frames of THEME_AGAIN while the list runs)
+    let ThemeLoad { mut themes, dir: mut theme_dir, index: theme_i, tex: bg, note: theme_note, again: mut theme_again, wanted: mut theme_wanted } = theme_load(aspect, 3);
+    const THEME_AGAIN: [u32; 4] = [30, 150, 600, 1800];
+    let mut theme_frames = 0u32;
+    fn theme_key_of(themes: &[crate::browser::Theme], b: &Browser, wanted: Option<&str>) -> String {
+        match themes.get(b.theme) {
+            Some(t) => t.key.clone(),
+            None => wanted.unwrap_or(crate::browser::THEME_NONE).to_string(),
         }
-        None => None,
-    };
-    let theme_key = |b: &Browser| themes.get(b.theme).map_or(crate::browser::THEME_NONE.to_string(), |t| t.key.clone());
+    }
+    macro_rules! theme_key { ($b:expr) => { theme_key_of(&themes, $b, if theme_again { theme_wanted.as_deref() } else { None }) }; }
     let inner = layout.preview_inner();
     let mut entries = browser_entries(games, &layout);
     let mut index = preview_index(games);
@@ -1037,10 +1327,14 @@ fn gx_browser(games: &mut Vec<Game>, notes: &mut Vec<String>, sel: &mut usize, m
     b.set_music_tracks(crate::music::track_names()); // Mission 89: also music_tracks
     b.set_music_status(crate::music::now_playing(), crate::music::paused(), crate::music::shuffle());
     say!("[M79] game browser: {} design ({cw} x {ch}) on logical {lw} x {lh} (Wii aspect setting {}), layout {layout_from}, {} games, color {}, theme {} ({} found in {theme_dir}), background {}, view {:?}, textures {} KiB",
-         aspect.name(), if OgcDevice::widescreen() { "16:9" } else { "4:3" }, games.len(), color.key(), theme_key(&b), themes.len(),
+         aspect.name(), if OgcDevice::widescreen() { "16:9" } else { "4:3" }, games.len(), color.key(), theme_key!(&b), themes.len(),
          if r.has_background() { "theme image" } else { "plain black" }, r.view(), r.bytes() / 1024);
     for w in &b.layout.warnings { say!("[M78] layout warning: {w}"); }
-    if let Some(m) = message.take().or(theme_note) {
+    let said = match (message.take(), theme_note) {
+        (Some(m), Some(t)) => Some(format!("{t} | {m}")), // Mission 155.1 (C1): a missing theme was hidden behind "Closed ..."
+        (m, t) => m.or(t),
+    };
+    if let Some(m) = said {
         say!("[M77] {m}");
         b.message = Some(m);
     }
@@ -1050,6 +1344,24 @@ fn gx_browser(games: &mut Vec<Game>, notes: &mut Vec<String>, sel: &mut usize, m
     let mut last_sel = usize::MAX;
     let mut msg_frames = 0u32;
     let choice = loop {
+        m144_late_settle_tick(); // Mission 144 (A5)
+        if theme_again {
+            theme_frames += 1;
+            if THEME_AGAIN.contains(&theme_frames) {
+                let t = theme_load(aspect, 1);
+                if !t.again {
+                    // shown now, or known to be really missing
+                    (themes, theme_dir, theme_again, theme_wanted) = (t.themes, t.dir, false, t.wanted);
+                    b.set_themes(themes.iter().map(|x| x.label(aspect)).collect(), t.index);
+                    r.set_background(&mut dev, t.tex);
+                    b.message = Some(t.note.unwrap_or_else(|| "Theme shown again".to_string()));
+                    msg_frames = 0;
+                    b.mark_dirty();
+                } else if theme_frames >= THEME_AGAIN[THEME_AGAIN.len() - 1] {
+                    crate::m1551::theme_event("given up until the list is opened again; the saved choice is kept");
+                }
+            }
+        }
         let (down, held, ir) = input();
         crate::m1161::mark(5); // Mission 116.1: first input poll (first time only)
         unsafe { wiiflash_host_keyboard_flush() };
@@ -1085,6 +1397,7 @@ fn gx_browser(games: &mut Vec<Game>, notes: &mut Vec<String>, sel: &mut usize, m
             Action::ThemeChanged(i) => {
                 // Free the old image first, so two theme textures never coexist; then decode only this design's image.
                 r.drop_background();
+                theme_again = false; // the owner's new choice
                 let (tex, what) = match themes.get(i) {
                     Some(t) => match theme_texture(&theme_dir, t, aspect) {
                         Ok(tex) => { crate::appdir::ui_note(true); (Some(tex), t.name()) }
@@ -1097,7 +1410,7 @@ fn gx_browser(games: &mut Vec<Game>, notes: &mut Vec<String>, sel: &mut usize, m
                     None => (None, crate::browser::THEME_BLACK_LABEL.to_string()),
                 };
                 r.set_background(&mut dev, tex);
-                let key = theme_key(&b);
+                let key = theme_key!(&b);
                 b.message = Some(match crate::browser::save_prefs(Path::new(BROWSER_PREFS), b.color, Some(&key), Some(b.music)) {
                     Ok(()) => format!("Theme: {what} (saved)"),
                     Err(e) => format!("Theme: {what} (could not save: {e})"),
@@ -1107,7 +1420,7 @@ fn gx_browser(games: &mut Vec<Game>, notes: &mut Vec<String>, sel: &mut usize, m
                 b.mark_dirty();
             }
             Action::ColorChanged(c) => {
-                let key = theme_key(&b);
+                let key = theme_key!(&b);
                 b.message = Some(match crate::browser::save_prefs(Path::new(BROWSER_PREFS), c, Some(&key), Some(b.music)) {
                     Ok(()) => format!("Selection highlight color: {} (saved)", c.name()),
                     Err(e) => format!("Selection highlight color: {} (could not save: {e})", c.name()),
@@ -1118,7 +1431,7 @@ fn gx_browser(games: &mut Vec<Game>, notes: &mut Vec<String>, sel: &mut usize, m
             Action::MusicChanged(m) => {
                 // Mission 88: applied at once (volume from the next 10 ms of music; Off releases the decoder), then saved.
                 crate::music::set_prefs(m);
-                let key = theme_key(&b);
+                let key = theme_key!(&b);
                 let what = if m.enabled { format!("Music: On, volume {}%", m.volume) } else { "Music: Off".to_string() };
                 let extra = if m.enabled && b.music_tracks == 0 { " - no MP3 files in sd:/wiiflash/music" } else { "" };
                 b.message = Some(match crate::browser::save_prefs(Path::new(BROWSER_PREFS), b.color, Some(&key), Some(m)) {
@@ -1129,10 +1442,54 @@ fn gx_browser(games: &mut Vec<Game>, notes: &mut Vec<String>, sel: &mut usize, m
                 msg_frames = 0;
                 b.mark_dirty();
             }
+            Action::DevOpen => {
+                // Mission 141 (H): Developer Settings from src/devcfg.rs (current values, legacy files in force)
+                let s = crate::devcfg::settings();
+                let legacy = crate::devcfg::legacy_set();
+                let rows = crate::devcfg::DEFS.iter().enumerate().map(|(i, d)| crate::browser::DevRow {
+                    label: d.label.into(),
+                    group: crate::devcfg::GROUPS[d.group].into(),
+                    help: d.help.into(),
+                    applies: d.applies.text().into(),
+                    choices: d.choices.iter().map(|c| c.label.to_string()).collect(),
+                    cur: s.values[i],
+                    default: d.default,
+                    note: crate::devcfg::overridden_by(&s, &legacy, i).map(|f| format!("legacy file {f} is in force")).unwrap_or_default(),
+                }).collect();
+                b.dev = Some(crate::browser::DevPanel::new(rows, legacy.into_iter().collect()));
+                b.mark_dirty();
+            }
+            Action::DevSave => {
+                if let Some(d) = b.dev.as_mut() {
+                    let old = crate::devcfg::settings();
+                    let mut s = old.clone();
+                    for (i, r) in d.rows.iter().enumerate() {
+                        s.values[i] = r.cur;
+                    }
+                    let later = crate::devcfg::DEFS.iter().enumerate()
+                        .any(|(i, def)| def.applies == crate::devcfg::Applies::Restart && s.values[i] != old.values[i]);
+                    b.message = Some(match crate::devcfg::save_in("sd:/wiiflash", &s) {
+                        Ok(()) => {
+                            d.changed = false;
+                            m141_reapply();
+                            say!("[M141] developer settings saved: {}", crate::devcfg::report_lines().join(" | "));
+                            format!("Developer Settings saved{}", if later { " - some changes apply after restarting SWFii" } else { "" })
+                        }
+                        Err(e) => format!("Developer Settings NOT saved: {e}"),
+                    });
+                    msg_frames = 0;
+                    b.mark_dirty();
+                }
+            }
+            Action::DevBundle => {
+                b.message = Some(export_bundle("game list"));
+                msg_frames = 0;
+                b.mark_dirty();
+            }
             Action::Music(cmd) => {
                 // Mission 89: Music Player. Play, Previous, Next and a chosen track switch Music On when it was Off (saved).
                 use crate::browser::MusicCmd;
-                let key = theme_key(&b);
+                let key = theme_key!(&b);
                 let wants_sound = matches!(cmd, MusicCmd::Pause(false) | MusicCmd::Previous | MusicCmd::Next | MusicCmd::Select(_));
                 let mut saved = Ok(());
                 if wants_sound && !b.music.enabled && b.music_tracks > 0 {
@@ -1208,6 +1565,7 @@ fn gx_browser(games: &mut Vec<Game>, notes: &mut Vec<String>, sel: &mut usize, m
         unsafe { wiiflash_host_vsync() };
         // Mission 116.1: progress for the watchdog; start-up breadcrumbs after a restart (logged once each)
         crate::m1161::LOOPS.fetch_add(1, Relaxed);
+        crate::m1161::rmark(7); // Mission 144 (B2)
         crate::m1161::follow_step(&mut |l| say!("{l}"));
         crate::m1161::reap();
     };
@@ -1448,7 +1806,7 @@ fn diag_lines(g: &Game, info: &MovieInfo, p: &mut Player, c: &gamepad::Profile, 
 /// A diagnostics page shown while the game keeps running.
 fn diag_page(g: &Game, info: &MovieInfo, p: &mut Player, c: &gamepad::Profile, t: &Timing, page_kind: Page, ctl_notes: &[String]) {
     let name=LIVE_PAGES.iter().position(|x|*x==page_kind).map_or("",|i|menu::DIAG_PAGES[i]);
-    let mut lines=vec![format!("Live: {name} | 1+2+Down: hide | HOME: menu")];
+    let mut lines=vec![format!("Live: {name} | 1+2+Down+B: hide | HOME: menu")];
     lines.extend(diag_lines(g,info,p,c,t,page_kind,ctl_notes,t.since.elapsed().as_secs_f64()));
     page(&lines);
 }
@@ -1538,6 +1896,7 @@ impl MenuHost for WiiHost<'_> {
     }
     /// Mission 34: sequential SD read speed. Reads up to 16 MiB of the largest .swf in this game's folder (often the
     /// game itself) in 64 KiB pieces into one reused buffer. Read-only; runs only when chosen; the game stays paused.
+    fn export_bundle(&mut self)->String {export_bundle(&format!("paused game {}",self.g.name))}
     fn sd_read_test(&mut self)->String {
         let dir=self.g.path.parent().map(|d|d.to_path_buf()).unwrap_or_default();
         let mut best:Option<(u64,PathBuf)>=None;
@@ -1613,7 +1972,7 @@ unsafe extern "C" {
 static BRIDGE_BUSY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 static BRIDGE_STATE:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(bridge::ST_IDLE);
 /// The worker writes this before it stores a failed state; the player reads it after seeing that state.
-static BRIDGE_REASON:std::sync::Mutex<String>=std::sync::Mutex::new(String::new());
+pub(crate) static BRIDGE_REASON:std::sync::Mutex<String>=std::sync::Mutex::new(String::new());
 const NET_START_LIMIT_MS:u64=30_000;
 const CONNECT_LIMIT_MS:u32=8_000;
 
@@ -1633,7 +1992,7 @@ impl Drop for WiiSocket {fn drop(&mut self) {unsafe {wiiflash_net_close(self.0)}
 /// pthread_detach returns ENOSYS (88) because __syscall_thread_detach is not implemented, and Rust's JoinHandle
 /// drop ignores that. So each detached worker left 66,792 bytes of C heap allocated for the rest of the session,
 /// at whatever address it was given mid-game, and the Rust heap counter cannot see it.
-static BRIDGE_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+pub(crate) static BRIDGE_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 /// Joins a finished bridge worker, which frees its stack. Never waits for a transfer still in progress: that one
 /// is joined at the next call (the next capture or the next game unload).
@@ -1836,8 +2195,22 @@ fn cancel_recording(rec:&mut Option<recorder::Recorder>)->bool {
 /// for the status line ("" when the profiler was off).
 fn save_profile(r:&recorder::Recorder,result:&Result<String,String>,st:Option<crate::wprof::Stats>)->String {
     let (Ok(name),Some(st))=(result,st) else {return String::new()};
-    let text=crate::wprof::export_text(recorder::BUILD_ID,&r.meta().swf_file,&st,crate::wprof::samples(&st));
     let pname=crate::wprof::profile_name(name);
+    if st.stride>2 {
+        // Mission 123: stack samples: a small text header + the sampler's own buffer as raw words (no large String)
+        let bname=crate::wprof::profile_bin_name(name);
+        let words=crate::wprof::samples(&st);
+        let bytes=unsafe {std::slice::from_raw_parts(words.as_ptr() as *const u8,words.len()*4)};
+        let head=crate::wprof::export_header_bin(recorder::BUILD_ID,&r.meta().swf_file,&st,&bname);
+        let note=match recorder::ReportStore::write_new(&SdReports,&bname,bytes)
+            .and_then(|_|recorder::ReportStore::write_new(&SdReports,&pname,head.as_bytes())) {
+            Ok(())=>format!(" Profile: {pname} + {bname} ({} samples).",st.stored),
+            Err(e)=>format!(" Profile not saved: {e:?}."),
+        };
+        say!("[profiler]{note}");
+        return note;
+    }
+    let text=crate::wprof::export_text(recorder::BUILD_ID,&r.meta().swf_file,&st,crate::wprof::samples(&st));
     let note=match recorder::ReportStore::write_new(&SdReports,&pname,text.as_bytes()) {
         Ok(())=>format!(" Profile: {pname} ({} samples).",st.stored),
         Err(e)=>format!(" Profile not saved: {e:?}."),
@@ -1947,7 +2320,10 @@ static M96_IDLE_RUST: AtomicUsize = AtomicUsize::new(0);
 fn show_load_failure(f:&crate::load_error::LoadFailure)->String {
     let memory=if M96_ON.load(Relaxed) {format!("{} | {}",mem_line_probe(),m96_layout_line())} else {mem_line_probe()};
     let memory=if M98_ON.load(Relaxed) {format!("{memory} | {}",crate::m98::line())} else {memory}; // Mission 98
-    let report=f.report(recorder::BUILD_ID,&memory);
+    m124_rec(crate::m124::pt::BEFORE_LOAD); // Mission 124 (C2): the memory the refused load saw (after its own frees)
+    let report_m124=format!("M124 session: {}",crate::m124::session_summary(crate::m116::COUNT.load(Relaxed)));
+    let report=f.report(recorder::BUILD_ID,&format!("{memory}
+{report_m124}"));
     say!("[M21 load failure] {} | {} | {}",f.game,f.stage,f.detail);
     let mut note=String::new();
     let mut saved=false;
@@ -1991,10 +2367,41 @@ fn m116_join_finished_bridge() {
     }
 }
 
+static PLAY_UNLOADED: AtomicBool = AtomicBool::new(false);
+/// One game. Mission 155.1 (B2): the pool's spare pages, the reserves and the trim come after `play_game` has returned: they ran
+/// inside it, while its own strings (controls path, notes, message parts) still kept pages of the game's heap.
 fn play(g: &Game, from_list: bool) -> Outcome {
+    PLAY_UNLOADED.store(false, Relaxed);
+    let mut out = play_game(g, from_list);
+    if PLAY_UNLOADED.swap(false, Relaxed) {
+        // Mission 155.1 (B2): what the game's time leaves for later moves into SWFii's own pages first
+        if let Outcome::Restart(s) | Outcome::Selector(s) = &mut out { let c = s.clone(); *s = c; }
+        crate::m1551::rehome(&RESTART_PROFILE);
+        crate::m1551::rehome(&AUDIO_NOTE);
+        crate::m1551::rehome_notes();
+        let m137_swf = g.name.as_str();
+        crate::m140::session_end_pool(); // Mission 140 (A): last pool step (no spare pages between games)
+        m144k_write("ENDED", &g.name, 0, None, &[]); // Mission 144 (K): the session ended normally
+        crate::dmaregion::m144_session_release(); // Mission 144 (A4): the session's emergency reserve/pieces back before the trim
+        if crate::m124pool::SITES {
+            // Mission 155.1 (B1), development builds: the owners of what outlived the game
+            let t = crate::m124pool::sites::report();
+            let _ = std::fs::write(format!("sd:/wiiflash/diagnostics/sites-{}.txt", crate::m124pool::GEN.load(Relaxed)), t);
+        }
+        m98_session_end(); // Mission 98: heap top back to MEM2, blocks still splitting free memory (src/m98.rs)
+        crate::m137::exit::step(13, true, m137_swf);
+    }
+    out
+}
+fn play_game(g: &Game, from_list: bool) -> Outcome {
+    crate::m137::GAMES.fetch_add(1, Relaxed); // Mission 137: game number in this process (diagnostic attribution)
     m116_join_finished_bridge();
+    *crate::m121::CUR_GAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(g.name.clone()); // Mission 121 (B1)
+    crate::m121::diag_start(&g.name, heap_current() >> 10); // Mission 121 (I1, opt-in)
+    crate::m122::diag_origin(); // Mission 122 (L1, opt-in)
     reset_heap_peak();
     stage(3);
+    crate::m1161::rmark(9); // Mission 144 (B2)
     let label = format!("{}:{}", g.root, g.name);
     page(&[format!("Loading {label} ..."), mem_line_probe()]);
     memhist_sample(1, 0); // Mission 46: load milestones in the memory history
@@ -2012,6 +2419,8 @@ fn play(g: &Game, from_list: bool) -> Outcome {
     // Mission 98: give the heap top back to MEM2 before the pre-load check (also after a failed load), so the check
     // and the SWF body see top + room as one block. See src/m98.rs.
     crate::m98::trim(2);
+    crate::m124::next_session();
+    m124_rec(crate::m124::pt::BEFORE_LOAD); // Mission 124 (C2)
     if m96_audio_early {
         let lc = audio::load_config(&AUDIO_FILES);
         audio::apply_mixer(&lc.cfg);
@@ -2039,6 +2448,7 @@ fn play(g: &Game, from_list: bool) -> Outcome {
         Err((stage_name, e)) => return Outcome::LoadFailed(crate::load_error::LoadFailure::new(&label,stage_name,e)),
     };
     // Mission 118 (R4): large media payloads to SD:/wiiflash/cache (read again when used; src/spill.rs)
+    crate::spill::set_game(&g.path.to_string_lossy()); // Mission 119 (C4): lru.txt names the game of each file
     if let Some(r) = crate::m118_media(&mut movie, &identity) {
         let m = format!("M118 media: {} KiB in {} entries {}; body {} -> {} KiB{}{}", r.moved_bytes / 1024, r.entries,
             if r.wrote_file { "written to the card" } else if r.reused_file { "already on the card" } else { "kept in memory" },
@@ -2047,6 +2457,12 @@ fn play(g: &Game, from_list: bool) -> Outcome {
         crate::m117::load_log(&m);
     }
     crate::m98::IN_SESSION.store(true, Relaxed); // Mission 98: the SWF body is allocated (optional caller trace)
+    crate::m124pool::GEN.fetch_add(1, Relaxed); crate::m140::session_start(); // Mission 140 (A): spare pool pages allowed again during play
+    let game_blocks = crate::m124pool::GameBlocks::begin(); // Mission 155.1 (B2)
+    m124_rec(crate::m124::pt::LOADED); // Mission 124 (C2)
+    crate::m1161::rmark(10); // Mission 144 (B2)
+    crate::m141::diag::session_line(&format!("loaded {} | {} | {} | {}", g.name, crate::m124::session_lines().last().cloned().unwrap_or_default(),
+        crate::m141::ret::line(), crate::devcfg::report_lines().join(" | "))); // Mission 141 (I)
     say!("[M34 load] streamed: file {} KiB, SWF {} KiB, temporary copy {} KiB; heap {} KiB peak {} KiB", kib(info.file_bytes), kib(info.swf_bytes), kib(temp_bytes), kib(heap_current()), kib(heap_peak()));
     memhist_sample(2, 0);
     // Mission 79: the controller list is shown before every launch (saved profiles no longer skip it). Then the
@@ -2062,6 +2478,20 @@ fn play(g: &Game, from_list: bool) -> Outcome {
     // unsaved ones), with no list and no question, while that controller is still connected.
     let mut resumed:Option<gamepad::Profile>=None;
     if !from_list {
+        // Mission 155 (I1): after a memory restart the controls come from the one-time file; the controller gets up to 5 s
+        // to connect again (then the list is shown as before)
+        let file=crate::m155::resume_file(&identity);
+        if RESTART_PROFILE.lock().is_ok_and(|r|r.is_none()) {
+            if let Some(p)=gamepad::load_profile(&file) {
+                let t=std::time::Instant::now();
+                while !menu::choice_of(&p,&present()).connected(&present()) && t.elapsed().as_secs()<5 {
+                    unsafe {wiiflash_host_vsync()};
+                    input();
+                }
+                if let Ok(mut r)=RESTART_PROFILE.lock() {*r=Some((identity.clone(),p));}
+            }
+            for f in [file.clone(),file.with_extension("bak")] {let _=std::fs::remove_file(f);}
+        }
         if let Ok(mut r)=RESTART_PROFILE.lock() {
             if let Some((id,p))=r.take() {
                 if id==identity && menu::choice_of(&p,&present()).connected(&present()) {resumed=Some(p);}
@@ -2153,6 +2583,19 @@ fn play(g: &Game, from_list: bool) -> Outcome {
         Ok(None)=>{},
         Err(e)=>{say!("[M113] replay not started: {e}");m113_replay_error=Some(e);}
     }
+    // Mission 127 (B1): optional per-update timing log (+ whole-replay profile) of this replay (m127timing.rs).
+    let mut m127_log:Option<crate::m127timing::Log>=None;
+    // the counters and time at the previous row (forced GC and the memory step run after a row is taken: they go into
+    // the next row's forced_gc_us and period_us)
+    let mut m127_last:Option<([u32;crate::m124::NT],std::time::Instant)>=None;
+    if let Some(r)=m113_replay.as_ref() {
+        let (on,hz)=crate::m127timing::options(&std::fs::read_to_string(crate::m113replay::SWITCH).unwrap_or_default());
+        if on {
+            m127_log=crate::m127timing::Log::new(r.frames_total,hz);
+            if let Some(l)=m127_log.as_mut() { l.window=crate::m127timing::window(&std::fs::read_to_string(crate::m113replay::SWITCH).unwrap_or_default()); }
+            say!("[M127] replay timing log {} (profile {:?} Hz)",if m127_log.is_some() {"on"} else {"refused (no memory)"},hz);
+        }
+    }
     let m113_storage:Box<dyn ruffle_core::backend::storage::StorageBackend>=match m113_replay.as_ref() {
         Some(r)=>Box::new(r.storage()), // the recording's saves, in memory; nothing written to the SD card
         None=>Box::new(storage::SdStorage::new(SAVES_DIR)),
@@ -2165,6 +2608,8 @@ fn play(g: &Game, from_list: bool) -> Outcome {
     if let Some(px) = proxy {
         audio::start_session(px);
     }
+    crate::m1161::rmark(11); // Mission 144 (B2)
+    crate::m119::begin_session(); // Mission 119: streaming statistics from zero
     page(&[
         format!("Loading {label} ..."),
         format!(
@@ -2177,7 +2622,7 @@ fn play(g: &Game, from_list: bool) -> Outcome {
     ]);
 
     let mut mapper=gamepad::Mapper::default();
-    // Mission 80: Wii Remote 1 + 2 + D-pad Down toggles the live diagnostics (last page shown from the HOME menu).
+    // Mission 80/134: Wii Remote 1 + 2 + D-pad Down + B toggles the live diagnostics (last page shown from the HOME menu).
     let mut diag_chord=gamepad::Chord::default();
     let mut diag_live=Page::Diag;
     input();
@@ -2256,8 +2701,42 @@ fn play(g: &Game, from_list: bool) -> Outcome {
     let mut shown_bridge=BRIDGE_STATE.load(Relaxed);
     let mut game_loop = 0u32;
     let (memtl_start, mut memtl_next) = (std::time::Instant::now(), std::time::Instant::now());
+    let mut m144k_next = std::time::Instant::now(); // Mission 144 (K): last checkpoint
+    let mut m121_loop_t = std::time::Instant::now(); // Mission 121 (I1)
+    let mut m152_ep = crate::m152t::Episodes::new(); // Mission 152 (D1)
     let outcome = loop {
+        ruffle_core::wiiflash_m121::point(); // Mission 121 (B1): an escape requested during the last frame
         let loop_no = HB_LOOPS.fetch_add(1, Relaxed) + 1;
+        crate::m1161::GAME_LOOPS.fetch_add(1, Relaxed); // Mission 144 (B4)
+        if loop_no == 2 {
+            crate::m1161::rmark(12);
+        }
+        if crate::m121::DIAG.load(Relaxed) {
+            // Mission 121 (I1, opt-in): the first frame, and every loop slower than 2 s
+            let dt = m121_loop_t.elapsed().as_millis() as u64;
+            if game_loop == 1 || dt > 2000 {
+                crate::m121::diag(|| format!("{} {} ms (loop {}, SWF frame {}, Rust heap {} KiB, peak {} KiB)",
+                    if game_loop == 1 { "first frame done: loop took" } else { "slow loop:" }, dt, game_loop,
+                    HB_FRAME.load(Relaxed), heap_current() >> 10, heap_peak() >> 10));
+            }
+        }
+        m121_loop_t = std::time::Instant::now();
+        if let Some(l) = m152_ep.tick() {
+            crate::m141::diag::session_line(&l); // Mission 152 (D1): between two loops, only with automatic diagnostics on
+            m152_ep.draws.iter().for_each(|d| crate::m141::diag::session_line(&format!("  slow {d}"))); // Mission 154 (A2)
+        }
+        // Mission 153 (F2), development builds only: a real refused allocation inside a loading phase (the report's rows)
+        if crate::m1161::TEST_HOOK && game_loop == 120 && crate::devcfg::marker("m156-test-fatal-full.txt") {
+            // Mission 156 (L, development builds only): the heap filled with small blocks until the game ends for real
+            loop {
+                std::mem::forget(std::hint::black_box(vec![0x5au8; 1000]));
+            }
+        }
+        if crate::m1161::TEST_HOOK && game_loop == 120 && crate::devcfg::marker("m153-test-fatal-load.txt") {
+            std::thread::sleep(std::time::Duration::from_millis(1500)); // this loop counts as a long one
+            drop(std::hint::black_box(Vec::<u8>::with_capacity(90 << 20)));
+        }
+        crate::m119::tick(); // Mission 119: MP3 streaming notes into the load log
         // Mission 115 (O3.a): the watchdog showed its console during a long tick and the loop has resumed: hide it
         if crate::m115::WD_HIDE.load(Relaxed) {
             crate::m115::WD_HIDE.store(false, Relaxed);
@@ -2275,6 +2754,39 @@ fn play(g: &Game, from_list: bool) -> Outcome {
             // Mission 62: memory timeline sample (heap walk, a few ms) about every 10 s of play
             memtl_next = std::time::Instant::now();
             memtl_sample(memtl_start.elapsed().as_secs() as u32, game_loop);
+        }
+        // Mission 144 (K): crash-surviving checkpoint: one second into the game, then every 60 s (15 s while a
+        // performance capture or a gameplay measurement runs)
+        if crate::m144k::ON.load(Relaxed) {
+            let capture = rec.as_ref().is_some_and(|r| r.is_running()) || measure.as_ref().is_some_and(|m| m.is_measuring());
+            let every = if capture { crate::m144k::CAPTURE_EVERY_S } else { crate::m144k::EVERY_S };
+            let loading = m152_ep.began() && m144k_next.elapsed().as_secs() >= 3; // Mission 152 (D2)
+            if game_loop == 60 || loading || m144k_next.elapsed().as_secs() >= every {
+                m144k_next = std::time::Instant::now();
+                let texts = if crate::m1161::TEST_HOOK && crate::m144k::TEXTDUMP.load(Relaxed) {
+                    // Mission 144 (I3, dev): the text census plus the renderer's counters (cache renders/fallbacks)
+                    let mut pl = player.lock().unwrap();
+                    let mut t = pl.wiiflash_m144_text_census();
+                    let caches = pl.wiiflash_m144_text_caches();
+                    if let Some(b) = backend::<OgcDevice>(&mut *pl) {
+                        // I3: the live cache textures of the cached text fields (render count, last render); the texel
+                        // art only for the first 4 variable-bound ones (the record holds 12 KiB)
+                        let mut arts = 0;
+                        for (label, h, dirty) in caches.iter().take(24) {
+                            let Some(mut art) = b.m144_cache_art(h) else { continue };
+                            t.push(format!("text cache {label} | dirty {dirty} | {}", art[0]));
+                            if arts < 4 && !label.contains("var ''") {
+                                arts += 1;
+                                art.remove(0);
+                                t.extend(art.into_iter().filter(|l| l.trim_matches(|c| c == '|' || c == ' ') != ""));
+                            }
+                        }
+                        t.extend(b.stats.report_lines().into_iter().filter(|l| l.starts_with("M60 GX cache")));
+                    }
+                    t
+                } else { Vec::new() };
+                m144k_write(if capture { "CAPTURE" } else if loading { "LOADING" } else { "RUNNING" }, &g.name, game_loop, rec.as_ref(), &texts);
+            }
         }
         let m95_sample_us = m95_ts.elapsed().as_micros() as u64;
         phase(1);
@@ -2357,7 +2869,50 @@ fn play(g: &Game, from_list: bool) -> Outcome {
                     format!("M112:              {}",crate::measure::m112_line()),
                     format!("M113:              {}",crate::measure::m113_line(s.loops)),
                     format!("M114:              {}",crate::measure::m114_line(s.loops)),
+                    format!("M119:              {}",crate::m119::stream_line()),
+                    format!("M119:              {}",wiiflash_gx::texfmt::line()),
                     format!("M115:              {}",crate::m115::line()),
+                    format!("M123:              {}",crate::m123::line()),
+                    format!("M124:              {}",crate::m124::line()),
+                    format!("M124 session:      {}",crate::m124::session_summary(crate::m116::COUNT.load(Relaxed))),
+                    format!("M125:              {}",crate::m125::line()),
+                    format!("M126:              {}",crate::m126::line()),
+                    format!("M127:              {}",crate::m127::line()),
+                    format!("M128:              {}",crate::m128::line()),
+                    format!("M129:              {}",crate::m129::line()),
+                    format!("M130:              {}",crate::m130::line()),
+                    format!("M133:              {}",crate::m133::line()),
+                    format!("M134:              {}",crate::m134::line()),
+                    format!("M134 GPU events:   {}",crate::m134::events_lines()),
+                    format!("M136:              {}",crate::m136::line()),
+                    format!("M137:              {}",crate::m137::line()),
+                    format!("M138:              {}",crate::m138::line()),
+                    format!("M139:              {}",crate::m139::line()),
+                    format!("M140:              {}",crate::m140::line()),
+                    format!("M141:              {}",crate::m141::line()),
+                    format!("M142:              {}",crate::m142::line()),
+                    format!("M143:              {}",crate::m143::line()),
+                    format!("M144:              {}",crate::m144::line()),
+                    format!("M144 switches:     {}",crate::m144::switches_line()),
+                    format!("M145 diagnostics:  {}",crate::m145d::line()),
+                    format!("M145:              {}",crate::m145::line()),
+                    format!("M146:              {}",crate::m146::line()),
+                    format!("M147:              {}",crate::m147::line()),
+                    format!("M148:              {}",crate::m148::line()),
+                    format!("M149:              {}",crate::m149::line()),
+                    format!("M150:              {}",crate::m150::line()),
+                    format!("M151:              {}",crate::m151::line()),
+                    format!("M152:              {}",crate::m152::line()),
+                    format!("M153:              {}",crate::m153::line()),
+                    format!("M154:              {}",crate::m154::line()),
+                    format!("M155:              {}",crate::m155::line()),
+                    format!("M155.1:            {}",crate::m1551::line()),
+                    format!("Developer (M141):  {}",crate::devcfg::report_lines().join(" | ")),
+                    format!("Developer (M144):  all settings: {}",crate::devcfg::all_lines().join(" | ")),
+                    format!("M141 return:       {}",crate::m141::ret::line()),
+                    format!("M141 census:       {}",crate::m141::census::line()),
+                    format!("M141 diagnostics:  {}",crate::m141::diag::line()),
+                    format!("M139 G3:           {}",crate::m139::progress::line()),
                     format!("Replay (M113):     {}",m113_replay_line(&m113_replay,&m113_replay_error))];
                 let mut text=String::from("CONSOLIDATED SECTIONS (Mission 99: the Measure Gameplay report of the same 10 s, then the flight recorder)\n");
                 text+=&crate::measure::report(&s,fps,&info,true);
@@ -2370,7 +2925,7 @@ fn play(g: &Game, from_list: bool) -> Outcome {
             if let Some(s)=measure.take().and_then(|m|m.summary()) {
                 phase(5);
                 let fps=p.frame_rate();
-                let info=vec![format!("SWF file:          {}:{}",g.root,g.name),format!("Build:             {}{} ({})",recorder::BUILD_ID,recorder::VARIANT,recorder::PROFILE),
+                let info=vec![format!("SWF file:          {}:{}",g.root,g.name),format!("Build:             {}{} #{} ({})",recorder::BUILD_ID,recorder::VARIANT,recorder::BUILD_STAMP,recorder::PROFILE),
                     format!("Switches:          {}",crate::measure::switch_line()),
                     format!("Display:           {}",crate::pacing::display_line(m76_vi_mode,m76_refresh,m76_mode_us)),
                     format!("Memory (M98):      {}",crate::m98::line()),
@@ -2379,8 +2934,8 @@ fn play(g: &Game, from_list: bool) -> Outcome {
                     format!("Input rec (M105):  {}",m105_rec.as_ref().map_or_else(||"off (no SD:/wiiflash/m105-inputrec.txt at game start)".to_string(),|r|r.status())),
                     format!("Big sheets (M105): {}",crate::measure::m105_bigsheet_line()),
                     format!("Input (M106):      {}",{use std::sync::atomic::Ordering::Relaxed;use crate::gamepad::m106k as k;
-                        format!("key downs {} / ups {} delivered to Flash since game start; ups delivered later than the next update 0 (events are handed to the player before each update); presses released in the loop they began (no update saw them held) {}; keys held now {}",
-                            k::DOWNS.load(Relaxed),k::UPS.load(Relaxed),k::SAME_LOOP_UPS.load(Relaxed),mux.m106_held())}),
+                        format!("key downs {} / ups {} delivered to Flash since game start; ups delivered later than the next update 0 (events are handed to the player before each update); presses released in the loop they began (no update saw them held) {}; keys held now {}; pressed again within 3 loops of their release (M150) {} (arrows {})",
+                            k::DOWNS.load(Relaxed),k::UPS.load(Relaxed),k::SAME_LOOP_UPS.load(Relaxed),mux.m106_held(),k::M150_REPRESS.load(Relaxed),k::M150_REPRESS_ARROWS.load(Relaxed))}),
                     format!("Strings (M106):    {}",crate::measure::m106_strings_line()),
                     format!("GC (M106):         {}",crate::measure::m106_gc_line()),
                     format!("M107:              {}",crate::measure::m107_line()),
@@ -2392,7 +2947,50 @@ fn play(g: &Game, from_list: bool) -> Outcome {
                     format!("M112:              {}",crate::measure::m112_line()),
                     format!("M113:              {}",crate::measure::m113_line(s.loops)),
                     format!("M114:              {}",crate::measure::m114_line(s.loops)),
+                    format!("M119:              {}",crate::m119::stream_line()),
+                    format!("M119:              {}",wiiflash_gx::texfmt::line()),
                     format!("M115:              {}",crate::m115::line()),
+                    format!("M123:              {}",crate::m123::line()),
+                    format!("M124:              {}",crate::m124::line()),
+                    format!("M124 session:      {}",crate::m124::session_summary(crate::m116::COUNT.load(Relaxed))),
+                    format!("M125:              {}",crate::m125::line()),
+                    format!("M126:              {}",crate::m126::line()),
+                    format!("M127:              {}",crate::m127::line()),
+                    format!("M128:              {}",crate::m128::line()),
+                    format!("M129:              {}",crate::m129::line()),
+                    format!("M130:              {}",crate::m130::line()),
+                    format!("M133:              {}",crate::m133::line()),
+                    format!("M134:              {}",crate::m134::line()),
+                    format!("M134 GPU events:   {}",crate::m134::events_lines()),
+                    format!("M136:              {}",crate::m136::line()),
+                    format!("M137:              {}",crate::m137::line()),
+                    format!("M138:              {}",crate::m138::line()),
+                    format!("M139:              {}",crate::m139::line()),
+                    format!("M140:              {}",crate::m140::line()),
+                    format!("M141:              {}",crate::m141::line()),
+                    format!("M142:              {}",crate::m142::line()),
+                    format!("M143:              {}",crate::m143::line()),
+                    format!("M144:              {}",crate::m144::line()),
+                    format!("M144 switches:     {}",crate::m144::switches_line()),
+                    format!("M145 diagnostics:  {}",crate::m145d::line()),
+                    format!("M145:              {}",crate::m145::line()),
+                    format!("M146:              {}",crate::m146::line()),
+                    format!("M147:              {}",crate::m147::line()),
+                    format!("M148:              {}",crate::m148::line()),
+                    format!("M149:              {}",crate::m149::line()),
+                    format!("M150:              {}",crate::m150::line()),
+                    format!("M151:              {}",crate::m151::line()),
+                    format!("M152:              {}",crate::m152::line()),
+                    format!("M153:              {}",crate::m153::line()),
+                    format!("M154:              {}",crate::m154::line()),
+                    format!("M155:              {}",crate::m155::line()),
+                    format!("M155.1:            {}",crate::m1551::line()),
+                    format!("Developer (M141):  {}",crate::devcfg::report_lines().join(" | ")),
+                    format!("Developer (M144):  all settings: {}",crate::devcfg::all_lines().join(" | ")),
+                    format!("M141 return:       {}",crate::m141::ret::line()),
+                    format!("M141 census:       {}",crate::m141::census::line()),
+                    format!("M141 diagnostics:  {}",crate::m141::diag::line()),
+                    format!("M139 G3:           {}",crate::m139::progress::line()),
                     format!("Replay (M113):     {}",m113_replay_line(&m113_replay,&m113_replay_error))];
                 let text=crate::measure::report(&s,fps,&info,true);
                 let saved=match recorder::save_report(&SdReports,text.as_bytes()) {Ok(name)=>format!("Saved: {name}"),Err(e)=>format!("Summary not saved: {e}")};
@@ -2462,7 +3060,7 @@ fn play(g: &Game, from_list: bool) -> Outcome {
                     break Outcome::Restart(format!("Restarted {label}"));
                 },
                 MenuExit::GameList=>break Outcome::Selector(format!("Closed {label}")),
-                MenuExit::HomebrewChannel=>break Outcome::Exit,
+                MenuExit::HomebrewChannel=>{crate::m122::diag_exit("pause menu"); break Outcome::Exit},
                 MenuExit::Keyboard=>{native_keyboard(&mut p,&mut usb_keyboard);built.keyboard_focus.take_request();},
                 MenuExit::LiveDiagnostics(i)=>{pg=LIVE_PAGES[i.min(LIVE_PAGES.len()-1)];diag_live=pg;},
                 MenuExit::CaptureFrame=>{bridge_config=read_bridge_config();frame_wanted=true;frame_base=graphics_info().frames_presented;frame_wait=0;},
@@ -2637,6 +3235,28 @@ fn play(g: &Game, from_list: bool) -> Outcome {
         phase(2);
         if first { stage(6); say!("[M9 load] first update starting; heap {} KiB", kib(heap_current())); }
         // Mission 113: a replay runs the recorded update (events, dt, frame count, getTimer); live once it has ended.
+        let m127_c0=match (m127_log.as_mut(),m113_replay.as_ref()) {
+            (Some(l),Some(r)) if !r.finished=>{
+                // Mission 129: with profile_window the profiler runs over that update range only
+                let at=r.done as u64;
+                let start_now=match l.window { None=>l.rows().is_empty(), Some((a,_))=>at>=a && l.window_stats.is_none() };
+                if !l.profiling && start_now { if let Some(hz)=l.hz { l.profiling=crate::wprof::start(hz); } }
+                if let Some((_,b))=l.window { if l.profiling && at>b {
+                    let st=crate::wprof::stop();
+                    l.window_stats=Some(st);
+                    l.profiling=false;
+                    // written now (a later failure, e.g. out of memory, would lose it at the replay end)
+                    let pn="sd:/wiiflash/m129-window-profile.txt";
+                    let res=std::fs::File::create(pn).and_then(|f|{
+                        let mut pw=std::io::BufWriter::with_capacity(4096,f);
+                        crate::wprof::write_text(&mut pw,recorder::BUILD_ID,&label,&st,crate::wprof::samples(&st)).and_then(|_|std::io::Write::flush(&mut pw))
+                    });
+                    say!("[M129] window profile {}: {:?}",pn,res.is_ok());
+                } }
+                Some(crate::m124::tick_counters())
+            }
+            _=>None,
+        };
         let m113_replayed=match m113_replay.as_mut() {
             Some(r) if !r.finished=>{
                 let ran=r.step(&mut p,&mut |p|run_frame(p),&mut |p,d|tick(p,d));
@@ -2653,11 +3273,13 @@ fn play(g: &Game, from_list: bool) -> Outcome {
             tick(&mut p, ruffle_core::FloatDuration::from_millis(dt.min(100.0)));
         }
         let tick = t0.elapsed().as_micros();
+        crate::m130::after_update(&mut p); // Mission 130 (census builds only; no-op otherwise)
         let mut pmc1 = [0u32; 4]; unsafe { wiiflash_pmc_read(pmc1.as_mut_ptr()) };
         if first { say!("[M9 load] first update complete; heap {} KiB peak {} KiB", kib(heap_current()), kib(heap_peak())); }
         let t1 = std::time::Instant::now();
         let m94_pre_us = t0.saturating_duration_since(frame_start).as_micros() as u32;
         let m94_rp0 = (ruffle_core::shape_cache::M94_REPARSE_US.load(Relaxed), ruffle_core::shape_cache::M94_REPARSE_N.load(Relaxed));
+        let m155_re0 = (ruffle_core::wiiflash_m155::RENDER_EVENT_US.get(), ruffle_core::wiiflash_m155::RENDER_EVENTS.get()); // Mission 155 (J1)
         phase(3);
         HB_FRAME.store(p.current_frame().unwrap_or(0) as u32, Relaxed);
         // Mission 23: a stage can change its scale mode at any time. About twice a second is enough.
@@ -2687,6 +3309,51 @@ fn play(g: &Game, from_list: bool) -> Outcome {
         let mut pt = [0u32;2]; unsafe { wgx_present_times(pt.as_mut_ptr()); }
         timing.gpu_us += pt[0] as u128; timing.vsync_us += pt[1] as u128;
         m69_prev_work = (tick + present).saturating_sub(pt[1] as u128);
+        // Mission 127 (B1): one timing row per replayed update; written once when the replay has ended.
+        if let (Some(c0),Some(l),true)=(m127_c0,m127_log.as_mut(),m113_replayed) {
+            use crate::m124::t;
+            let c1=crate::m124::tick_counters();
+            let d=|i:usize|c1[i].wrapping_sub(c0[i]);
+            let (cl,period)=match m127_last.as_ref() { Some((c,at))=>(*c,at.elapsed().as_micros() as u32), None=>(c0,frame_start.elapsed().as_micros() as u32) };
+            l.push([m113_replay.as_ref().map_or(0,|r|r.done), tick as u32, present as u32, pt[1],
+                pmc1[0].wrapping_sub(pmc0[0]), pmc1[1].wrapping_sub(pmc0[1]), pmc1[2].wrapping_sub(pmc0[2]),
+                d(t::GC_US), d(t::S3D_CMD_US), c1[t::MS_FORCED_US].wrapping_sub(cl[t::MS_FORCED_US]).wrapping_add(c1[t::MS_SLICE_US].wrapping_sub(cl[t::MS_SLICE_US])), (heap_current()/1024) as u32,
+                crate::m94::M116_GC_COUNT.load(Relaxed), d(t::GC_ALLOCS), frame_start.elapsed().as_micros() as u32, period]);
+            m127_last=Some((c1,std::time::Instant::now()));
+        }
+        if m113_replay.as_ref().is_some_and(|r|r.finished) {
+            if let Some(l)=m127_log.take() {
+                phase(5);
+                let st=if l.profiling {Some(crate::wprof::stop())} else {l.window_stats};
+                let head=format!("SWFii M127 replay timing log
+build {}
+swf {}
+replay {}
+M126: {}
+M127: {}
+M128: {}
+M129: {}
+M130: {}
+allocation refusals since start: {}
+{}",
+                    recorder::BUILD_ID,label,m113_replay_line(&m113_replay,&m113_replay_error),crate::m126::line(),crate::m127::line(),crate::m128::line(),crate::m129::line(),crate::m130::line(),
+                    crate::m94::refusals(),crate::m124::line());
+                let res=crate::m127timing::free_name("sd:/wiiflash/").ok_or_else(||"no free name".to_string()).and_then(|name|{
+                    let f=std::fs::File::create(&name).map_err(|e|format!("{name}: {e}"))?;
+                    let mut w=std::io::BufWriter::with_capacity(4096,f);
+                    l.write_csv(&mut w,&head).and_then(|_|std::io::Write::flush(&mut w)).map_err(|e|format!("{name}: {e}"))?;
+                    if let Some(st)=st {
+                        let pn=name.replace(".csv","-profile.txt");
+                        let pf=std::fs::File::create(&pn).map_err(|e|format!("{pn}: {e}"))?;
+                        let mut pw=std::io::BufWriter::with_capacity(4096,pf);
+                        crate::wprof::write_text(&mut pw,recorder::BUILD_ID,&label,&st,crate::wprof::samples(&st))
+                            .and_then(|_|std::io::Write::flush(&mut pw)).map_err(|e|format!("{pn}: {e}"))?;
+                    }
+                    Ok(name)
+                });
+                say!("[M127] replay timing log: {:?} ({} rows)",res,l.rows().len());
+            }
+        }
         let mut rec_loop=recorder::LoopInput::default();
         for i in 0..4 { rec_loop.pmc_tick[i]=pmc1[i].wrapping_sub(pmc0[i]); rec_loop.pmc_loop[i]=pmc2[i].wrapping_sub(pmc0[i]); }
         if let Some(m)=measure.as_mut() { m.add_loop(tick as u32,present as u32,pt[1],rec_loop.pmc_tick,m76_sleep_us as u32,m76_prev_async); }
@@ -2704,6 +3371,7 @@ fn play(g: &Game, from_list: bool) -> Outcome {
         if first {
             first = false;
             stage(7);
+            m124_rec(crate::m124::pt::PLAYING); // Mission 124 (C2)
             if pg == Page::Hidden {
                 if let Some(b) = backend::<OgcDevice>(&mut p) {
                     b.device_mut().show_console(false);
@@ -2720,8 +3388,13 @@ fn play(g: &Game, from_list: bool) -> Outcome {
         }
         // Mission 94: safe point for memory recovery: the frame is drawn, end_frame waited for the GPU and emptied the
         // GX keep lists, and no allocation is in progress (never from the allocator itself).
+        // Mission 131 (R1): the emergency reserve is (re)taken here (src/dmaregion.rs).
+        crate::dmaregion::m131_reserve_tick(heap_current() + crate::dmaregion::RESERVE_ROOM < crate::heap_limit());
+        crate::dmaregion::m134_piece_tick(heap_current() + crate::dmaregion::RESERVE_ROOM < crate::heap_limit()); // Mission 134 (C1)
+        crate::m134::log_new_events(&g.name, crate::m137::GAMES.load(Relaxed)); // Mission 134 (D2), attributed (M137)
         let m94_rp = (ruffle_core::shape_cache::M94_REPARSE_US.load(Relaxed).wrapping_sub(m94_rp0.0),
                       ruffle_core::shape_cache::M94_REPARSE_N.load(Relaxed).wrapping_sub(m94_rp0.1));
+        let m155_re = (ruffle_core::wiiflash_m155::RENDER_EVENT_US.get().wrapping_sub(m155_re0.0), ruffle_core::wiiflash_m155::RENDER_EVENTS.get().wrapping_sub(m155_re0.1));
         let tm94 = std::time::Instant::now();
         {
             // Mission 107: the reading (mallinfo walks every free heap piece: 4-5 ms with ~21k pieces) every 8 loops
@@ -2753,9 +3426,18 @@ fn play(g: &Game, from_list: bool) -> Outcome {
             m94_check = m94_check.saturating_sub(1);
             crate::m94::step::<OgcDevice>(&mut p, &mut m94_pressure, avail);
         }
+        // Mission 147 (C2): room for a movie load refused its body block; a controlled load failure is shown
+        crate::m147::load_room_step::<OgcDevice>(&mut p);
+        if let Some(t) = ruffle_core::loader::wiiflash_m147_load::take_failure() {
+            // the movie was told (onLoadError / IOErrorEvent); a game that ignores it would wait forever: say so
+            say!("[load] {t}");
+            overlay(&mut p, &format!("{t}. Press HOME to open the menu and return to the game list."), REC_RED);
+            toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+        }
         let m94_us = tm94.elapsed().as_micros() as u32;
         fl_frame=p.current_frame().unwrap_or(0) as u32;
         if let Some(m)=measure.as_mut() { m.note_root_frame(fl_frame); }
+        crate::m139::progress::tick(fl_frame); // Mission 139 (G3)
         drop(p);
         // Ruffle's loader futures (loadMovie, Loader, URLLoader, ImportAssets...);
         // they lock the player themselves.
@@ -2773,7 +3455,7 @@ fn play(g: &Game, from_list: bool) -> Outcome {
             fl_prev=crate::flight::Prev {refusals:rf,rb_fails:fails,list_us:list};
         }
         if let Some(m)=measure.as_mut() {
-            m.add_segments([m94_pre_us, tl.elapsed().as_micros() as u32, m94_us, m94_rp.0, m94_rp.1, poll_us as u32, m95_events_us, 0, 0, m95_lock_us]);
+            m.add_segments([m94_pre_us, tl.elapsed().as_micros() as u32, m94_us, m94_rp.0, m94_rp.1, poll_us as u32, m95_events_us, 0, 0, m95_lock_us, m155_re.0, m155_re.1]);
         }
         // Mission 113: replay mark on screen (every 30 updates while no recording/measurement/toast owns the overlay),
         // the automatic Measure Gameplay at measure_at, and a toast when the recording has ended.
@@ -2882,6 +3564,10 @@ fn play(g: &Game, from_list: bool) -> Outcome {
         }
     };
     phase(0); // watchdog disarmed outside the play loop
+    // Mission 137 (F): durable exit trail (src/m137.rs exit), one per game end
+    let m137_swf = g.name.as_str();
+    crate::m137::exit::step(1, false, m137_swf);
+    crate::m137::exit::step(2, true, m137_swf);
     // Mission 116.2 (S2): back to the game list through a clean restart: the TV stays black from here (the unload's
     // log lines and the restart go to the console unseen) until the new process presents its first game-list frame.
     if matches!(outcome, Outcome::Selector(_)) && crate::m116::RELAUNCH_ON.load(Relaxed) {
@@ -2889,7 +3575,9 @@ fn play(g: &Game, from_list: bool) -> Outcome {
     }
 
     // ---- unload
+    game_blocks.end(); // Mission 155.1 (B2): what is written from here on outlives the game
     stage(8);
+    m124_rec(crate::m124::pt::UNLOAD); // Mission 124 (C2)
     let mut save_note = String::new();
     {
         let mut p = player.lock().unwrap();
@@ -2897,7 +3585,9 @@ fn play(g: &Game, from_list: bool) -> Outcome {
         usb_keyboard.release_all(|e|mux.event(1,e,|e|{p.handle_event(e);}));
         if let Some(i)=p2in.as_mut() {i.release(&mut mux,|e|{p.handle_event(e);});}
         unsafe {wiiflash_host_set_menu_exclude(0)}; // Mission 89: Player 2 ends with the game
+        crate::m137::exit::step(3, false, m137_swf);
         p.flush_shared_objects();
+        crate::m137::exit::step(4, false, m137_swf);
         if let Some(s) = (p.storage() as &dyn Any).downcast_ref::<storage::SdStorage>() {
             if s.writes_ok + s.writes_failed > 0 {
                 save_note = format!(" | saves: {} written, {} failed", s.writes_ok, s.writes_failed);
@@ -2912,19 +3602,40 @@ fn play(g: &Game, from_list: bool) -> Outcome {
     }
     // Mission 110: no frame may be in flight while the player is destroyed (its GC arena, which owns library and
     // bitmap textures the last frame may read, is dropped before the renderer).
+    crate::m137::exit::step(7, true, m137_swf);
+    let m137_rec0 = crate::m1161::stats()[2];
     if let Ok(mut p) = player.lock() {
         if let Some(b) = backend::<OgcDevice>(&mut p) { b.m110_sync(); }
     }
+    crate::m137::exit::step(8, false, m137_swf);
+    if crate::m1161::stats()[2] != m137_rec0 { crate::m137::exit::step(9, false, m137_swf); }
     // Stop this game's sound before its player (and mixer) is destroyed.
+    crate::m137::exit::step(5, false, m137_swf);
     audio::end_session();
+    crate::m137::exit::step(6, false, m137_swf);
+    crate::m137::exit::step(10, true, m137_swf);
+    wiiflash_gx::m143tex::keyed_begin_end(); // Mission 146 (Q2): the game's bitmaps hand off no texture codes
     drop(player);
     drop(built);
+    wiiflash_gx::m143tex::keyed_end_session(); // Mission 146 (Q2): no kept code outlives its game
+    crate::m137::exit::step(11, false, m137_swf);
     ruffle_core::shape_cache::clear(); // parsed shapes of the unloaded game
+    ruffle_core::wiiflash_m155::end_session(); // Mission 155.1 (B2): vertex upload list, spectrum transform
+    ruffle_core::wiiflash_m128_jit::end_session(); // Mission 155 (E2): compiled loops of the unloaded game
+    ruffle_render::commands::wiiflash_m138_release_commands(); // Mission 138: the kept frame command vector
+    if crate::m124::on(crate::m124::SESSION) {
+        // Mission 124 (C4): Stage3D report strings made during play (they split the freed MEM2 heap after Run 3)
+        crate::m124::S3D_RELEASED.store(wiiflash_gx::s3d::end_session() as u32, Relaxed);
+        crate::dmaregion::pool_release_spare(); // Mission 124 (D): kept empty pool pages back to newlib
+    }
+    m124_rec(crate::m124::pt::PLAYER_GONE); // Mission 124 (C2)
+    crate::m137::exit::step(12, false, m137_swf);
     diag::release(); // Mission 31: this game's log lines would otherwise stay scattered through the freed heap
     reap_bridge_thread(); // Mission 31: frees a finished bridge worker's stack (libogc frees it only on join)
     crate::m96::session_end(); // Mission 96: per-session buffers kept by libraries (see src/m96.rs)
+    crate::m119::end_session(); // Mission 119: streaming totals into the load log
     crate::spill::end_session(); // Mission 118 (R4): the game's media file is closed (the cache file stays)
-    m98_session_end(); // Mission 98: heap top back to MEM2, blocks still splitting free memory (src/m98.rs)
+    PLAY_UNLOADED.store(true, Relaxed); // Mission 155.1 (B2): the last memory steps are in `play`, after this function's own strings
     match outcome {
         Outcome::Selector(m) => Outcome::Selector(format!(
             "{m}. Rust heap after unload: {} KiB (before load {} KiB){save_note}",
@@ -2949,12 +3660,89 @@ fn m98_session_end() {
         return;
     }
     crate::m98::trim(1);
+    m124_rec(crate::m124::pt::TRIMMED); // Mission 124 (C2)
     let mut w=crate::heapwalk::WfWalk::ZERO;
     wiiflash_heap_walk(&mut w,std::ptr::null_mut());
     if w.ok==1 {
         let pins:[(u32,u32);4]=std::array::from_fn(|i|(w.pins[i],w.pin_sz[i]));
         crate::m98::record_left(&pins[..(w.pin_n as usize).min(4)],w.pin_n);
+        crate::m141::census::record(crate::dmaregion::m141_census(),&pins[..(w.pin_n as usize).min(4)]); // Mission 141 (A2)
+        crate::m141::diag::session_line(&format!("unloaded | {} | {} | {}", crate::m124::session_lines().last().cloned().unwrap_or_default(),
+            crate::m141::census::line(), crate::m98::line())); // Mission 141 (I)
     }
+}
+
+/// Mission 144 (A4): the settled session end. Dolphin w4 (FPA2 -> SM63): at m98_session_end two 16 KiB pool pages
+/// (0x9121cdb8, 0x91346338) still held blocks that play() frees only when it returns (its own session-born locals and
+/// what they own), so that trim gave back 13,116 KiB and the reading said 33,255 KiB obtainable (63 % of fresh); a heap
+/// walk a few hundred frames later found the whole MEM2 span free (20,226 KiB top + 32,003 KiB arena room) but nobody
+/// trimmed again, and newlib cannot serve one request from top + room (M52/M98). Here, after play() has returned and
+/// every session object is gone: the empty spare pool pages back, a second trim, and a "settled" record (exports and
+/// session line). The pre-launch trim (M141 A4) stays. Switch m144-settle-off.txt.
+fn m144_settle() {
+    if !crate::m144::SETTLE.load(Relaxed) {
+        return;
+    }
+    crate::dmaregion::pool_release_spare();
+    let r = crate::m98::trim(3);
+    crate::m144::SETTLE_STATS[0].fetch_add(1, Relaxed);
+    crate::m144::SETTLE_STATS[1].store(r / 1024, Relaxed);
+    m124_rec(crate::m124::pt::SETTLED);
+    let obtainable = (unsafe { wiiflash_host_largest_block() } / 1024) as u32;
+    crate::m144::SETTLE_STATS[2].store(obtainable, Relaxed);
+    let mut w = crate::heapwalk::WfWalk::ZERO;
+    wiiflash_heap_walk(&mut w, std::ptr::null_mut());
+    crate::m141::diag::session_line(&format!("settled | trim {} KiB back to MEM2 | largest obtainable {obtainable} KiB (fresh {} KiB) | split points {}",
+        r / 1024, crate::m141::ret::FRESH_KIB.load(Relaxed), if w.ok == 1 { w.pin_n } else { u32::MAX }));
+    // Mission 144 (A5): Dolphin w10 four sessions: after JFC a 16 KiB block (0x91715e38) was still live at this point and
+    // was freed a little later by the game list (the walk 550 frames on found the whole MEM2 span free), but nothing
+    // trimmed again: settled 29,355 KiB (55 %) although the pre-launch trim later found 52,999. When the walk still
+    // reports split points, trim again on the game list after ~2 s and ~10 s (two heap walks; game list only).
+    let fresh = crate::m141::ret::FRESH_KIB.load(Relaxed);
+    let short = fresh > 0 && (obtainable as u64) * 100 < (fresh as u64) * 90;
+    M144_LATE.store(if short || (w.ok == 1 && w.pin_n > 1) { 1 } else { 0 }, Relaxed);
+    M144_LATE_FRAMES.store(0, Relaxed);
+}
+
+/// Mission 144 (A5): late settle state: 0 = none, 1 = waiting for the ~2 s reading, 2 = waiting for the ~10 s reading.
+static M144_LATE: AtomicU32 = AtomicU32::new(0);
+static M144_LATE_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+/// Mission 144 (A5): one game-list frame (both list kinds call it; no allocation besides the session line).
+fn m144_late_settle_tick() {
+    let st = M144_LATE.load(Relaxed);
+    if st == 0 {
+        return;
+    }
+    let f = M144_LATE_FRAMES.fetch_add(1, Relaxed) + 1;
+    if f < if st == 1 { 120 } else { 600 } {
+        return;
+    }
+    let r = crate::m98::trim(3);
+    let obtainable = (unsafe { wiiflash_host_largest_block() } / 1024) as u32;
+    let mut w = crate::heapwalk::WfWalk::ZERO;
+    wiiflash_heap_walk(&mut w, std::ptr::null_mut());
+    crate::m144::LATE_STATS[0].fetch_add(1, Relaxed);
+    crate::m144::LATE_STATS[1].fetch_add((r / 1024) as u32, Relaxed);
+    crate::m144::LATE_STATS[2].store(obtainable, Relaxed);
+    m124_rec(crate::m124::pt::SETTLED_LATE); // Mission 155 (I1): the exports showed only the first, too early reading
+    crate::m141::diag::session_line(&format!("settled late ({f} list frames) | trim {} KiB back to MEM2 | largest obtainable {obtainable} KiB (fresh {} KiB) | split points {}",
+        r / 1024, crate::m141::ret::FRESH_KIB.load(Relaxed), if w.ok == 1 { w.pin_n } else { u32::MAX }));
+    M144_LATE.store(if st == 1 { 2 } else { 0 }, Relaxed);
+    M144_LATE_FRAMES.store(0, Relaxed);
+}
+
+/// Mission 124 (C2): records the memory at a session point (src/m124.rs `pt`). One heap walk (no allocation by the walk)
+/// plus the M46 largest-block reading (a second walk): only at transitions, never per frame.
+fn m124_rec(point: u8) {
+    let mut w=crate::heapwalk::WfWalk::ZERO;
+    wiiflash_heap_walk(&mut w,std::ptr::null_mut());
+    let m=mem();
+    let ok=w.ok==1;
+    let obtainable=unsafe { wiiflash_host_largest_block() };
+    crate::m124::push(crate::m124::Rec { point, restart: crate::m116::COUNT.load(Relaxed).min(65535) as u16, session: crate::m124::session(),
+        heap: m[0]/1024, used: m[1]/1024, big_free: if ok {w.big_free/1024} else {0}, top: if ok {w.top/1024} else {0}, mem1: m[3]/1024,
+        mem2: m[4]/1024, obtainable: obtainable/1024, rust: (heap_current()/1024) as u32, pins: if ok {w.pin_n} else {0} });
 }
 
 /// Minimum engine memory besides the SWF itself (see the pre-load check).
@@ -2962,6 +3750,15 @@ const MIN_ENGINE_BYTES: usize = 10 << 20;
 
 // ------------------------------------------------------------------ entry
 fn oom_hook(l: Layout) {
+    if IN_OOM.swap(true, Relaxed) {
+        // Mission 156 (L): another thread's (the report writer's) refusal must not take over the screen of the first one
+        if unsafe { wiiflash_m156_thread() } == CRASH_WRITER.load(Relaxed) {
+            CRASH_REFUSED.store(l.size() as u32, Relaxed);
+            unsafe { wiiflash_m156_park() }
+        }
+        unsafe { wiiflash_host_fatal() } // Mission 141 (I): a refusal inside the hook (crash report) ends here
+    }
+    CRASH_CAPTURE.store(crate::m141::diag::CRASH_ON.load(Relaxed), Relaxed);
     // Mission 45: disarm the watchdog first. This thread now waits for HOME forever, and before M45 the watchdog
     // cleared this screen after 6 s and showed its own "NO PROGRESS" report in its place.
     let (ph, loops) = (HB_PHASE.load(Relaxed), HB_LOOPS.load(Relaxed));
@@ -3006,7 +3803,7 @@ fn oom_hook(l: Layout) {
     }
     // Mission 90: boot = Rust heap when the player build began (SWF loaded) + what the build added (AVM2 globals etc.).
     // Mission 91: aL<n> = AVM2 built-ins lazy (n = loaded later, 0 = never), aE = loaded at startup (m91-off.txt).
-    say!(" loop {} ph {} fr {} {} GX {} fails {} M1c {}K boot {}+{}K a{}{}", loops, ph, HB_FRAME.load(Relaxed),
+    say!(" loop {} ph {} fr {} {} GXframe {} fails {} M1c {}K boot {}+{}K a{}{}", loops, ph, HB_FRAME.load(Relaxed),
          cat(f[6]), unsafe { wgx_debug_frames() }, m45::FAILS.load(Relaxed), unsafe { wiiflash_host_mem1_claimed() } / 1024,
          crate::BOOT_HEAP_AT_BUILD.load(Relaxed) / 1024, crate::BOOT_BUILD_BYTES.load(Relaxed) / 1024,
          if ruffle_core::wiiflash_profile::m91_lazy_avm2() { "L" } else { "E" },
@@ -3073,9 +3870,16 @@ fn oom_hook(l: Layout) {
     say!(" largest in-use blocks KiB: {} {} {} {} {} {}", w.largest[0] / 1024, w.largest[1] / 1024, w.largest[2] / 1024,
          w.largest[3] / 1024, w.largest[4] / 1024, w.largest[5] / 1024);
     // Mission 47: the failing allocation's callers, threads created (libogc malloc'd stacks) and heap growth (sbrk).
-    let ra: [u32; 8] = std::array::from_fn(|i| FAIL_RA[i].load(Relaxed));
+    let ra: [u32; 24] = std::array::from_fn(|i| FAIL_RA[i].load(Relaxed));
     say!(" ra: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}", ra[0], ra[1], ra[2], ra[3], ra[4], ra[5],
          ra[6], ra[7]);
+    if ra[8] != 0 {
+        // Mission 150 (D1): the deeper callers (symbolize with the matching ELF)
+        say!(" ra+: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}", ra[8], ra[9], ra[10], ra[11], ra[12], ra[13],
+             ra[14], ra[15]);
+        say!(" ra++: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}", ra[16], ra[17], ra[18], ra[19], ra[20],
+             ra[21], ra[22], ra[23]);
+    }
     let t = trace_totals();
     let mut te = [0u32; THR_W];
     let tn = unsafe { wiiflash_trace_threads(te.as_mut_ptr(), 1) };
@@ -3123,6 +3927,32 @@ fn oom_hook(l: Layout) {
              if wiiflash_gx::filters::M61_FILTERS.load(Relaxed) { "+" } else { "-" },
              if ruffle_core::WIIFLASH_M59_GC_PACING.load(Relaxed) { "+" } else { "-" });
     }
+    // Mission 153 (F1): what the region lends below 64 KiB (part of rgn live above, not to be added to it): lent/peak/limit,
+    // slabs, pool pages, critical passes, refusals; "gap" = the largest free gap the refused request could not use.
+    {
+        use crate::dmaregion::{m153_live, m153n as n, M153_N};
+        let l = m153_live();
+        say!(" lent K {}/{}/{} slab {} page {} crit {} ref {} gap {}K | slots {} ref {}", l[0] / 1024, l[1] / 1024, crate::dmaregion::SHARE_MAX / 1024,
+             l[4], l[2], M153_N[n::CRITICAL].load(Relaxed), M153_N[n::REFUSED].load(Relaxed), g[5] / 1024,
+             ruffle_render::tessellator::wiiflash_m153_scratch::N[6].load(Relaxed), ruffle_render::tessellator::wiiflash_m153_scratch::N[5].load(Relaxed));
+    }
+    // Mission 153 (F2): the loading this error interrupts (its summary line can no longer be written)
+    if let Some(t) = crate::m152t::interrupted() {
+        say!(" LOADING INTERRUPTED after {}.{} s (running loop {}.{} s, {} long loops before it)", t[0] / 1000, t[0] % 1000 / 100, t[1] / 1000, t[1] % 1000 / 100, t[2]);
+        let mut row: [(&str, u32); 4] = [("", 0); 4];
+        let mut n = 0;
+        for i in 0..=crate::m152t::WORK_ITEMS {
+            match crate::m152t::interrupted_work(i) {
+                Some(w) if w.1 != 0 => { row[n] = w; n += 1; }
+                _ => {}
+            }
+            if n == 4 || (i == crate::m152t::WORK_ITEMS && n > 0) {
+                say!("  {} {} | {} {} | {} {} | {} {}", row[0].0, row[0].1, row[1].0, row[1].1, row[2].0, row[2].1, row[3].0, row[3].1);
+                row = [("", 0); 4];
+                n = 0;
+            }
+        }
+    }
     // Mission 100: the last allocation >= 256 KiB on one row (was a header + 2 rows)
     let big = m45::recent_big().collect::<arrayvec_free::Six>();
     if let Some(b) = big.rows().last() {
@@ -3134,6 +3964,7 @@ fn oom_hook(l: Layout) {
     // Mission 56: the failed request again on the last line, which cannot scroll off the top of the screen.
     say!(" {} OOM {} B a{} {}, {} | largest {} KiB", crate::recorder::BUILD_TAG, l.size(), l.align(),
          if f[2] == 3 { "realloc" } else { m45::KINDS.get(f[2]).copied().unwrap_or("?") }, cat(f[6]), fm[5] / 1024);
+    m141_crash_save(fm[5]); // Mission 141 (I)
     unsafe { wiiflash_host_fatal() }
 }
 
@@ -3193,12 +4024,38 @@ unsafe extern "C" { fn wiiflash_m105_timebase() -> u64; }
 /// Mission 116: builds the clean-restart plan (src/m116.rs) from this session's menu state and settings. The DOL is
 /// argv[0] when it names a .dol, else the first app folder holding a boot.dol.
 fn m116_prepare(games: &[Game], sel: usize, message: &Option<String>) -> Result<String, String> {
+    m116_prepare_sel(games.get(sel).map(|g| g.name.clone()), message)
+}
+
+/// Mission 141 (A4): the return mode from Developer Settings / legacy files (start-up and after Developer Settings
+/// are saved).
+fn m141_return_mode() {
+    let on = crate::m116::ON.load(Relaxed);
+    let direct = crate::devcfg::marker("m116-relaunch-off.txt");
+    let m141 = !crate::devcfg::marker("m141-off.txt");
+    let restart = crate::devcfg::marker("m141-return-restart.txt") || !m141; // m141-off.txt = the M140 behaviour
+    crate::m116::RELAUNCH_ON.store(on && restart && !direct, Relaxed);
+    crate::m141::ret::AUTO.store(on && !restart && !direct, Relaxed);
+}
+
+/// Mission 141 (H): Developer Settings saved in the game list: what applies at once / at the next game is read again
+/// (no game is running). Settings marked "after restarting SWFii" are only read at start-up.
+fn m141_reapply() {
+    m141_return_mode();
+    crate::m138::read_switches(); // restart trace
+    crate::m141::diag::read_switches(); // session log / crash reports
+    crate::m140::read_switches(); // oversized bitmaps / tile size (next game)
+    crate::m141::read_tiles_auto();
+}
+
+/// Mission 121 (B1): m116_prepare with the selected game given by name (the escape has no game list at hand).
+fn m116_prepare_sel(sel: Option<String>, message: &Option<String>) -> Result<String, String> {
     use wiiflash_gx::backend as gb;
     let f = audio::RING.flags();
     let h = crate::m116::Handoff {
         n: crate::m116::COUNT.load(Relaxed) + 1,
         t0: unsafe { wiiflash_m105_timebase() },
-        sel: games.get(sel).map(|g| g.name.clone()),
+        sel,
         classic: CLASSIC_LIST.load(Relaxed),
         glyph_aa: gb::GLYPH_AA.load(Relaxed) as u32,
         edge_aa: gb::EDGE_AA.load(Relaxed) as u32,
@@ -3215,8 +4072,84 @@ fn m116_prepare(games: &[Game], sel: usize, message: &Option<String>) -> Result<
         gxr_off: !crate::m1161::GXRESET.load(Relaxed),
         gxw_off: !crate::m1161::GXWAIT.load(Relaxed),
         txt: crate::m1162::show_text(), // Mission 116.2 (S3)
+        pm: crate::m124::on(crate::m124::SESSION).then(crate::m124::handoff_field), // Mission 124 (C2)
+        go: crate::m141::ret::GO.swap(false, Relaxed), // Mission 141 (A4)
+        ho: None, // Mission 152 (C2): host.c fills the reserved digits
+        rg: crate::m155::RESUME.swap(false, Relaxed), // Mission 155 (I1)
     };
     m116_prepare_handoff(&h)
+}
+
+unsafe extern "C" {
+    fn wiiflash_m121_escape_go() -> i32;
+    fn wiiflash_m1161_home_pressed() -> i32;
+    fn wiiflash_m1161_exit_hbc();
+    fn wgx_m1161_force_console();
+}
+
+/// Mission 121 (B1): the HOME escape, on the PLAYER thread at a safe point (core wiiflash_m121.rs; never returns).
+/// Order: the watchdog stops drawing; the TV goes black (silent restart); a line in SD:/wiiflash/restart-log.txt; the
+/// game's audio session ends and the mixer thread stops (it reads the SD card: M119 streaming, media cache); then the
+/// normal clean restart to the game list, with this game selected and a note. Saves on the card are not touched.
+/// If no restart plan can be made, a text screen says so and HOME exits to the Homebrew Channel.
+fn m121_escape() -> ! {
+    use std::time::{Duration, Instant};
+    crate::m121::diag(|| format!("HOME escape: leaving the game (loop {}, SWF frame {}, Rust heap {} KiB)", HB_LOOPS.load(Relaxed),
+        HB_FRAME.load(Relaxed), heap_current() >> 10)); // Mission 121 (I1, opt-in)
+    crate::m121::ESCAPING.store(true, Relaxed);
+    let t = Instant::now();
+    while !crate::m121::WD_PARKED.load(Relaxed) && t.elapsed() < Duration::from_millis(1000) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // as the normal return (Mission 116 G5): a diagnostics transfer still running is finished first (the restart
+    // shuts the network down)
+    if let Some(h) = BRIDGE_THREAD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if BRIDGE_BUSY.load(Relaxed) {
+            crate::m1162::reveal();
+            page(&["Finishing the diagnostics transfer before returning to the game list ...".to_string()]);
+        }
+        let _ = h.join();
+    }
+    crate::m1162::hold();
+    let cat = ruffle_core::wiiflash_profile::CURRENT.load(Relaxed) as usize;
+    crate::m1161::log_line(&format!("[M121] HOME escape: loop {} frame {} ({}), Rust heap {} KiB, watchdog parked {}",
+        HB_LOOPS.load(Relaxed), HB_FRAME.load(Relaxed), ruffle_core::wiiflash_profile::NAMES.get(cat).copied().unwrap_or("none"),
+        kib(heap_current()), crate::m121::WD_PARKED.load(Relaxed)));
+    audio::end_session();
+    audio::stop_mixer_thread();
+    let t = Instant::now();
+    while audio::mixer_running() && t.elapsed() < Duration::from_millis(1000) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mixer_stopped = !audio::mixer_running();
+    let music_closed = crate::music::leave_menu(Duration::from_millis(1500));
+    let sel = crate::m121::CUR_GAME.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let msg = Some("Returned to the game list (HOME was held while the game was loading)".to_string());
+    let why = if !mixer_stopped || !music_closed {
+        format!("audio did not stop (mixer stopped {mixer_stopped}, music closed {music_closed})")
+    } else {
+        match m116_prepare_sel(sel, &msg) {
+            Ok(note) => {
+                crate::m1161::log_line(&format!("[M121] HOME escape: clean restart ({note})"));
+                unsafe { wiiflash_m121_escape_go() };
+                "no restart plan".to_string()
+            }
+            Err(e) => e,
+        }
+    };
+    crate::m116::cancel();
+    crate::m1161::log_line(&format!("[M121] HOME escape: restart not possible: {why}"));
+    crate::m1162::reveal();
+    unsafe { wgx_m1161_force_console() };
+    print!("\x1b[2J\x1b[1;1H\n\n\n");
+    println!("  SWFii could not return to the game list ({why}).");
+    println!("  Press HOME to return to the Homebrew Channel.");
+    loop {
+        if unsafe { wiiflash_m1161_home_pressed() } != 0 {
+            unsafe { wiiflash_m1161_exit_hbc() };
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Mission 116 (shared by Mission 116.1's watchdog): the DOL is argv[0] when it names a .dol, else the first app folder
@@ -3229,13 +4162,32 @@ fn m116_prepare_handoff(h: &crate::m116::Handoff) -> Result<String, String> {
             .ok_or_else(|| "boot.dol not found in the app folder".to_string())?,
     };
     let mem = |a: u32, n: usize| -> Vec<u8> { unsafe { std::slice::from_raw_parts(a as usize as *const u8, n) }.to_vec() };
-    crate::m116::prepare(&dol, &dol, h, &mem)
+    // Mission 124 (C5): the plan needs no large block (code left in place, data in 256 KiB pieces); m124-session-off.txt
+    // = the Mission 116 plan (boot.dol read whole + a plan buffer of the same size: two 11 MiB blocks).
+    if crate::m124::on(crate::m124::SESSION) {
+        crate::m116::prepare_pieces(&dol, &dol, h, &mem)
+    } else {
+        crate::m116::prepare(&dol, &dol, h, &mem)
+    }
 }
 
 /// Called by host.c after video/GX, WPAD and storage init.
 #[unsafe(no_mangle)]
 pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
     stage(0);
+    // Mission 141 (H2): Developer Settings + the legacy marker files on the card (one directory listing), before any
+    // switch is read: every marker check below goes through crate::devcfg.
+    crate::devcfg::load_wii();
+    crate::m1161::rmark(0); // Mission 144 (B2)
+    crate::m145d::read_switches_in("sd:/wiiflash"); // Mission 145 (I): before every diagnostic writer's switches
+    crate::m144k::read_switches_in("sd:/wiiflash"); // Mission 144 (K)
+    crate::m144k::reserve_take(); // Mission 144 (K): crash-report reserve, taken while the heap is young
+    for l in crate::devcfg::report_lines() {
+        say!("[M141] {l}");
+    }
+    crate::m141::diag::read_switches(); // Mission 141 (I)
+    crate::m142::rotate_crash_reports(); // Mission 142 (H): at most CRASH_KEEP crash reports on the card
+    crate::m145d::enforce(); // Mission 145 (I): count limits + 1 MiB budget, recognised automatic files only
     // Mission 111: the app folder comes from the loader's argv[0] (crate::appdir).
     {
         unsafe extern "C" { fn wiiflash_host_argv0() -> *const core::ffi::c_char; }
@@ -3249,17 +4201,20 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
     // Mission 116: switches (m116-off.txt = every M116 change off; m116-relaunch-off.txt = the M115 in-process return
     // to the game list) and the hand-off of a clean restart (argv[1], src/m116.rs).
     {
-        let on = std::fs::metadata("sd:/wiiflash/m116-off.txt").is_err();
+        let on = !crate::devcfg::marker("m116-off.txt");
         crate::m116::ON.store(on, Relaxed);
-        crate::m116::RELAUNCH_ON.store(on && std::fs::metadata("sd:/wiiflash/m116-relaunch-off.txt").is_err(), Relaxed);
+        // Mission 141 (A4): Developer Settings "Return to game list": Auto (default: direct return, restart before a
+        // launch only when memory is degraded), Direct (m116-relaunch-off.txt), Restart after every game
+        // (m141-return-restart.txt = M116-M140).
+        m141_return_mode();
         // R3: m116-lazy-off.txt = eager game ABC loading (M115)
-        ruffle_core::WIIFLASH_M116_LAZY_ABC.store(on && std::fs::metadata("sd:/wiiflash/m116-lazy-off.txt").is_err(), Relaxed);
+        ruffle_core::WIIFLASH_M116_LAZY_ABC.store(on && !crate::devcfg::marker("m116-lazy-off.txt"), Relaxed);
         // G10: m116-slab-off.txt = requests below 256 B refused by newlib stay refused (M115)
-        crate::dmaregion::set_slab(on && std::fs::metadata("sd:/wiiflash/m116-slab-off.txt").is_err());
+        crate::dmaregion::set_slab(on && !crate::devcfg::marker("m116-slab-off.txt"));
         // G10: m116-gc-off.txt = no pressure GC (M115)
-        crate::m94::M116_GC.store(on && std::fs::metadata("sd:/wiiflash/m116-gc-off.txt").is_err(), Relaxed);
+        crate::m94::M116_GC.store(on && !crate::devcfg::marker("m116-gc-off.txt"), Relaxed);
         // R15: m116-r15-off.txt = the M115 windowed-draw sync copy
-        wiiflash_gx::backend::M116_R15.store(on && std::fs::metadata("sd:/wiiflash/m116-r15-off.txt").is_err(), Relaxed);
+        wiiflash_gx::backend::M116_R15.store(on && !crate::devcfg::marker("m116-r15-off.txt"), Relaxed);
         unsafe extern "C" { fn wiiflash_host_argv1() -> *const core::ffi::c_char; }
         let p = unsafe { wiiflash_host_argv1() };
         let a = if p.is_null() { String::new() } else { unsafe { core::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned() };
@@ -3267,9 +4222,53 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
         crate::m1161::read_switches();
         crate::m1162::read_switches(); // Mission 116.2: silent restart / scrollbar switches
         crate::m117::read_switches(); // Mission 117 switches
+        crate::m133::read_switches(); // Mission 133 switches
+        crate::m134::read_switches(); // Mission 134 switches
+        crate::m136::read_switches(); // Mission 136 switches
+        crate::m137::read_switches(); // Mission 137 switches
+        crate::m138::read_switches(); // Mission 138 switches
+        crate::m139::read_switches(); // Mission 139 switches
+        crate::m140::read_switches(); // Mission 140 switches
+        crate::m141::read_switches(); // Mission 141 switches
+        crate::m142::read_switches(); // Mission 142 switches
+        crate::m143::read_switches(); // Mission 143 switches
+        crate::m145::read_switches_in("sd:/wiiflash"); // Mission 145 switches
+        crate::m146::read_switches_in("sd:/wiiflash"); // Mission 146 switches
+        crate::m147::read_switches_in("sd:/wiiflash"); // Mission 147 switches
+        crate::m148::read_switches_in("sd:/wiiflash"); // Mission 148 switches
+        crate::m149::read_switches_in("sd:/wiiflash"); // Mission 149 switches
+        crate::m150::read_switches_in("sd:/wiiflash"); // Mission 150 switches
+        crate::m151::read_switches_in("sd:/wiiflash"); // Mission 151 switches
+        crate::m152::read_switches_in("sd:/wiiflash"); // Mission 152 switches
+        crate::m153::read_switches_in("sd:/wiiflash"); // Mission 153 switches
+        crate::m154::read_switches_in("sd:/wiiflash"); // Mission 154 switches
+        crate::m155::read_switches_in("sd:/wiiflash"); // Mission 155 switches
+        crate::m1551::read_switches_in("sd:/wiiflash");
+        crate::m1552::read_switches_in("sd:/wiiflash");
+        crate::m156::read_switches_in("sd:/wiiflash");
+        crate::m144::read_switches(); // Mission 144 switches
         crate::m118::read_switches(); // Mission 118 switches
+        crate::m119::read_switches(); // Mission 119 switches
+        crate::m120::read_switches(); // Mission 120 switches
+        crate::m121::read_switches(); // Mission 121 switches
+        crate::m122::read_switches(); // Mission 122 switches
+        crate::m123::read_switches(); // Mission 123 switches
+        crate::m124::read_switches(); // Mission 124 switches
+        crate::m125::read_switches(); // Mission 125 switches
+        crate::m126::read_switches(); // Mission 126 switches
+        crate::m127::read_switches(); // Mission 127 switches
+        crate::m128::read_switches(); // Mission 128 switches
+        crate::m129::read_switches(); // Mission 129 switches
+        crate::m130::read_switches(); // Mission 130 switches
+        crate::m130::read_plan("sd:/wiiflash/m130-census.txt", "sd:/wiiflash"); // Mission 130 (census builds)
+        if crate::m121::ESCAPE_ON.load(Relaxed) {
+            ruffle_core::wiiflash_m121::set_hook(m121_escape); // Mission 121 (B1): HOME escape from STILL LOADING
+        }
         let restart = crate::m116::Handoff::decode(&a);
         crate::m1161::apply_test_stall(restart.is_some());
+        if restart.is_none() {
+            crate::m142::check_previous_restart(&mut |l| say!("{l}")); // Mission 142 (G)
+        }
         if let Some(h) = restart {
             crate::m116::COUNT.store(h.n, Relaxed);
             say!("[M116] clean restart #{} (hand-off {} bytes)", h.n, a.len());
@@ -3278,166 +4277,176 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
             say!("{line}");
             crate::m1161::log_line("");
             crate::m1161::log_line(&line);
+            if let Some(ho) = &h.ho {
+                // Mission 152 (C2): what the old process did after its last SD write (host.c, supervised hand-off)
+                let (t, bad) = crate::m116::handoff_steps_text(ho);
+                let l = format!("[M152 hand-off] {}{t}", if bad > 0 { "RECOVERED: " } else { "" });
+                say!("{l}");
+                crate::m1161::log_line(&l);
+            }
             crate::m1161::log_line("[M116.1] breadcrumb 0 process start, 1 GX init done (times are since process start)");
             crate::m1161::FOLLOW_ON.store(true, Relaxed);
+            crate::m1161::GO.store(h.go, Relaxed); // Mission 144 (B4): this restart launches a game at once
             *crate::m1161::STARTUP.lock().unwrap_or_else(|e| e.into_inner()) = Some(h.clone());
+            if let Some(pm) = &h.pm { crate::m124::set_prev(pm); } // Mission 124 (C2)
             *crate::m116::STARTUP.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
             crate::m1161::start_watchdog(m116_prepare_handoff); // H5: armed after a clean restart only
         }
         say!("[M116] relaunch on game exit: {}", crate::m116::RELAUNCH_ON.load(Relaxed));
     }
     set_heap_limit(heap_budget as usize);
+    m124_rec(crate::m124::pt::STARTUP); // Mission 124 (C2): this process before the game list
     // Mission 57: GX DMA region (src/dmaregion.rs), after libogc's init-time MEM2 users (Bluetooth, USB storage).
     // sd:/wiiflash/m57-region-off.txt switches it off (M56 behaviour) for A/B tests.
     // Mission 58: sd:/wiiflash/m58-off.txt switches off both M58 changes (shape-buffer reuse, region adopting the
     // bridge's network heap move) for A/B tests; the M57 region switch above stays separate.
-    let m58_off = std::fs::metadata("sd:/wiiflash/m58-off.txt").is_ok();
+    let m58_off = crate::devcfg::marker("m58-off.txt");
     // Mission 59: sd:/wiiflash/m59-off.txt = gc-arena's default GC pacing (as M58) for A/B tests.
-    ruffle_core::WIIFLASH_M59_GC_PACING.store(std::fs::metadata("sd:/wiiflash/m59-off.txt").is_err(), Relaxed);
+    ruffle_core::WIIFLASH_M59_GC_PACING.store(!crate::devcfg::marker("m59-off.txt"), Relaxed);
     // Mission 60: sd:/wiiflash/m60-off.txt = caches drawn on the CPU only (M59 behaviour) for A/B tests.
-    wiiflash_gx::backend::M60_GX_CACHE.store(std::fs::metadata("sd:/wiiflash/m60-off.txt").is_err(), Relaxed);
+    wiiflash_gx::backend::M60_GX_CACHE.store(!crate::devcfg::marker("m60-off.txt"), Relaxed);
     // Mission 61: sd:/wiiflash/m61-off.txt = the M60 filter code and texel conversions (M60 GX caches and M59 GC
     // pacing stay as their own switches say).
-    let m61_on = std::fs::metadata("sd:/wiiflash/m61-off.txt").is_err();
+    let m61_on = !crate::devcfg::marker("m61-off.txt");
     wiiflash_gx::filters::M61_FILTERS.store(m61_on, Relaxed);
     wiiflash_gx::texels::M61_TILING.store(m61_on, Relaxed);
     // sd:/wiiflash/m61-fused-off.txt = M61 kernels, but blur caches untiled/filtered/re-tiled in three steps (A/B)
-    wiiflash_gx::filters::M61_FUSED.store(std::fs::metadata("sd:/wiiflash/m61-fused-off.txt").is_err(), Relaxed);
+    wiiflash_gx::filters::M61_FUSED.store(!crate::devcfg::marker("m61-fused-off.txt"), Relaxed);
     ruffle_render::tessellator::WIIFLASH_M58_REUSE.store(!m58_off, Relaxed);
     // Mission 63: sd:/wiiflash/m63-off.txt = M62 AVM1 behaviour for the M63 changes (A/B tests).
-    ruffle_core::wiiflash_profile::set_m63_fast(std::fs::metadata("sd:/wiiflash/m63-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m63_fast(!crate::devcfg::marker("m63-off.txt"));
     // Mission 66: sd:/wiiflash/m66-off.txt = M65 AVM1 dispatch/Push code paths (A/B tests).
-    ruffle_core::wiiflash_profile::set_m66_fast(std::fs::metadata("sd:/wiiflash/m66-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m66_fast(!crate::devcfg::marker("m66-off.txt"));
     // Mission 67: sd:/wiiflash/m67-off.txt = M66 property lookups (A/B tests).
-    ruffle_core::wiiflash_profile::set_m67_fast(std::fs::metadata("sd:/wiiflash/m67-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m67_fast(!crate::devcfg::marker("m67-off.txt"));
     // Mission 68: sd:/wiiflash/m68-off.txt = M67 property-name hashing (A/B tests).
-    ruffle_core::wiiflash_profile::set_m68_fast(std::fs::metadata("sd:/wiiflash/m68-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m68_fast(!crate::devcfg::marker("m68-off.txt"));
     // Mission 69: sd:/wiiflash/m69-off.txt = M68 GetMember path; m69-present-off.txt = always wait for VSync (A/B tests).
-    ruffle_core::wiiflash_profile::set_m69_fast(std::fs::metadata("sd:/wiiflash/m69-off.txt").is_err());
-    ruffle_core::wiiflash_profile::set_m69_present(std::fs::metadata("sd:/wiiflash/m69-present-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m69_fast(!crate::devcfg::marker("m69-off.txt"));
+    ruffle_core::wiiflash_profile::set_m69_present(!crate::devcfg::marker("m69-present-off.txt"));
     // Mission 70: sd:/wiiflash/m70-off.txt = M69 handlers for the AVM1 number/boolean fast paths (A/B tests).
-    ruffle_core::wiiflash_profile::set_m70_fast(std::fs::metadata("sd:/wiiflash/m70-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m70_fast(!crate::devcfg::marker("m70-off.txt"));
     // Mission 71: sd:/wiiflash/m71-off.txt = M70 property lookups and dispatch (A/B tests).
-    ruffle_core::wiiflash_profile::set_m71_fast(std::fs::metadata("sd:/wiiflash/m71-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m71_fast(!crate::devcfg::marker("m71-off.txt"));
     // Mission 72: sd:/wiiflash/m72-off.txt = M71 number-key lookups (A/B tests).
-    ruffle_core::wiiflash_profile::set_m72_fast(std::fs::metadata("sd:/wiiflash/m72-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m72_fast(!crate::devcfg::marker("m72-off.txt"));
     // Mission 73: sd:/wiiflash/m73-off.txt = M72 interpreter paths (A/B tests).
-    ruffle_core::wiiflash_profile::set_m73_fast(std::fs::metadata("sd:/wiiflash/m73-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m73_fast(!crate::devcfg::marker("m73-off.txt"));
     // Mission 74: sd:/wiiflash/m74-off.txt = M73 interpreter step (A/B tests).
-    ruffle_core::wiiflash_profile::set_m74_fast(std::fs::metadata("sd:/wiiflash/m74-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m74_fast(!crate::devcfg::marker("m74-off.txt"));
     // Mission 75: sd:/wiiflash/m75-off.txt = M74 variable/property lookups (A/B tests).
-    ruffle_core::wiiflash_profile::set_m75_fast(std::fs::metadata("sd:/wiiflash/m75-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m75_fast(!crate::devcfg::marker("m75-off.txt"));
     // Mission 76: sd:/wiiflash/m76-off.txt = Mission 75 presentation (M69 rule only; A/B tests).
-    crate::pacing::set_m76_on(std::fs::metadata("sd:/wiiflash/m76-off.txt").is_err());
+    crate::pacing::set_m76_on(!crate::devcfg::marker("m76-off.txt"));
     // Mission 90: sd:/wiiflash/m90-off.txt = M89 BitmapData.draw (whole bitmap converted and rasterised every draw; A/B).
-    wiiflash_gx::backend::M90_WINDOW.store(std::fs::metadata("sd:/wiiflash/m90-off.txt").is_err(), Relaxed);
+    wiiflash_gx::backend::M90_WINDOW.store(!crate::devcfg::marker("m90-off.txt"), Relaxed);
     // Mission 91: sd:/wiiflash/m91-off.txt = M90 (AVM2 built-in classes loaded for every movie, also AVM1 ones).
-    ruffle_core::wiiflash_profile::set_m91_lazy_avm2(std::fs::metadata("sd:/wiiflash/m91-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m91_lazy_avm2(!crate::devcfg::marker("m91-off.txt"));
     // Mission 92: sd:/wiiflash/m92-off.txt = M91 lossless bitmap decoding and M91 glow/shadow memory behaviour.
-    if std::fs::metadata("sd:/wiiflash/m92-off.txt").is_ok() {
+    if crate::devcfg::marker("m92-off.txt") {
         ruffle_render::utils::WIIFLASH_M92_LOSSLESS.store(false, Relaxed);
         wiiflash_gx::filters::M92_FILTER_MEM.store(false, Relaxed);
     }
     // Mission 93: sd:/wiiflash/m93-off.txt = M92 filter path (every filtered cache texture untiled, filtered, re-tiled).
     // (also the M93 early decode of overlapping repeats of a short sound: M40 recording only)
-    let m93_on = std::fs::metadata("sd:/wiiflash/m93-off.txt").is_err();
+    let m93_on = !crate::devcfg::marker("m93-off.txt");
     wiiflash_gx::filters::M93_TILED.store(m93_on, Relaxed);
     ruffle_core::backend::audio::wiiflash_m93_audio::set(m93_on);
     // Mission 94: sd:/wiiflash/m94-off.txt = M93 memory behaviour (no small overflow tier, no texture residency, no
     // pressure controller); m94-overflow-off.txt / m94-residency-off.txt switch one part off.
-    let m94_on = std::fs::metadata("sd:/wiiflash/m94-off.txt").is_err();
-    let m94_res = m94_on && std::fs::metadata("sd:/wiiflash/m94-residency-off.txt").is_err();
-    crate::dmaregion::set_small_overflow(m94_on && std::fs::metadata("sd:/wiiflash/m94-overflow-off.txt").is_err());
+    let m94_on = !crate::devcfg::marker("m94-off.txt");
+    let m94_res = m94_on && !crate::devcfg::marker("m94-residency-off.txt");
+    crate::dmaregion::set_small_overflow(m94_on && !crate::devcfg::marker("m94-overflow-off.txt"));
     wiiflash_gx::backend::m94r::ON.store(m94_res, Relaxed);
     ruffle_core::wiiflash_profile::M94_BITMAP_SOURCES.store(m94_res, Relaxed);
     crate::m94::ON.store(m94_res, Relaxed);
     M94_LAZY_WALK.store(m94_on, Relaxed);
     // Mission 95: sd:/wiiflash/m95-off.txt = every M95 change off (M94 behaviour); m95-render-off.txt = mask stencils
     // inside cached objects write alpha again (M60-M94 black areas).
-    let m95_on = std::fs::metadata("sd:/wiiflash/m95-off.txt").is_err();
+    let m95_on = !crate::devcfg::marker("m95-off.txt");
     M95_ON.store(m95_on, Relaxed);
-    let m95_render = m95_on && std::fs::metadata("sd:/wiiflash/m95-render-off.txt").is_err();
+    let m95_render = m95_on && !crate::devcfg::marker("m95-render-off.txt");
     wiiflash_gx::backend::M95_MASK_ALPHA_FIX.store(m95_render, Relaxed);
     wiiflash_gx::backend::M95_CT_ALPHA0_FIX.store(m95_render, Relaxed);
     // m95-decode-off.txt = M94 bitmap decoding (whole RGBA image first; a refused reservation runs the M91 decoder).
-    let m95_decode = m95_on && std::fs::metadata("sd:/wiiflash/m95-decode-off.txt").is_err();
+    let m95_decode = m95_on && !crate::devcfg::marker("m95-decode-off.txt");
     ruffle_render::utils::WIIFLASH_M95_DIRECT.store(m95_decode, Relaxed);
     ruffle_render::utils::WIIFLASH_M95_NO_M91_ON_REFUSAL.store(m95_decode, Relaxed);
     // Mission 96: sd:/wiiflash/m96-off.txt = every M96 change off (M95 behaviour, M95 render fixes stay on);
     // m96-session-off.txt = no session-boundary rules (startup warm-up, unload release, audio.txt before the SWF).
-    let m96_on = std::fs::metadata("sd:/wiiflash/m96-off.txt").is_err();
+    let m96_on = !crate::devcfg::marker("m96-off.txt");
     M96_ON.store(m96_on, Relaxed);
-    crate::m96::set_session(m96_on && std::fs::metadata("sd:/wiiflash/m96-session-off.txt").is_err());
+    crate::m96::set_session(m96_on && !crate::devcfg::marker("m96-session-off.txt"));
     // m96-small-off.txt = newlib refusals below 16 KiB are not held by the region (M94/M95 rule);
     // m96-submit-off.txt = the first anti-aliasing pass gets a deep copy of the frame's command list (M95).
-    crate::dmaregion::set_tiny(m96_on && std::fs::metadata("sd:/wiiflash/m96-small-off.txt").is_err());
-    wiiflash_gx::backend::M96_SUBMIT_REF.store(m96_on && std::fs::metadata("sd:/wiiflash/m96-submit-off.txt").is_err(), Relaxed);
+    crate::dmaregion::set_tiny(m96_on && !crate::devcfg::marker("m96-small-off.txt"));
+    wiiflash_gx::backend::M96_SUBMIT_REF.store(m96_on && !crate::devcfg::marker("m96-submit-off.txt"), Relaxed);
     // Mission 97: sd:/wiiflash/m97-off.txt = every M97 change off (M96 behaviour); m97-bitmap-off.txt = bitmaps larger
     // than 1024 are decoded whole and then downscaled (M96); m97-blur-on.txt = OPT-IN tile-order BlurFilter steps (off by
     // default: exact but no gain in the PC benchmark; for a Wii A/B). Read at startup (restart SWFii after changing them).
-    let m97_on = std::fs::metadata("sd:/wiiflash/m97-off.txt").is_err();
+    let m97_on = !crate::devcfg::marker("m97-off.txt");
     M97_ON.store(m97_on, Relaxed);
-    wiiflash_gx::backend::m97b::ON.store(m97_on && std::fs::metadata("sd:/wiiflash/m97-bitmap-off.txt").is_err(), Relaxed);
-    wiiflash_gx::filters::M97_TILED_BLUR.store(m97_on && std::fs::metadata("sd:/wiiflash/m97-blur-on.txt").is_ok(), Relaxed);
+    wiiflash_gx::backend::m97b::ON.store(m97_on && !crate::devcfg::marker("m97-bitmap-off.txt"), Relaxed);
+    wiiflash_gx::filters::M97_TILED_BLUR.store(m97_on && crate::devcfg::marker("m97-blur-on.txt"), Relaxed);
     // m97-avm1-off.txt = clip-value pushes walk the parent chain every time (M96) instead of using the path epoch
-    ruffle_core::wiiflash_m97_path::ON.store(m97_on && std::fs::metadata("sd:/wiiflash/m97-avm1-off.txt").is_err(), Relaxed);
+    ruffle_core::wiiflash_m97_path::ON.store(m97_on && !crate::devcfg::marker("m97-avm1-off.txt"), Relaxed);
     // m97-shape-off.txt = gradient bakes rebuild the stop table for every texel (M96); same bytes, slower
-    wiiflash_gx::texels::M97_GRAD_STOPS.store(m97_on && std::fs::metadata("sd:/wiiflash/m97-shape-off.txt").is_err(), Relaxed);
+    wiiflash_gx::texels::M97_GRAD_STOPS.store(m97_on && !crate::devcfg::marker("m97-shape-off.txt"), Relaxed);
     // Mission 98: m98-gradient-off.txt = every radial gradient texel evaluated (M97; same texels either way).
-    wiiflash_gx::texels::M98_GRAD_SYMMETRY.store(std::fs::metadata("sd:/wiiflash/m98-off.txt").is_err()
-        && std::fs::metadata("sd:/wiiflash/m98-gradient-off.txt").is_err(), Relaxed);
+    wiiflash_gx::texels::M98_GRAD_SYMMETRY.store(!crate::devcfg::marker("m98-off.txt")
+        && !crate::devcfg::marker("m98-gradient-off.txt"), Relaxed);
     // Mission 98: sd:/wiiflash/m98-off.txt = every M98 change off (M97 behaviour); m98-session-off.txt = no trim of
     // the heap top at unload / before a load (M97); m98-pin-trace.txt = OPT-IN caller trace of small blocks left after
     // an unload (96 KiB table; diagnostics only). Read at startup.
-    let m98_on = std::fs::metadata("sd:/wiiflash/m98-off.txt").is_err();
+    let m98_on = !crate::devcfg::marker("m98-off.txt");
     M98_ON.store(m98_on, Relaxed);
-    M99_ON.store(std::fs::metadata("sd:/wiiflash/m99-off.txt").is_err(), Relaxed); // Mission 99 master switch
+    M99_ON.store(!crate::devcfg::marker("m99-off.txt"), Relaxed); // Mission 99 master switch
     // Mission 100 master switch and the budget switch (src/m100.rs)
-    crate::m100::ON.store(std::fs::metadata("sd:/wiiflash/m100-off.txt").is_err(), Relaxed);
-    crate::m100::BUDGET_ON.store(std::fs::metadata("sd:/wiiflash/m100-budget-off.txt").is_err(), Relaxed);
+    crate::m100::ON.store(!crate::devcfg::marker("m100-off.txt"), Relaxed);
+    crate::m100::BUDGET_ON.store(!crate::devcfg::marker("m100-budget-off.txt"), Relaxed);
     // Mission 100: Push string-literal cache (m100-avm1-off.txt or m100-off.txt = every Push makes a new string, as M99)
     ruffle_core::WIIFLASH_M100_AVM1.store(crate::m100::ON.load(Relaxed)
-        && std::fs::metadata("sd:/wiiflash/m100-avm1-off.txt").is_err(), Relaxed);
+        && !crate::devcfg::marker("m100-avm1-off.txt"), Relaxed);
     // Mission 102: m102-off.txt = every M102 change off (M100 residency: no deferred handles, M94 victim order and
     // protection, no age pass); m102-age-off.txt = no age-based eviction only.
     // Mission 103: m103-off.txt = every M103 change off (M102 behaviour); m103-cull-off.txt = invisible shapes drawn
     // (and their textures rebuilt) as M102; m103-scratch-off.txt = eviction passes allocate their lists each time.
     {
         use wiiflash_gx::backend::m103s;
-        m103s::ON.store(std::fs::metadata("sd:/wiiflash/m103-off.txt").is_err(), Relaxed);
-        m103s::CULL_ON.store(std::fs::metadata("sd:/wiiflash/m103-cull-off.txt").is_err(), Relaxed);
-        m103s::SCRATCH_ON.store(std::fs::metadata("sd:/wiiflash/m103-scratch-off.txt").is_err(), Relaxed);
+        m103s::ON.store(!crate::devcfg::marker("m103-off.txt"), Relaxed);
+        m103s::CULL_ON.store(!crate::devcfg::marker("m103-cull-off.txt"), Relaxed);
+        m103s::SCRATCH_ON.store(!crate::devcfg::marker("m103-scratch-off.txt"), Relaxed);
         ruffle_core::wiiflash_profile::M103_LAZY_ON.store(m103s::cull_on(), Relaxed);
         // m103-crop-off.txt = whole-image textures only (crop textures off)
-        m103s::CROP_ON.store(std::fs::metadata("sd:/wiiflash/m103-crop-off.txt").is_err(), Relaxed);
+        m103s::CROP_ON.store(!crate::devcfg::marker("m103-crop-off.txt"), Relaxed);
         // m103-big-off.txt = bitmaps larger than 1024 texels keep the M97 whole-factor downscale (no full-resolution crops)
-        m103s::BIG_ON.store(std::fs::metadata("sd:/wiiflash/m103-big-off.txt").is_err(), Relaxed);
+        m103s::BIG_ON.store(!crate::devcfg::marker("m103-big-off.txt"), Relaxed);
     }
     // Mission 104: m104-off.txt = every M104 change off (M103 behaviour); m104-tiles-off.txt = bitmaps larger than 1024
     // texels use the M103 crops (no full-resolution tiles).
     {
         use wiiflash_gx::backend::m104s;
-        m104s::ON.store(std::fs::metadata("sd:/wiiflash/m104-off.txt").is_err(), Relaxed);
+        m104s::ON.store(!crate::devcfg::marker("m104-off.txt"), Relaxed);
         // big-sheet tiles: OFF by default (known defect: SSF Training HUD icons missing); opt-in m104-tiles-on.txt,
         // m104-tiles-off.txt wins
-        m104s::TILES_ON.store(std::fs::metadata("sd:/wiiflash/m104-tiles-on.txt").is_ok()
-            && std::fs::metadata("sd:/wiiflash/m104-tiles-off.txt").is_err(), Relaxed);
-        m104s::BIGCACHE_ON.store(std::fs::metadata("sd:/wiiflash/m104-bigcache-off.txt").is_err(), Relaxed);
-        m104s::RETRY_ON.store(std::fs::metadata("sd:/wiiflash/m104-retry-off.txt").is_err(), Relaxed);
+        m104s::TILES_ON.store(crate::devcfg::marker("m104-tiles-on.txt")
+            && !crate::devcfg::marker("m104-tiles-off.txt"), Relaxed);
+        m104s::BIGCACHE_ON.store(!crate::devcfg::marker("m104-bigcache-off.txt"), Relaxed);
+        m104s::RETRY_ON.store(!crate::devcfg::marker("m104-retry-off.txt"), Relaxed);
         // m104-cache-off.txt = the M103 filter code (ColorMatrix fast path off)
-        wiiflash_gx::filters::M104_CMATRIX_FAST.store(m104s::on() && std::fs::metadata("sd:/wiiflash/m104-cache-off.txt").is_err(), Relaxed);
+        wiiflash_gx::filters::M104_CMATRIX_FAST.store(m104s::on() && !crate::devcfg::marker("m104-cache-off.txt"), Relaxed);
     }
     // Mission 105: m105-off.txt = every M105 change off (M104 behaviour); m105-avm1-off.txt = child-name scan without
     // the length check; m105-timer-off.txt = profile scopes timed with Instant (clock_gettime) as M104.
     {
-        let m105_on = std::fs::metadata("sd:/wiiflash/m105-off.txt").is_err();
-        ruffle_core::wiiflash_profile::M105_AVM1.store(m105_on && std::fs::metadata("sd:/wiiflash/m105-avm1-off.txt").is_err(), Relaxed);
-        ruffle_core::wiiflash_profile::M105_TIMER.store(m105_on && std::fs::metadata("sd:/wiiflash/m105-timer-off.txt").is_err(), Relaxed);
+        let m105_on = !crate::devcfg::marker("m105-off.txt");
+        ruffle_core::wiiflash_profile::M105_AVM1.store(m105_on && !crate::devcfg::marker("m105-avm1-off.txt"), Relaxed);
+        ruffle_core::wiiflash_profile::M105_TIMER.store(m105_on && !crate::devcfg::marker("m105-timer-off.txt"), Relaxed);
     }
     // Mission 106: m106-off.txt = every M106 change off (M105 behaviour); one switch per group (README, Mission 106).
     {
-        let m106_on = std::fs::metadata("sd:/wiiflash/m106-off.txt").is_err();
-        let sw = |n: &str| m106_on && std::fs::metadata(format!("sd:/wiiflash/{n}")).is_err();
+        let m106_on = !crate::devcfg::marker("m106-off.txt");
+        let sw = |n: &str| m106_on && !crate::devcfg::marker(&format!("{n}"));
         crate::inputrec::M106_REC.store(sw("m106-rec-off.txt"), Relaxed);
         ruffle_core::string::WIIFLASH_M106_INTSTR.store(sw("m106-avm1-off.txt"), Relaxed);
         wiiflash_gx::filters::M106_FILL.store(sw("m106-glow-off.txt"), Relaxed);
@@ -3446,17 +4455,17 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
         // and m104-off.txt still turn tiles off.
         {
             use wiiflash_gx::backend::{m104s, m106t};
-            let explicit = std::fs::metadata("sd:/wiiflash/m104-tiles-on.txt").is_ok();
+            let explicit = crate::devcfg::marker("m104-tiles-on.txt");
             let m106_tiles = sw("m106-tiles-off.txt");
             m104s::TILES_ON.store((explicit || m106_tiles) && m104s::on()
-                && std::fs::metadata("sd:/wiiflash/m104-tiles-off.txt").is_err(), Relaxed);
+                && !crate::devcfg::marker("m104-tiles-off.txt"), Relaxed);
             m106t::SELECTIVE.store(!explicit, Relaxed);
         }
     }
     // Mission 107: m107-off.txt = every M107 change off (M106 behaviour); one switch per group (README, Mission 107).
     {
-        let m107_on = std::fs::metadata("sd:/wiiflash/m107-off.txt").is_err();
-        let sw = |n: &str| m107_on && std::fs::metadata(format!("sd:/wiiflash/{n}")).is_err();
+        let m107_on = !crate::devcfg::marker("m107-off.txt");
+        let sw = |n: &str| m107_on && !crate::devcfg::marker(&format!("{n}"));
         crate::m107::MEM.store(sw("m107-mem-off.txt"), Relaxed);
         ruffle_core::wiiflash_profile::M107_CACHE.store(sw("m107-cache-off.txt"), Relaxed);
         wiiflash_gx::filters::M107_GLOW.store(sw("m107-glow-off.txt"), Relaxed);
@@ -3465,15 +4474,15 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
     }
     // Mission 108: m108-off.txt = every M108 change off (M107 behaviour); one switch per group (README, Mission 108).
     {
-        let m108_on = std::fs::metadata("sd:/wiiflash/m108-off.txt").is_err();
-        let sw = |n: &str| m108_on && std::fs::metadata(format!("sd:/wiiflash/{n}")).is_err();
+        let m108_on = !crate::devcfg::marker("m108-off.txt");
+        let sw = |n: &str| m108_on && !crate::devcfg::marker(&format!("{n}"));
         crate::m108::MEM.store(sw("m108-mem-off.txt"), Relaxed);
         wiiflash_gx::backend::m108e::ON.store(sw("m108-evict-off.txt"), Relaxed);
     }
     // Mission 109: m109-off.txt = every M109 change off (M108 behaviour); one switch per change (README, Mission 109).
     {
-        let m109_on = std::fs::metadata("sd:/wiiflash/m109-off.txt").is_err();
-        let sw = |n: &str| m109_on && std::fs::metadata(format!("sd:/wiiflash/{n}")).is_err();
+        let m109_on = !crate::devcfg::marker("m109-off.txt");
+        let sw = |n: &str| m109_on && !crate::devcfg::marker(&format!("{n}"));
         ruffle_core::wiiflash_m109::CALL.store(sw("m109-call-off.txt"), Relaxed);
         ruffle_core::wiiflash_m109::MEMBER.store(sw("m109-member-off.txt"), Relaxed);
         ruffle_core::wiiflash_m109::FUSE.store(sw("m109-fuse-off.txt"), Relaxed);
@@ -3485,57 +4494,57 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
     // (M109); m110-overlap-check.txt = overlap check mode (read sets, violation counter, poisoning; costs CPU time);
     // one m110-<change>-off.txt per O2 change (README, Mission 110).
     {
-        let m110_on = std::fs::metadata("sd:/wiiflash/m110-off.txt").is_err();
-        let sw = |n: &str| m110_on && std::fs::metadata(format!("sd:/wiiflash/m110-{}-off.txt", n.to_ascii_lowercase())).is_err();
+        let m110_on = !crate::devcfg::marker("m110-off.txt");
+        let sw = |n: &str| m110_on && !crate::devcfg::marker(&format!("m110-{}-off.txt", n.to_ascii_lowercase()));
         wiiflash_gx::m110::OVERLAP.store(sw("overlap"), Relaxed);
-        wiiflash_gx::m110::CHECK.store(m110_on && std::fs::metadata("sd:/wiiflash/m110-overlap-check.txt").is_ok(), Relaxed);
+        wiiflash_gx::m110::CHECK.store(m110_on && crate::devcfg::marker("m110-overlap-check.txt"), Relaxed);
         crate::m110::set_switches(m110_on, &sw);
         crate::m110::apply_overlap();
     }
     // Mission 111: m111-off.txt = every M111 speed change off (M110 behaviour; the UI fixes are not switchable: they
     // change no game behaviour); one m111-<change>-off.txt per change (m111-hitinit-off.txt, m111-hitcache-off.txt, m111-hitscope-off.txt, m111-fifo32-off.txt).
     {
-        let m111_on = std::fs::metadata("sd:/wiiflash/m111-off.txt").is_err();
-        let sw = |n: &str| m111_on && std::fs::metadata(format!("sd:/wiiflash/m111-{}-off.txt", n.to_ascii_lowercase())).is_err();
+        let m111_on = !crate::devcfg::marker("m111-off.txt");
+        let sw = |n: &str| m111_on && !crate::devcfg::marker(&format!("m111-{}-off.txt", n.to_ascii_lowercase()));
         crate::m111::set_switches(m111_on, &sw);
     }
     // Mission 112: m112-off.txt = every M112 change off (M111 behaviour); one m112-<change>-off.txt per change
     // (m112-ic-off.txt, m112-frame-off.txt); opt-in experiment m112-var-on.txt.
     {
-        let m112_on = std::fs::metadata("sd:/wiiflash/m112-off.txt").is_err();
-        let sw = |n: &str| m112_on && std::fs::metadata(format!("sd:/wiiflash/m112-{}-off.txt", n.to_ascii_lowercase())).is_err();
-        let opt = |n: &str| m112_on && std::fs::metadata(format!("sd:/wiiflash/m112-{}-on.txt", n.to_ascii_lowercase())).is_ok();
+        let m112_on = !crate::devcfg::marker("m112-off.txt");
+        let sw = |n: &str| m112_on && !crate::devcfg::marker(&format!("m112-{}-off.txt", n.to_ascii_lowercase()));
+        let opt = |n: &str| m112_on && crate::devcfg::marker(&format!("m112-{}-on.txt", n.to_ascii_lowercase()));
         crate::m112::set_switches(m112_on, &sw, &opt);
     }
     // Mission 113: m113-off.txt = every M113 change off; m113-cliff-off.txt = the Mission 112 glyph-coverage path.
     {
-        let m113_on = std::fs::metadata("sd:/wiiflash/m113-off.txt").is_err();
-        let sw = |n: &str| m113_on && std::fs::metadata(format!("sd:/wiiflash/m113-{}-off.txt", n.to_ascii_lowercase())).is_err();
+        let m113_on = !crate::devcfg::marker("m113-off.txt");
+        let sw = |n: &str| m113_on && !crate::devcfg::marker(&format!("m113-{}-off.txt", n.to_ascii_lowercase()));
         crate::m113::set_switches(m113_on, &sw);
     }
     // Mission 114: m114-off.txt = every M114 change off; m114-text-off.txt = the Mission 113 glyph path (moving text
     // rebuilt exactly every frame); m114-mem-off.txt = BitmapData pixel buffers made in the constructor (Mission 113).
     // No tick switch: Mission 114 ships no script change.
     {
-        let m114_on = std::fs::metadata("sd:/wiiflash/m114-off.txt").is_err();
-        let sw = |n: &str| m114_on && std::fs::metadata(format!("sd:/wiiflash/m114-{}-off.txt", n.to_ascii_lowercase())).is_err();
+        let m114_on = !crate::devcfg::marker("m114-off.txt");
+        let sw = |n: &str| m114_on && !crate::devcfg::marker(&format!("m114-{}-off.txt", n.to_ascii_lowercase()));
         crate::m114::set_switches(m114_on, &sw);
     }
     // Mission 115: m115-off.txt = every M115 change off; m115-mem-off.txt = the Mission 114 memory paths;
     // m115-tick-off.txt = the Mission 114 script/tick paths; m115-glyph-off.txt = glyph coverage from every triangle edge
     // (M114); m115-read-off.txt = the M108 memory reading (no O(1) newlib in-use count).
     {
-        let m115_on = std::fs::metadata("sd:/wiiflash/m115-off.txt").is_err();
-        let sw = |n: &str| m115_on && std::fs::metadata(format!("sd:/wiiflash/m115-{}-off.txt", n.to_ascii_lowercase())).is_err();
+        let m115_on = !crate::devcfg::marker("m115-off.txt");
+        let sw = |n: &str| m115_on && !crate::devcfg::marker(&format!("m115-{}-off.txt", n.to_ascii_lowercase()));
         crate::m115::set_switches(m115_on, &sw);
     }
-    let m102_on = std::fs::metadata("sd:/wiiflash/m102-off.txt").is_err();
+    let m102_on = !crate::devcfg::marker("m102-off.txt");
     wiiflash_gx::backend::m102s::ON.store(m102_on, Relaxed);
     ruffle_core::wiiflash_profile::M102_DEFERRED_ON.store(m102_on, Relaxed);
-    wiiflash_gx::backend::m102s::AGE_ON.store(std::fs::metadata("sd:/wiiflash/m102-age-off.txt").is_err(), Relaxed);
+    wiiflash_gx::backend::m102s::AGE_ON.store(!crate::devcfg::marker("m102-age-off.txt"), Relaxed);
     // Mission 99: m99-gx-off.txt = M98 texture rebuilds (no probe before decoding, no retry backoff after a failure).
-    wiiflash_gx::backend::m99g::ON.store(M99_ON.load(Relaxed) && std::fs::metadata("sd:/wiiflash/m99-gx-off.txt").is_err(), Relaxed);
-    crate::m98::TRIM.store(m98_on && std::fs::metadata("sd:/wiiflash/m98-session-off.txt").is_err(), Relaxed);
+    wiiflash_gx::backend::m99g::ON.store(M99_ON.load(Relaxed) && !crate::devcfg::marker("m99-gx-off.txt"), Relaxed);
+    crate::m98::TRIM.store(m98_on && !crate::devcfg::marker("m98-session-off.txt"), Relaxed);
     crate::m98::install(crate::m98::Hooks {
         trim: |pad| unsafe { wiiflash_m98_trim(pad) },
         enter: || unsafe { wiiflash_m57_irq_off() },
@@ -3547,18 +4556,18 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
         },
     });
     // Mission 98: m98-stack-off.txt = no stack fill for new threads (no high-water marks in the reports).
-    unsafe { wiiflash_m98_stack_paint((m98_on && std::fs::metadata("sd:/wiiflash/m98-stack-off.txt").is_err()) as u32) };
-    if std::fs::metadata("sd:/wiiflash/m98-pin-trace.txt").is_ok() {
+    unsafe { wiiflash_m98_stack_paint((m98_on && !crate::devcfg::marker("m98-stack-off.txt")) as u32) };
+    if crate::devcfg::marker("m98-pin-trace.txt") {
         crate::m98::enable_pin_trace();
     }
     unsafe { wiiflash_pmc_start() }; // Mission 70: performance-monitor counters for the recording report
     // Mission 67: sd:/wiiflash/m67-stage-off.txt = M66 stage layout for NO_SCALE movies (wide window).
-    ruffle_core::wiiflash_profile::set_m67_stage(std::fs::metadata("sd:/wiiflash/m67-stage-off.txt").is_err());
+    ruffle_core::wiiflash_profile::set_m67_stage(!crate::devcfg::marker("m67-stage-off.txt"));
     // Mission 62: sd:/wiiflash/m62-off.txt = M61 memory behaviour for the M62 changes (A/B tests).
-    let m62_on = std::fs::metadata("sd:/wiiflash/m62-off.txt").is_err();
+    let m62_on = !crate::devcfg::marker("m62-off.txt");
     ruffle_render::shape_utils::WIIFLASH_M62_EXACT.store(m62_on, Relaxed);
     swf::read::WIIFLASH_M62_EXACT_RECORDS.store(m62_on, Relaxed);
-    if std::fs::metadata("sd:/wiiflash/m57-region-off.txt").is_err() {
+    if !crate::devcfg::marker("m57-region-off.txt") {
         unsafe {
             crate::dmaregion::install(crate::dmaregion::Hooks {
                 arena_lo: || unsafe { wiiflash_m57_a2lo() },
@@ -3570,9 +4579,11 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
         };
         crate::dmaregion::set_adopt(!m58_off);
         // Mission 92: sd:/wiiflash/m92-overflow-off.txt = M91 (a large block newlib refuses is not retried in the region)
-        crate::dmaregion::set_overflow(std::fs::metadata("sd:/wiiflash/m92-overflow-off.txt").is_err());
+        crate::dmaregion::set_overflow(!crate::devcfg::marker("m92-overflow-off.txt"));
     }
     std::alloc::set_alloc_error_hook(oom_hook);
+    crate::m142::read_switches(); // Mission 142: switches first (A2 prewarm off switch)
+    crate::m142::prewarm(); // Mission 142 (A2): every lazily made lock made now, before any game
     crate::m45::set_probe(fail_probe); // Mission 45: measure malloc at the moment an allocation fails
     crate::m45::set_thread_fn(thread_self); // Mission 46: name the failing thread on the out-of-memory screen
     std::panic::set_hook(Box::new(|info| {
@@ -3662,28 +4673,41 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
     // marks 68-75 KiB) with the native stack guard (ruffle_core::wiiflash_profile::m99_stack_low: AVM1/AVM2 calls stop
     // as at Flash's recursion limits when less than M99_STACK_RESERVE is left). sd:/wiiflash/m99-stack-off.txt or
     // m99-off.txt = 4 MiB without the guard (M98). Read here, before the thread exists.
-    let m99_stack = M99_ON.load(Relaxed) && std::fs::metadata("sd:/wiiflash/m99-stack-off.txt").is_err();
+    let m99_stack = M99_ON.load(Relaxed) && !crate::devcfg::marker("m99-stack-off.txt");
     M99_STACK_ON.store(m99_stack, Relaxed);
     // Mission 100: the Rust budget charges the thread stacks really reserved (src/m100.rs), for either stack size.
     crate::m100::apply(heap_budget as usize, if m99_stack { M99_STACK } else { 4 << 20 });
+    crate::m1161::rmark(1); // Mission 144 (B2)
     start_watchdog(); // Mission #11 freeze diagnostics (armed only inside the play loop)
-    let h = std::thread::Builder::new().name("ruffle".into()).stack_size(if m99_stack { M99_STACK } else { 4 << 20 }).spawn(|| {
+    let h = std::thread::Builder::new().name("ruffle".into()).stack_size(if m99_stack { M99_STACK } else { 4 << 20 }).spawn(|| { crate::m142::prewarm_thread();
+        crate::m137::gx_thread_here(); // Mission 137 (D1): this thread writes every GX command: it is the GX thread
         if M99_STACK_ON.load(Relaxed) {
             ruffle_core::wiiflash_profile::m99_stack_guard_install(M99_STACK, M99_STACK_RESERVE);
         }
         crate::m45::register_thread(0);
         stage(1);
+        crate::m1161::rmark(2); // Mission 144 (B2)
         // Mission 96: one-time library allocations now (before any game), on the thread that runs the games.
         crate::m96::warm_up();
+        crate::m1161::rmark(3);
         let (mut games, mut notes) = scan();
+        crate::m1161::rmark(4);
         music_startup();
+        crate::m1161::rmark(5);
         let mut sel = 0usize;
         let mut message = None;
+        let mut m141_go: Option<usize> = None;
+        let mut m155_resumed = false; // Mission 155 (I1)
         // Mission 116: after a clean restart, the game list shows the game that was selected, with the old message.
         if let Some(h) = crate::m116::STARTUP.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let same_folder = |g: &Game, n: &str| g.folder.is_some() && n.split_once('/').is_some_and(|(f, _)| g.name.split_once('/').is_some_and(|(gf, _)| gf == f));
             if let Some(i) = h.sel.as_ref().and_then(|n| games.iter().position(|g| &g.name == n).or_else(|| games.iter().position(|g| same_folder(g, n)))) {
                 sel = i;
+                if h.go {
+                    m141_go = Some(i); // Mission 141 (A4): launched at once (automatic restart before this launch)
+                    m155_resumed = h.rg;
+                    crate::m1161::rmark(8); // Mission 144 (B2)
+                }
             }
             let now = unsafe { wiiflash_m105_timebase() };
             let ms = now.wrapping_sub(h.t0) / 60_750;
@@ -3694,12 +4718,23 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
                 None => format!("Clean restart{took}"),
             });
         }
+        // Mission 144 (K): a previous session that did not end normally (its last checkpoint is kept)
+        if let Some(m) = crate::m144k::startup_check() {
+            say!("[M144] {m}");
+            message = Some(match message.take() { Some(x) => format!("{x} | {m}"), None => m });
+        }
         let baseline = heap_current();
         M96_IDLE_RUST.store(baseline, Relaxed);
+        m124_rec(crate::m124::pt::LIST); // Mission 124 (C2): this process's game list (after a restart: the fresh layout)
+        crate::m141::ret::FRESH_KIB.store(unsafe { wiiflash_host_largest_block() } / 1024, Relaxed); // Mission 141 (A4)
         loop {
+            let choice = if let Some(i) = m141_go.take() {
+                Choice::Play(i, true) // Mission 141 (A4): the game the old process was launching
+            } else {
             // Mission 88: SWFii's menu is on screen (no game): menu music may play.
+            crate::m1161::rmark(6); // Mission 144 (B2)
             crate::music::enter_menu();
-            let choice = if CLASSIC_LIST.load(Relaxed) {
+            if CLASSIC_LIST.load(Relaxed) {
                 selector(&mut games, &mut notes, &mut sel, &mut message)
             } else {
                 match gx_browser(&mut games, &mut notes, &mut sel, &mut message) {
@@ -3709,11 +4744,13 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
                         continue;
                     }
                 }
+            }
             };
             match choice {
                 Choice::Switch => continue,
                 Choice::Exit => {
                     crate::music::leave_menu(std::time::Duration::from_millis(300));
+                    crate::m122::diag_exit("game list"); // Mission 122 (L1, opt-in)
                     return 0u32;
                 }
                 Choice::Play(i, _) => {
@@ -3732,19 +4769,93 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
                             }
                         }
                     }
+                    // Mission 141 (A4): Auto return: a launch after a direct return checks the memory first; when it
+                    // is degraded, SWFii restarts and the new process launches this game at once.
+                    // Mission 155 (I1): also before Restart Game and a changed start file, which loaded again without any check.
+                    macro_rules! memory_check {
+                        () => {
+                    if crate::m141::ret::AUTO.load(Relaxed) && crate::m141::ret::GAMES_HERE.load(Relaxed) > 0 {
+                        let g0 = chosen.as_ref().unwrap_or(&games[i]);
+                        crate::m98::trim(2);
+                        let now = (unsafe { wiiflash_host_largest_block() } / 1024) as u64;
+                        let need = crate::m141::ret::swf_declared(&g0.path).map(|d| (d + MIN_ENGINE_BYTES as u64) / 1024).unwrap_or(0);
+                        let fresh = crate::m141::ret::FRESH_KIB.load(Relaxed) as u64;
+                        crate::m141::ret::STATS[0].fetch_add(1, Relaxed);
+                        let decided = crate::m141::ret::decide(fresh, now, need, crate::m141::ret::GAMES_HERE.load(Relaxed));
+                        // Mission 144 (B, development builds only): force the automatic restart to test the direct-launch path
+                        let decided = decided.or_else(|| (crate::m1161::TEST_HOOK && crate::devcfg::marker("m144-test-autorestart.txt"))
+                            .then(|| "test: m144-test-autorestart.txt".to_string()));
+                        // Mission 142 (G): no automatic restart in a session that started after a restart that froze
+                        let decided = decided.filter(|why| !crate::m142::veto_restart(&g0.name, why, &mut |l| say!("{l}")));
+                        match decided {
+                            None => {
+                                crate::m141::ret::STATS[1].fetch_add(1, Relaxed);
+                                *crate::m141::ret::LAST.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    format!("direct: largest {now} KiB, fresh {fresh} KiB, need {need} KiB");
+                            }
+                            Some(why) => {
+                                say!("[M141] restart before {}: {why}", g0.name);
+                                *crate::m141::ret::LAST.lock().unwrap_or_else(|e| e.into_inner()) = format!("restart: {why}");
+                                if let Some(h) = BRIDGE_THREAD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                                    let _ = h.join(); // G5: a running diagnostics transfer is finished first
+                                }
+                                crate::m1162::hold();
+                                m124_rec(crate::m124::pt::PLAN);
+                                crate::m141::ret::GO.store(true, Relaxed);
+                                let note = Some(format!("Memory restart before {}", g0.name));
+                                if crate::m155::RESUME.load(Relaxed) {
+                                    // Mission 155 (I1): Restart Game keeps the controls in effect across the restart
+                                    let p = RESTART_PROFILE.lock().unwrap_or_else(|e| e.into_inner());
+                                    let ok = p.as_ref().is_some_and(|(id, p)| gamepad::save_profile(&crate::m155::resume_file(id), p).is_ok());
+                                    crate::m155::RESUME.store(ok, Relaxed);
+                                }
+                                match m116_prepare(&games, i, &note) {
+                                    Ok(n) => {
+                                        crate::m141::ret::STATS[2].fetch_add(1, Relaxed);
+                                        crate::m1161::log_line(&format!("[M141] automatic restart before {}: {why} | plan {n} | {}", g0.name, crate::m141::census::line()));
+                                        return 0u32;
+                                    }
+                                    Err(e) => {
+                                        crate::m141::ret::GO.store(false, Relaxed);
+                                        crate::m116::cancel();
+                                        crate::m1162::reveal();
+                                        crate::m141::ret::STATS[3].fetch_add(1, Relaxed);
+                                        crate::m1161::log_line(&format!("[M141] automatic restart not possible ({e}); launching directly"));
+                                        say!("[M141] restart not possible ({e}); launching directly");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                        };
+                    }
+                    memory_check!();
                     // Mission 79: a launch from the game list always shows the controller list (A, + and Settings
                     // alike). Mission 59: Restart Game runs play() again for the same game after its full unload;
                     // it keeps the controller just chosen (play(g, false)).
-                    let mut outcome = play(chosen.as_ref().unwrap_or(&games[i]), true);
+                    // Mission 155 (I1): not asked again when this process was started by Restart Game's memory check
+                    let mut outcome = play(chosen.as_ref().unwrap_or(&games[i]), !std::mem::take(&mut m155_resumed));
                     loop {
                         match outcome {
                             Outcome::Restart(m) => {
                                 say!("[M59] {m}; loading it again");
+                                if crate::m155::RESTART_CHECK.load(Relaxed) {
+                                    crate::m141::ret::GAMES_HERE.fetch_add(1, Relaxed);
+                                    m144_settle();
+                                    crate::m155::RESUME.store(true, Relaxed);
+                                    memory_check!();
+                                    crate::m155::RESUME.store(false, Relaxed);
+                                }
                                 outcome = play(chosen.as_ref().unwrap_or(&games[i]), false);
                             }
                             Outcome::ChangeStart => match choose_start_file(chosen.as_ref().unwrap_or(&games[i])) {
                                 Some(g2) => {
                                     chosen = Some(g2);
+                                    if crate::m155::RESTART_CHECK.load(Relaxed) {
+                                        crate::m141::ret::GAMES_HERE.fetch_add(1, Relaxed);
+                                        m144_settle();
+                                        memory_check!();
+                                    }
                                     outcome = play(chosen.as_ref().unwrap_or(&games[i]), true);
                                 }
                                 None => outcome = Outcome::Selector("Launch cancelled".into()),
@@ -3755,6 +4866,8 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
                             }
                         }
                     }
+                    crate::m141::ret::GAMES_HERE.fetch_add(1, Relaxed); // Mission 141 (A4)
+                    m144_settle(); // Mission 144 (A4): play()'s own session-born blocks are gone now: trim + settled reading
                     // the list shows the new start file (the hand-off keeps the selection after a clean restart)
                     if let Some(g2) = chosen.take() {
                         games[i] = g2;
@@ -3785,13 +4898,23 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
                             let _ = h.join();
                         }
                         crate::m1162::hold(); // Mission 116.2 (S2): black until the new process shows the game list
+                        m124_rec(crate::m124::pt::PLAN); // Mission 124 (C2): just before the restart plan
                         match m116_prepare(&games, sel, &message) {
                             Ok(note) => {
                                 say!("[M116] clean restart prepared: {note}");
+                                crate::m137::exit::step(14, false, "-"); // Mission 137 (F)
+                                crate::m137::exit::step(15, true, "-"); // the last durable line before the hand-off
+                                // Mission 124 (C2): on the card before the restart (SD:/wiiflash/restart-log.txt, bounded)
+                                crate::m1161::log_line(&format!("[M124] restart plan: {note} | {}", crate::m124::session_lines().join(" | ")));
+                                *crate::m124::LAST_PLAN.lock().unwrap_or_else(|e| e.into_inner()) = note;
                                 return 0u32;
                             }
                             Err(e) => {
                                 crate::m116::cancel();
+                                m124_rec(crate::m124::pt::PLAN_FAILED); // Mission 124 (C2)
+                                crate::m124::PLAN_FAILS.fetch_add(1, Relaxed);
+                                *crate::m124::LAST_PLAN.lock().unwrap_or_else(|e| e.into_inner()) = format!("not possible: {e}");
+                                crate::m1161::log_line(&format!("[M124] restart plan not possible: {e} | {}", crate::m124::session_lines().join(" | ")));
                                 say!("[M116] clean restart not possible: {e}");
                                 message = Some(format!("{} | clean restart not possible: {e}", message.take().unwrap_or_default()));
                             }
@@ -3808,10 +4931,13 @@ pub extern "C" fn wiiflash_player_run(heap_budget: u32) -> u32 {
             1
         }
     };
+    crate::m137::gx_thread_here(); // Mission 137 (D1): main issues the GX of the end screen / restart hand-off again
+    crate::m139::handoff_crumb(1); // Mission 139 (D4): durable, only with a restart plan
     if let Some(m) = mixer {
         audio::end_session();
         audio::stop_mixer_thread();
         let _ = m.join();
+        crate::m139::handoff_crumb(2);
         unsafe { wiiflash_host_audio_stop() };
     }
     r

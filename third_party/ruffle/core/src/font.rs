@@ -24,6 +24,7 @@ pub const WIIFLASH_M117_EXTRA_FONT_NAME: &str = "SWFii Extra Font";
 /// Off switch: sd:/wiiflash/m117-font-off.txt / m117-off.txt (Wii), WIIFLASH_M117_FONT_OFF=1 (PC harness).
 pub static WIIFLASH_M117_EXTRA_FONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub use glyph::Glyph;
+pub(crate) use glyph::{LazyGlyphs, LAZY_FONT_MIN_GLYPHS};
 pub use text_render_settings::TextRenderSettings;
 
 use crate::font::glyph::GlyphRef;
@@ -359,8 +360,26 @@ impl<'gc> Font<'gc> {
         encoding: &'static swf::Encoding,
         font_type: FontType,
     ) -> Font<'gc> {
+        Self::from_swf_tag_m132(gc_context, renderer, tag, encoding, font_type, None)
+    }
+
+    /// WiiFlash Mission 132 (C1): `lazy` = the outlines of `tag` (read by `read_define_font_2_lazy`) stay in the SWF.
+    pub(crate) fn from_swf_tag_m132(
+        gc_context: &Mutation<'gc>,
+        renderer: &mut dyn RenderBackend,
+        tag: swf::Font,
+        encoding: &'static swf::Encoding,
+        font_type: FontType,
+        lazy: Option<std::rc::Rc<LazyGlyphs>>,
+    ) -> Font<'gc> {
         let _tag = crate::memtag::scope(crate::memtag::FONT);
         let mut code_point_to_glyph = fnv::FnvHashMap::default();
+        // WiiFlash Mission 149 (F): the code point map reserved once for every glyph (before: grown by doubling during
+        // the preload, old + new table at once, up to 1,088 KiB on PC for JFC's CJK-size fonts, x6). Refused = grown as
+        // before (the font is never dropped).
+        if crate::library::WIIFLASH_M149_LIBRARY.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = code_point_to_glyph.try_reserve(tag.glyphs.len());
+        }
 
         let descriptor = FontDescriptor::from_swf_tag(&tag, encoding);
         let (ascent, descent, leading) = if let Some(layout) = &tag.layout {
@@ -380,7 +399,10 @@ impl<'gc> Font<'gc> {
                 let character = char::from_u32(code as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
                 code_point_to_glyph.insert(code, index);
 
-                let glyph = Glyph::from_swf(character, swf_glyph);
+                let glyph = match &lazy {
+                    Some(src) => Glyph::from_lazy(character, swf_glyph.advance, src.clone(), index as u32),
+                    None => Glyph::from_swf(character, swf_glyph),
+                };
 
                 // Eager-load ASCII characters.
                 if code < 128 {

@@ -1,0 +1,366 @@
+# Hot functions (tools/hot_order_m155.py): share of samples in parts per million, name. Placement only.
+135768	<ruffle_core::avm2::activation::Activation>::run_actions_at
+27521	<ruffle_core::avm1::activation::Activation>::wiiflash_m143_run
+27184	<ruffle_core::avm1::function::FunctionObject>::exec
+26540	<ruffle_core::avm1::activation::Activation>::run_actions_ref
+26449	wiiflash_gx::s3d::exec_fast
+23508	<wiiflash_gx::soft::SoftDevice>::m154_rows
+22110	wiiflash_memory_player::wii::play
+22070	ruffle_core::avm2::function::exec
+18113	<lyon_tessellation::fill::FillTessellator>::process_events
+16907	<ruffle_core::avm1::function::Avm1Function>::exec
+16573	<wiiflash_gx::soft::SoftDevice>::m152_tris::<<wiiflash_gx::soft::SoftDevice as wiiflash_gx::device::GxDevice>::draw::{closure#1}>
+15937	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice> as ruffle_render::backend::RenderBackend>::submit_frame
+15082	<ruffle_core::avm1::object::script_object::Object>::call_method
+14854	<ruffle_core::avm2::value::Value>::call_method_with_args
+14744	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice> as ruffle_render::commands::CommandHandler>::render_shape
+12878	<wiiflash_gx::s3d::S3dContext>::draw
+12475	<ruffle_core::avm1::activation::Activation>::action_call_method
+11613	std::sys::backtrace::__rust_begin_short_backtrace::<wiiflash_memory_player::wii::wiiflash_player_run::{closure#25}, u32>
+11005	<ruffle_core::player::Player>::run_frame
+10350	<lyon_tessellation::event_queue::EventQueue>::merge_sort
+10060	ruffle_core::avm2::m155_lean::run
+9881	<ruffle_core::avm1::runtime::Avm1>::run_stack_frame_for_method
+9668	<ruffle_render::commands::CommandList>::execute_ref::<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>
+8663	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::m94_bitmap_resident_inner
+8619	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::m94_bitmap_resident
+8292	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::m94_bitmap_resident_once
+8270	wiiflash_memory_player::wii::wiiflash_player_run::{closure#25}
+7550	<ruffle_render::utils::M133JpegRows as ruffle_render::bitmap::WiiflashRows>::wiiflash_next_rows_tiled
+7380	<ruffle_core::display_object::movie_clip::MovieClip as ruffle_core::display_object::interactive::TInteractiveObject>::mouse_pick_avm1
+7291	memcpy
+6683	<wiiflash_gx::m142tile::Cold>::encode
+6529	<ruffle_core::avm1::scope::Scope>::resolve
+6459	<jpeg_decoder::upsampler::Upsampler>::wiiflash_window_row
+6143	<wiiflash_gx::soft::SoftDevice>::m154_tex_rows
+5710	<std::sys::thread::unix::Thread>::new::thread_start
+5536	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice> as ruffle_render::commands::CommandHandler>::render_bitmap
+5458	<ruffle_core::player::Player>::render
+5357	<ruffle_core::player::Player>::run_actions
+5128	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::m95_tex_from_rows
+5114	<ruffle_core::avm1::activation::Activation>::resolve
+5109	draw_indexed_arrays.part.0
+4995	<ruffle_core::player::Player>::tick
+4919	<wiiflash_gx::ogc::OgcDevice as wiiflash_gx::device::GxDevice>::draw
+4832	<std::thread::lifecycle::spawn_unchecked<wiiflash_memory_player::wii::wiiflash_player_run::{closure#25}, u32>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+4672	ruffle_core::display_object::render_base
+4199	<ruffle_core::avm2::vector::Store>::get
+4108	<ruffle_core::avm2::stack::Stack>::get_frame_init
+4080	jpeg_decoder::decoder::color_convert_line_ycbcr
+4053	<wiiflash_gx::soft::m152::m154::Tex>::load
+3840	<ruffle_render::utils::M142Src>::next_row
+3558	<ruffle_core::display_object::DisplayObject as ruffle_core::display_object::TDisplayObject>::render_with_options
+3459	<ruffle_render::tessellator::M147Events<ruffle_render::shape_utils::PathCommandsIter> as core::iter::traits::iterator::Iterator>::next
+3459	<wiiflash_gx::soft::m152::Texels>::load
+3450	wiiflash_m57_irq_restore
+3437	<lyon_tessellation::monotone::AdvancedMonotoneTessellator>::vertex
+3387	<wiiflash_gx::s3d::S3dContext>::gx_build::{closure#4}
+3357	<ruffle_core::avm1::object::script_object::Object>::wiiflash_m112_get_depth
+3338	<ruffle_core::display_object::DisplayObject as ruffle_core::display_object::TDisplayObject>::render_self
+3315	<bitstream_io::BigEndian>::read_bits_checked::<4294967295, &mut &[u8], u32>
+3265	<ruffle_core::avm2::value::Value>::coerce_to_type
+3260	<ruffle_core::avm2::activation::Activation>::op_get_property_fast
+3254	<ruffle_core::avm1::activation::Activation>::get_variable
+3216	<lyon_tessellation::fill::FillTessellator>::tessellate_impl
+3170	<swf::read::Reader>::read_shape_record
+3035	<ruffle_core::display_object::container::DisplayObjectContainer as ruffle_core::display_object::container::TDisplayObjectContainer>::render_children
+2946	<ruffle_core::loader::MovieLoader>::movie_loader::{closure#0}
+2825	wf_stk_entry
+2794	<ruffle_core::avm1::activation::Activation>::action_call_function
+2684	<futures_util::stream::futures_unordered::FuturesUnordered<futures_task::future_obj::LocalFutureObj<()>> as futures_core::stream::Stream>::poll_next
+2640	<futures_executor::local_pool::LocalPool>::run_until_stalled
+2630	<ruffle_core::avm2::activation::Activation>::op_set_slot_no_coerce
+2576	wgx_draw_direct
+2540	<ruffle_render::shape_utils::ActivePath>::flush_fill
+2466	swf::wiiflash_spill::child_loaded
+2444	<wiiflash_memory_player::profile_id::Sha256>::update
+2401	<wiiflash_gx::s3d::S3dContext>::gx_build
+2400	<ruffle_render::utils::M133JpegRows as ruffle_render::bitmap::WiiflashRows>::next_rows
+2342	<ruffle_render::tessellator::M142Builder as lyon_tessellation::geometry_builder::GeometryBuilder>::add_triangle
+2335	jpeg_decoder::idct::dequantize_and_idct_block
+2268	memset
+2243	<ruffle_core::avm2::object::Object as ruffle_core::avm2::object::TObject>::get_index_property
+2226	<jpeg_decoder::upsampler::UpsamplerH2V2 as jpeg_decoder::upsampler::Upsample>::upsample_row
+2204	<wiiflash_memory_player::profile_id::Sha256>::block
+2187	roundf
+2164	<ruffle_core::avm2::activation::Activation>::op_add
+2112	wiiflash_gx::filters::m93_glow_step
+2102	<ruffle_core::avm2::value::Value>::abstract_eq
+2046	<ruffle_core::avm1::object::script_object::Object>::call::<ruffle_common::avm_string::avm_string::AvmString>
+2022	<ruffle_core::avm1::object::script_object::Object>::wiiflash_m112_miss
+2012	<ruffle_core::avm1::globals::movie_clip::PROTO_DECLS::{closure#0}::{K#0}::{closure#26} as core::ops::function::FnOnce<(&mut ruffle_core::avm1::activation::Activation, ruffle_core::avm1::object::script_object::Object, &[ruffle_core::avm1::value::Value])>>::call_once
+1998	<gc_arena::context::Context>::do_collection::<ruffle_core::player::GcRoot>
+1986	miniz_oxide::inflate::core::decompress_fast
+1969	memmove
+1928	<lyon_tessellation::monotone::BasicMonotoneTessellator>::monotone_vertex
+1928	<lyon_tessellation::fill::FillTessellator>::wiiflash_event_room
+1922	<ruffle_core::avm2::activation::Activation>::op_has_next_2
+1921	<ruffle_render::matrix::Matrix as core::ops::arith::Mul>::mul
+1895	<ruffle_render::commands::CommandList>::execute::<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>
+1885	ruffle_core::player::run_mouse_pick::{closure#0}::{closure#0}
+1881	<ruffle_core::player::Player>::update_mouse_state
+1844	ruffle_core::player::run_mouse_pick
+1842	<ruffle_core::avm2::activation::Activation>::op_next_value
+1833	<ruffle_core::loader::MovieLoader>::movie_loader_data
+1833	<ruffle_core::backend::navigator::NullSpawner>::spawn_local::{closure#0}
+1831	<ruffle_core::wiiflash_profile::Scope>::finish
+1826	<ruffle_core::avm2::object::Object as ruffle_core::avm2::object::TObject>::get_enumerant_value
+1815	ruffle_core::frame_lifecycle::run_inner_goto_frame
+1812	__syscall_tls_get
+1811	<ruffle_core::avm1::property_map::PropertyMap<ruffle_core::avm1::property::Property>>::wiiflash_m68_lookup
+1810	<ruffle_core::avm1::object::script_object::Object>::proto
+1789	<ruffle_core::avm1::object::script_object::Object>::has_property
+1765	<lyon_tessellation::event_queue::EventQueue>::wiiflash_push_pair
+1757	<ruffle_core::avm1::object::script_object::Object>::set_internal
+1747	<ruffle_core::avm2::object::script_object::ScriptObjectWrapper>::get_next_enumerant
+1727	<ruffle_core::avm2::activation::Activation>::op_call_method
+1718	miniz_oxide::inflate::core::decompress
+1701	<bitstream_io::BigEndian as bitstream_io::private::Endianness>::read_signed_counted::<4294967295, bitstream_io::read::BitReader<&mut &[u8], bitstream_io::BigEndian>, i32>
+1683	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::dev_draw_cached_dl
+1683	<ruffle_core::avm1::object::script_object::Object>::get_data
+1682	<ruffle_core::avm2::value::Value>::is_of_type
+1663	wiiflash_gx::filters::m93_filters_tiled
+1650	<ruffle_core::avm2::object::Object as ruffle_core::avm2::object::TObject>::is_of_type
+1639	wiiflash_gx::soft::wrap_coord
+1638	wiiflash_gx::s3d::gx_vertex::{closure#0}
+1561	set_state
+1506	wiiflash_gx::device::quantize_color_transform
+1463	ruffle_core::display_object::movie_clip::m42_hit_test_shape
+1459	wiiflash_gx::backend::m54_signature
+1458	<lyon_tessellation::event_queue::EventQueueBuilder>::line_segment
+1440	alloc::io::read::default_read_to_end::<core::io::util::Take<alloc::boxed::Box<dyn alloc::io::read::Read>>>
+1440	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::m97_tex_downscaled_from_rows
+1420	<ruffle_core::avm2::activation::Activation>::op_multiply
+1418	<swf::read::M144SwfInflate<&[u8]> as alloc::io::read::Read>::read
+1375	miniz_oxide::inflate::stream::inflate
+1346	<ruffle_core::display_object::movie_clip::MovieClip as ruffle_core::display_object::TDisplayObject>::hit_test_shape
+1341	<ruffle_core::avm1::activation::Activation>::action_set_variable
+1313	KThreadExit
+1311	ruffle_wstr::ops::str_eq
+1305	<ruffle_render::tessellator::ShapeTessellator>::tessellate_shape_with_scale
+1302	ruffle_core::avm2::globals::flash::display::display_object::get_x
+1296	lyon_tessellation::monotone::flush_side
+1294	<gc_arena::context::Context as gc_arena::collect::Trace>::trace_gc
+1289	<ruffle_core::display_object::movie_clip::MovieClip>::is_button_mode
+1252	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::dev_draw_cached
+1225	<wiiflash_gx::soft::SoftDevice>::m152_tile_rows
+1221	ruffle_core::avm2::globals::flash::display3D::vertex_buffer_3d::upload_from_vector
+1189	<ruffle_render::shape_utils::PathCommandsIter as core::iter::traits::iterator::Iterator>::next
+1183	<ruffle_core::avm1::scope::Scope>::set
+1180	wgx_s3d_draw
+1176	<ruffle_core::display_object::DisplayObject as ruffle_core::display_object::TDisplayObject>::x
+1171	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::m54_build_draws
+1137	<ruffle_render::matrix::Matrix as core::ops::arith::Mul<swf::types::rectangle::Rectangle<swf::types::twips::Twips>>>::mul
+1135	<ruffle_render::tessellator::M142Builder>::push_vertex
+1131	<ruffle_core::avm1::object::script_object::Object>::has_own_property
+1127	<hashbrown::map::HashMap<ruffle_common::avm_string::avm_string::AvmString, smallvec::SmallVec<[(ruffle_core::avm2::namespace::Namespace, ruffle_core::avm2::property::Property); 1]>, core::hash::BuildHasherDefault<fnv::FnvHasher>>>::get::<ruffle_common::avm_string::avm_string::AvmString>
+1098	<ruffle_core::avm1::activation::Activation>::set_variable
+1077	<ruffle_core::avm1::activation::Activation>::wiiflash_m143_bytes_from
+1064	<ruffle_core::avm2::object::Object as ruffle_core::avm2::object::TObject>::get_next_enumerant
+1039	<ruffle_core::avm2::activation::Activation>::op_subtract
+1031	ruffle_core::wiiflash_profile::scope_slow
+1029	wgx_draw_indexed_dl
+1026	jpeg_decoder::decoder::decode_block::<ruffle_render::utils::M142Reader>
+985	<ruffle_core::display_object::graphic::Graphic as ruffle_core::display_object::TDisplayObject>::hit_test_shape
+981	__syscall_clock_gettime
+973	<ruffle_render::shape_utils::Points>::push
+955	<ruffle_render::shape_utils::DistilledShape>::wiiflash_try_from_source
+949	wiiflash_memory_player::dmaregion::alloc
+938	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::m103_tex_crop_from_rows
+937	<ruffle_render::tessellator::M142Builder as lyon_tessellation::geometry_builder::FillGeometryBuilder>::add_fill_vertex
+924	<ruffle_core::display_object::DisplayObject as ruffle_core::display_object::TDisplayObject>::global_to_local_matrix
+883	__GX_SetDirtyState
+871	<ruffle_core::avm2::activation::Activation>::coerce_and_setup_arguments
+871	ruffle_render::shape_utils::shape_hit_test
+861	<ruffle_render::transform::TransformStack>::push
+852	<indexmap::map::IndexMap<ruffle_core::avm1::property_map::PropertyName, ruffle_core::avm1::property::Property, core::hash::BuildHasherDefault<ruffle_core::avm1::property_map::WiiflashFnv32>>>::get_index_of::<ruffle_core::avm1::property_map::CaseSensitive<&ruffle_wstr::common::WStr>>
+844	<ruffle_core::display_object::DisplayObject as ruffle_core::display_object::TDisplayObject>::local_to_global_matrix
+842	<ruffle_core::orphan_manager::OrphanManager>::cleanup_dead_orphans
+828	wiiflash_memory_player::dmaregion::dealloc
+827	wiiflash_gx::backend::m144_vb_census
+821	__malloc_update_mallinfo
+798	<ruffle_core::avm2::value::Value>::abstract_lt
+793	<lyon_tessellation::scratch::List<lyon_tessellation::VertexId>>::try_push
+782	__wrap_sqrtf
+777	compiler_builtins::int::specialized_div_rem::u64_div_rem
+776	<std::time::Instant>::now
+767	<ruffle_core::display_object::graphic::Graphic as ruffle_core::display_object::TDisplayObject>::render_self
+764	simd_adler32::imp::scalar::update
+763	ruffle_core::avm2::globals::vector::get_length
+760	wiiflash_gx::device::indexed_bounds
+757	<lyon_tessellation::scratch::List<lyon_tessellation::monotone::MonotoneVertex>>::try_push
+757	<wiiflash_gx::m142tile::Cold>::encode::{closure#1}
+742	wiiflash_gx::texels::m97_box_row
+706	<ruffle_core::avm2::object::vector_object::VectorObject as ruffle_core::avm2::object::TObject>::get_index_property
+693	<ruffle_core::avm2::activation::Activation>::op_coerce
+685	<wiiflash_gx::m142tile::Cold>::decode_into
+682	<ruffle_core::display_object::DisplayObject as ruffle_core::display_object::TDisplayObject>::bounds_with_transform
+682	<wiiflash_gx::s3d::S3dContext as ruffle_render::backend::Context3D>::process_command
+671	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::m60_gx_render
+667	<lyon_tessellation::monotone::BasicMonotoneTessellator>::push_triangle_ids
+663	<ruffle_core::display_object::movie_clip::MovieClip>::run_frame_internal
+661	<ruffle_core::display_object::DisplayObject as ruffle_core::display_object::TDisplayObject>::world_bounds
+660	<wiiflash_gx::ogc::OgcDevice as wiiflash_gx::device::GxDevice>::draw_dl
+655	wiiflash_gx::backend::m134b::alpha_bbox
+641	<core::hash::BuildHasherDefault<fnv::FnvHasher> as core::hash::BuildHasher>::hash_one::<&ruffle_core::avm2::dynamic_map::DynamicKey>
+630	<ruffle_render::shape_utils::ShapeConverter>::feed
+619	ruffle_core::avm1::object::stage_object::get_property
+611	<ruffle_core::character::BitmapCharacter>::m137_finish::{closure#2}
+604	<gc_arena::context::Context>::sweep_one
+598	<ruffle_core::display_object::movie_clip::MovieClip>::run_goto
+594	<ruffle_render::shape_utils::WiiflashShapeSource>::new
+576	<lyon_tessellation::fill::Spans>::wiiflash_room
+573	<ruffle_core::display_object::container::DisplayObjectContainer as ruffle_core::display_object::container::TDisplayObjectContainer>::child_by_name
+567	ruffle_render::utils::m144_inflated_len
+566	wiiflash_gx::filters::m61_blur_passes::<1>
+560	<ruffle_core::display_object::DisplayObject as ruffle_core::display_object::TDisplayObject>::run_frame_scripts
+559	<ruffle_core::avm2::object::vector_object::VectorObject>::set_element
+542	WPAD_ReadPending
+540	<ruffle_core::display_object::DisplayObject as ruffle_core::display_object::TDisplayObject>::hit_test_shape
+540	<ruffle_core::avm1::property_map::VacantEntry<ruffle_core::avm1::property::Property>>::insert
+532	<smallvec::SmallVec<[ruffle_core::avm1::value::Value; 8]> as core::iter::traits::collect::FromIterator<ruffle_core::avm1::value::Value>>::from_iter::<core::iter::adapters::map::Map<core::ops::range::Range<usize>, <ruffle_core::avm1::activation::Activation>::pop_call_args::{closure#0}>>
+525	wiiflash_gx::device::screen_y_range
+524	<ruffle_core::avm1::activation::Activation>::wiiflash_m109_push_get
+524	miniz_oxide::inflate::core::transfer
+524	ruffle_render::utils::m144_alpha_row
+522	ruffle_render::shape_utils::run_room
+519	<ruffle_core::avm2::activation::Activation>::op_coerce_i
+519	wiiflash_gx::texfmt::encode
+509	<ruffle_core::avm2::object::script_object::ScriptObjectData as gc_arena::collect::Collect>::trace::<gc_arena::context::Context>
+508	<ruffle_core::display_object::container::DisplayObjectContainer as ruffle_core::display_object::container::TDisplayObjectContainer>::insert_at_index
+504	<lyon_tessellation::event_queue::EventQueueBuilder>::quadratic_bezier_segment::{closure#0}
+504	<lyon_tessellation::event_queue::EventQueue>::wiiflash_sweep_room
+502	<ruffle_common::tag_utils::SwfMovieData>::from_data
+501	<ruffle_core::avm1::property_map::PropertyMap<ruffle_core::avm1::property::Property>>::wiiflash_get_name
+499	<ruffle_core::avm1::value::Value>::coerce_to_f64
+495	__rustc::__rust_dealloc
+495	<ruffle_core::display_object::container::DisplayObjectContainer as ruffle_core::display_object::container::TDisplayObjectContainer>::raw_container
+481	__wrap___syscall_clock_gettime
+474	<futures_executor::local_pool::LocalPool>::poll_pool
+464	<ruffle_core::avm2::dynamic_map::DynamicMap<ruffle_core::avm2::dynamic_map::DynamicKey, ruffle_core::avm2::value::Value>>::get
+450	<lyon_geom::quadratic_bezier::FlatteningParameters<f32>>::new
+450	<lyon_tessellation::event_queue::EventQueueBuilder>::quadratic_bezier_segment
+448	ruffle_core::avm2::globals::vector::index_of
+447	<ruffle_core::avm1::object::script_object::Object>::get_local_stored::<ruffle_common::avm_string::avm_string::AvmString>
+447	<ruffle_core::avm1::object_reference::MovieClipReference>::resolve_reference
+440	<wiiflash_memory_player::CountingAlloc as core::alloc::global::GlobalAlloc>::alloc
+432	<lyon_tessellation::event_queue::EventQueue>::push_unsorted
+432	<wiiflash_gx::backend::m152_band::Px>::store
+429	<ruffle_core::avm2::dynamic_map::DynamicMap<ruffle_core::avm2::dynamic_map::DynamicKey, ruffle_core::avm2::value::Value>>::insert
+427	<std::time::Instant>::elapsed
+424	<ruffle_core::avm1::activation::Activation>::action_set_member
+422	<ruffle_core::avm2::activation::Activation>::op_set_property_fast
+421	wiiflash_host_input
+419	<ruffle_core::avm1::object::script_object::Object>::define_value::<ruffle_common::avm_string::avm_string::AvmString>
+417	<ruffle_core::avm2::vector::VectorStorage>::set
+415	<ruffle_render::utils::M144Inflate<ruffle_render::utils::M144ArcBuf> as alloc::io::read::Read>::read
+414	<ruffle_core::avm2::method::Method>::resolve_info
+406	<ruffle_core::avm1::runtime::Avm1>::run_stack_frame_for_action
+402	__rustc::__rust_alloc
+402	<wiiflash_gx::backend::GxShape as core::any::Any>::type_id
+399	<ruffle_core::avm1::property_map::PropertyMap<ruffle_core::avm1::property::Property>>::insert
+397	ruffle_core::avm2::globals::flash::display::display_object::get_parent
+393	wiiflash_memory_player::spill::child
+387	wiiflash_gx::s3d::gx_vertex
+379	<ruffle_core::avm1::activation::Activation>::wiiflash_m70_stack_push_object
+379	valid_params
+371	<ruffle_core::backend::navigator::NullExecutor>::run
+371	wiiflash_memory_player::spill::compact_slot
+371	wiiflash_gx::m143tex::keep
+371	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::m94_reclaim
+365	wiiflash_m57_irq_off
+362	<ruffle_core::display_object::edit_text::EditText as ruffle_core::display_object::TDisplayObject>::render_self
+361	<ruffle_core::avm1::runtime::Avm1>::run_frame
+357	<ruffle_core::avm1::object::script_object::Object>::wiiflash_m112_display
+356	<ruffle_core::avm2::value::Value>::strict_eq
+354	<core::hash::BuildHasherDefault<ruffle_core::avm1::property_map::WiiflashFnv32> as core::hash::BuildHasher>::hash_one::<&ruffle_core::avm1::property_map::CaseSensitive<&ruffle_wstr::common::WStr>>
+351	<ruffle_core::avm2::activation::Activation>::init_from_method
+351	__syscall_malloc_lock
+349	<ruffle_core::avm2::activation::Activation>::op_equals
+342	<alloc::raw_vec::RawVecInner>::try_reserve
+342	<lyon_tessellation::monotone::AdvancedMonotoneTessellator>::flush
+342	<bitstream_io::BigEndian as bitstream_io::private::Endianness>::pop_bit_refill::<&mut &[u8]>
+341	GX_LoadPosMtxImm
+332	<ruffle_core::avm2::property_map::PropertyMap<ruffle_core::avm2::property::Property>>::get_for_multiname
+324	<lyon_tessellation::scratch::Slots<ruffle_render::tessellator::Vertex>>::try_push
+318	<ruffle_core::display_object::DisplayObjectBase>::m155_mark_parents
+314	<ruffle_core::avm1::object_reference::MovieClipReference>::try_from_stage_object
+311	<ruffle_core::avm2::activation::Activation>::op_call_native
+306	<core::iter::adapters::map::Map<core::slice::iter::Iter<ruffle_render::tessellator::Vertex>, <wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::m54_build_draws::{closure#9}> as core::iter::traits::iterator::Iterator>::next
+305	<swf::read::M144SwfInflate<&[u8]> as alloc::io::read::Read>::read_buf
+303	WPAD_ReadEvent
+295	wiiflash_memory_player::m124pool::alloc_slow
+294	<<gc_arena::types::CollectVtable>::vtable_for<ruffle_core::avm2::vtable::VTableData>::{closure#0} as core::ops::function::FnOnce<(*const (), &mut gc_arena::context::Context)>>::call_once
+289	<ruffle_core::display_object::movie_clip::MovieClip>::run_frame_avm1
+288	<wiiflash_gx::m142tile::Cold>::encode::{closure#0}
+286	wiiflash_gx::texels::m144_tile_row
+283	<ruffle_core::avm1::scope::Scope>::wiiflash_m146_first_level
+276	memcmp
+272	<alloc::io::buffered::bufwriter::BufWriter<std::fs::File> as core::io::write::Write>::is_write_vectored
+270	PPCDCacheFlushAsync
+268	wiiflash_memory_player::heapwalk::region
+266	<std::sys::pal::unix::time::Timespec>::sub_timespec
+264	<ruffle_core::avm2::activation::Activation>::op_is_type_late
+256	__rustc::__rust_realloc
+252	__udivdi3
+250	<ruffle_core::avm1::object::script_object::Object>::wiiflash_m146_set_hint
+245	<ruffle_core::avm2::value::Value>::call_property
+245	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::draw_unit_quad
+240	miniz_oxide::inflate::core::init_tree
+240	<jpeg_decoder::huffman::HuffmanDecoder>::decode::<ruffle_render::utils::M142Reader>
+240	wiiflash_gx::m143tex::classify
+240	<wiiflash_gx::backend::GxRenderBackend<wiiflash_gx::ogc::OgcDevice>>::m138_window_rescue
+238	<ruffle_core::avm2::object::dictionary_object::DictionaryObject as ruffle_core::avm2::object::TObject>::get_enumerant_value
+238	<ruffle_core::display_object::m155_walk::Pending as core::iter::traits::iterator::Iterator>::next
+237	<ruffle_core::avm1::activation::Activation>::wiiflash_m145_step::{closure#1}
+234	<ruffle_core::avm2::object::Object as ruffle_core::avm2::object::TObject>::set_index_property
+234	<ruffle_core::display_object::DisplayObject as ruffle_core::display_object::TDisplayObject>::avm1_parent
+233	<core::cell::once::OnceCell<ruffle_render::backend::ShapeHandle>>::try_init::<<core::cell::once::OnceCell<ruffle_render::backend::ShapeHandle>>::get_or_init<<ruffle_core::drawing::Drawing>::register_or_replace_with_id::{closure#0}>::{closure#0}, !>
+228	<ruffle_core::avm1::value::Value>::coerce_to_string
+226	ruffle_wstr::utils::swf_to_lowercase
+225	ruffle_core::wiiflash_m111::invalidate_chain
+221	<<gc_arena::types::CollectVtable>::vtable_for<ruffle_core::avm2::method::MethodData>::{closure#0} as core::ops::function::FnOnce<(*const (), &mut gc_arena::context::Context)>>::call_once
+221	ruffle_core::avm2::optimizer::optimize
+218	<jpeg_decoder::huffman::HuffmanDecoder>::read_bits::<ruffle_render::utils::M142Reader>
+217	<alloc::raw_vec::RawVecInner>::finish_grow
+207	__wrap__free_r
+206	ruffle_core::avm2::globals::flash::display::display_object_container::set_child_index
+206	ruffle_core::avm2::globals::flash::display::display_object_container::get_child_at
+203	ruffle_wstr::ops::str_eq_ignore_case
+200	<ruffle_core::avm1::activation::Activation>::wiiflash_m143_step
+199	<ruffle_core::avm2::activation::Activation>::op_call
+198	<lyon_tessellation::scratch::Slots<(u32, u32)>>::try_push
+198	<wiiflash_gx::backend::m152_band::Px>::load
+197	GX_CallDispList
+196	wiiflash_gx::texels::tile_rgba8_band
+195	<ruffle_core::avm2::activation::Activation>::op_greater_than
+191	fmod
+189	<core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write
+187	GX_Begin
+187	GX_SetTevOrder
+183	<ruffle_core::avm1::activation::Activation>::resolve_target_display_object
+183	<ruffle_core::avm1::globals::movie_clip::PROTO_DECLS::{closure#0}::{K#0}::{closure#45} as core::ops::function::FnOnce<(&mut ruffle_core::avm1::activation::Activation, ruffle_core::avm1::object::script_object::Object, &[ruffle_core::avm1::value::Value])>>::call_once
+180	<lyon_tessellation::fill::Spans>::begin_span
+180	<wiiflash_gx::soft::SoftDevice as wiiflash_gx::device::GxDevice>::draw
+180	find_sensorbar
+179	ruffle_core::avm1::globals::math::method
+176	<wiiflash_gx::ogc::OgcDevice as wiiflash_gx::device::GxDevice>::flush
+175	<ruffle_core::display_object::movie_clip::MovieClip as ruffle_core::display_object::TDisplayObject>::construct_frame
+175	compiler_builtins::math::full_availability::fmod
+175	<wiiflash_memory_player::CountingAlloc as core::alloc::global::GlobalAlloc>::alloc_zeroed
+175	<wiiflash_gx::device::AlignedBuf>::new
+174	<ruffle_core::display_object::movie_clip::MovieClip as ruffle_core::display_object::interactive::TInteractiveObject>::event_dispatch
+172	GX_SetTevAlphaIn
+169	<core::iter::adapters::flatten::FlattenCompat<core::option::IntoIter<ruffle_core::display_object::m155_walk::Pending>, ruffle_core::display_object::m155_walk::Pending> as core::iter::traits::iterator::Iterator>::next
+167	wiiflash_memory_player::m124pool::free_slow
+162	<ruffle_core::avm2::value::Value>::get_property
+162	GX_SetVtxDesc
+161	<std::sys::pal::unix::time::Timespec>::now
+161	<ruffle_core::display_object::edit_text::EditText>::render_layout_box::{closure#0}
+159	<ruffle_core::display_object::graphic::Graphic>::get_or_retessellate_handle
+158	ruffle_core::avm1::object::stage_object::parse_level
+158	ruffle_core::avm2::globals::math::sqrt
+156	<<gc_arena::types::CollectVtable>::vtable_for<gc_arena::lock::RefLock<ruffle_core::avm1::object::script_object::ObjectData>>::{closure#0} as core::ops::function::FnOnce<(*const (), &mut gc_arena::context::Context)>>::call_once
+153	<ruffle_core::player::Player>::wiiflash_finish_gc_cycle
+153	wiiflash_gx::s3d::clip_all
+150	KMutexUnlock

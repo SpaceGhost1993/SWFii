@@ -237,3 +237,55 @@ fn m97_gradient_stops_equal_per_texel_colour_and_bakes() {
         }
     }
 }
+
+/// Mission 137 (A1): a character bitmap larger than MAX_TEX_DIM that fits the 2 MiB CPU-backing budget (the SM63 1.36
+/// FATAL: character 9797, 1100x400 Lossless2) is taken by the rows path without a CPU copy; its texture bytes equal the
+/// whole-image path's (which also keeps the 1.76 MB backing). Mutable (BitmapData) registration keeps the M96 rule.
+/// The switch off restores the 1.36 decline. A deferred handle is allowed for it (A1) and refused with the switch off.
+#[test]
+fn m137_character_rows_without_backing_equal_whole_image_texture() {
+    let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use ruffle_render::utils::WIIFLASH_M137_CHARBACK as CB;
+    let mut rng = Rng(0x1370_0001);
+    let cases = [
+        (2u8, BitmapFormat::ColorMap8 { num_colors: 255 }, 1100u16, 400u16), // SM63 character 9797 size
+        (2, BitmapFormat::Rgb32, 1025, 500),
+        (1, BitmapFormat::Rgb15, 300, 1700),
+        (1, BitmapFormat::ColorMap8 { num_colors: 7 }, 1300, 9),
+    ];
+    for &(v, f, w, h) in &cases {
+        let r = raw(&mut rng, v, f, w as usize, h as usize);
+        let t = tag(v, f, w, h, &r);
+        let mut be = GxRenderBackend::new(SoftDevice::new(1, 1));
+        assert!(be.backing_would_fit(w as u32, h as u32), "{w}x{h}: case must fit the backing budget");
+        CB.store(true, std::sync::atomic::Ordering::Relaxed);
+        // mutable registration: unchanged (declines, the caller keeps the whole image + backing)
+        let mut rows = M95LosslessRows::new(t.version, t.format, t.width, t.height, &t.data[..]).unwrap();
+        assert!(be.wiiflash_register_rows(&mut rows).is_none(), "{w}x{h}: BitmapData rows must still decline");
+        // 1.36 path: whole image (keeps a backing), on its own backend (its backing fills most of the 2 MiB budget)
+        let mut be_old = GxRenderBackend::new(SoftDevice::new(1, 1));
+        let old = be_old.register_bitmap(m92_decode_lossless(&t).unwrap()).unwrap();
+        assert_eq!(be_old.backing_live.load(Rlx), w as usize * h as usize * 4);
+        let live_old = be.backing_live.load(Rlx);
+        // M137 path: immutable rows, no backing (the backing would fit: 1.36 declined here)
+        assert!(be.backing_would_fit(w as u32, h as u32));
+        let c0 = ruffle_render::utils::m137_stats::CHAR_ROWS.load(Rlx);
+        let mut rows = M95LosslessRows::new(t.version, t.format, t.width, t.height, &t.data[..]).unwrap();
+        let new = be.wiiflash_register_rows_immutable(&mut rows).expect("taken").unwrap();
+        assert_eq!(ruffle_render::utils::m137_stats::CHAR_ROWS.load(Rlx).wrapping_sub(c0), 1);
+        let (a, b) = (tex_bytes(&old), tex_bytes(&new));
+        assert_eq!((a.0, a.1), (b.0, b.1), "{w}x{h} size");
+        assert!(a.2 == b.2, "{w}x{h} v{v} {f:?}: texture bytes differ");
+        let gn = as_gx_bitmap(&new).unwrap();
+        assert!(gn.backing.borrow().is_none());
+        assert_eq!((gn.width, gn.height), (w as u32, h as u32));
+        assert_eq!(be.backing_live.load(Rlx), live_old, "no new backing bytes");
+        assert!(be.wiiflash_register_deferred(w as u32, h as u32).is_some(), "{w}x{h}: deferred allowed (A1)");
+        // switch off: 1.36 behaviour
+        CB.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut rows = M95LosslessRows::new(t.version, t.format, t.width, t.height, &t.data[..]).unwrap();
+        assert!(be.wiiflash_register_rows_immutable(&mut rows).is_none(), "{w}x{h}: switch off must decline");
+        assert!(be.wiiflash_register_deferred(w as u32, h as u32).is_none(), "{w}x{h}: switch off: no deferred");
+        CB.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}

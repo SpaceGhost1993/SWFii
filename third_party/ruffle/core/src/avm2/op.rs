@@ -347,6 +347,117 @@ pub enum Op<'gc> {
     TypeOf,
     Timestamp,
     URShift,
+
+    // WiiFlash Mission 125 (E2): fused ops (optimizer/wiiflash_m125_fuse.rs). Each does the work of its sequence and
+    // continues after it; the sequence's other ops stay in place after it (jump targets).
+    M125LocalSlot {
+        local: u32,
+        slot: u32,
+    },
+    M125LocalLocal {
+        a: u32,
+        b: u32,
+    },
+    M125SetLocalGetLocal {
+        set: u32,
+        get: u32,
+    },
+    M125SlotSlot {
+        a: u32,
+        b: u32,
+    },
+    M125IfLocalTrue {
+        local: u32,
+        offset: usize,
+    },
+    M125IfLocalFalse {
+        local: u32,
+        offset: usize,
+    },
+    M125IfPopTrue {
+        offset: usize,
+    },
+    M125IfPopFalse {
+        offset: usize,
+    },
+    // WiiFlash Mission 155 (D3): GetLocal, IfTrue/IfFalse; GetLocal, GetSlot, IfTrue/IfFalse (branch when the value's
+    // truth is `jump_if`).
+    M155IfLocal {
+        jump_if: bool,
+        local: u32,
+        offset: usize,
+    },
+    M155IfSlot {
+        jump_if: bool,
+        local: u16,
+        slot: u16,
+        offset: usize,
+    },
+    // WiiFlash Mission 155 (D8): GetScopeObject, GetSlot (a variable of a function with an activation object).
+    M155ScopeSlot {
+        index: u32,
+        slot: u32,
+    },
+    // WiiFlash Mission 155 (D10). Dup, IfTrue/IfFalse(, Pop): `||` and `&&`. The branch is taken when the top value's
+    // truth is `jump_if`; `pop_next` / `pop_taken`: the value is dropped when it is not taken / when it is.
+    M155DupIf {
+        jump_if: bool,
+        pop_next: bool,
+        pop_taken: bool,
+        offset: usize,
+    },
+    // WiiFlash Mission 155.1 (E3). GetLocal, CallMethod without arguments whose value is used (`object.getter`).
+    M1551LocalGetter {
+        local: u16,
+        index: u32,
+    },
+    // GetPropertyFast, Coerce: an element of a Vector.<T> read as T. The class is in the Coerce behind it.
+    M1551VecGet {
+        multiname: Gc<'gc, Multiname<'gc>>,
+    },
+    // Not, Dup, IfTrue/IfFalse, Pop when the value is dropped on both ways: `if (!a || ..)`. `jump_if`: truth before the Not.
+    M1551NotIf {
+        jump_if: bool,
+        offset: usize,
+    },
+    // HasNext2, IfTrue/IfFalse.
+    M155HasNextIf {
+        jump_if: bool,
+        object: u16,
+        index: u16,
+        offset: usize,
+    },
+    // GetLocal, GetLocal, NextValue, Coerce.
+    M155NextValue {
+        object: u16,
+        index: u16,
+        class: Class<'gc>,
+    },
+    // GetLocal, GetLocal, GetSlot.
+    M155LocalLocalSlot {
+        a: u16,
+        b: u16,
+        slot: u32,
+    },
+    // GetScriptGlobals, GetSlot(, IsTypeLate).
+    M155GlobalSlot {
+        is_type: bool,
+        slot: u16,
+        script: Script<'gc>,
+    },
+    // WiiFlash Mission 127 (B4): compare-and-branch fusion (optimizer/wiiflash_m127_fuse.rs).
+    // cmp: 0 Equals, 1 StrictEquals, 2 LessThan, 3 LessEquals, 4 GreaterThan, 5 GreaterEquals; branch taken when the
+    // comparison result is `jump_if` (IfTrue: true, IfFalse: false).
+    M127CmpIf {
+        cmp: u8,
+        jump_if: bool,
+        offset: usize,
+    },
+    // PushNull, Equals, IfTrue/IfFalse.
+    M127NullIf {
+        jump_if: bool,
+        offset: usize,
+    },
 }
 
 impl Op<'_> {

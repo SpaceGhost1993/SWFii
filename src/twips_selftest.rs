@@ -15,7 +15,7 @@ pub struct Result {
     pub ms_total: u32,
 }
 
-static RESULT: Mutex<Option<Result>> = Mutex::new(None);
+pub(crate) static RESULT: Mutex<Option<Result>> = Mutex::new(None);
 
 /// Values: 262,144 bit patterns spread over all 2^32 (stride 16,411, odd, so all exponents and both signs), every
 /// k + 0.5 tie with its two neighbouring floats for |k| < 20,000, and specials / range limits.

@@ -92,6 +92,16 @@ impl Hash for DynamicKey<'_> {
 #[derive(Debug, Clone, Collect)]
 #[collect(no_drop)]
 pub struct DynamicMap<K, V> {
+    /// WiiFlash Mission 120 (A5): the table and its enumeration state, allocated at the first insert (never freed
+    /// again). Until then the map behaves exactly like an empty table with both indices 0. Saves ~20 bytes in every
+    /// AS3 object that never gets a dynamic property (sealed class instances). Switch m120-objslim-off.txt = allocated
+    /// at construction.
+    inner: Option<Box<DynamicMapInner<K, V>>>,
+}
+
+#[derive(Debug, Clone, Collect)]
+#[collect(no_drop)]
+struct DynamicMapInner<K, V> {
     table: HashTable<(K, DynamicProperty<V>)>,
     #[collect(require_static)]
     hasher: FnvBuildHasher,
@@ -103,18 +113,21 @@ pub struct DynamicMap<K, V> {
     real_index: Cell<usize>,
 }
 
+impl<K, V> DynamicMap<K, V> {
+    /// WiiFlash Mission 130 (C1b): the empty map (no table), usable in a static.
+    pub const fn m130_empty() -> Self {
+        Self { inner: None }
+    }
+}
+
 impl<K: Eq + Hash, V> Default for DynamicMap<K, V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K: Eq + Hash, V> DynamicMap<K, V> {
-    fn hash_key(&self, key: &K) -> u64 {
-        self.hasher.hash_one(key)
-    }
-
-    pub fn new() -> Self {
+impl<K: Eq + Hash, V> DynamicMapInner<K, V> {
+    fn new() -> Self {
         Self {
             table: HashTable::new(),
             hasher: FnvBuildHasher::default(),
@@ -122,33 +135,105 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
             real_index: Cell::new(0),
         }
     }
+}
+
+impl<K: Eq + Hash, V> DynamicMap<K, V> {
+    pub fn new() -> Self {
+        Self {
+            inner: if crate::wiiflash_m120::obj_slim() { None } else { Some(Box::new(DynamicMapInner::new())) },
+        }
+    }
 
     pub fn get(&self, key: &K) -> Option<&DynamicProperty<V>> {
+        self.inner.as_ref()?.get(key)
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.inner.as_ref().is_some_and(|i| i.contains_key(key))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &DynamicProperty<V>)> {
+        self.inner.iter().flat_map(|i| i.table.iter().map(|(k, v)| (k, v)))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.inner.iter().flat_map(|i| i.table.iter().map(|(k, _)| k))
+    }
+
+    /// Mission 130 (census): the table exists (M120 objslim allocates it at the first insert).
+    pub fn m130_allocated(&self) -> bool {
+        self.inner.is_some()
+    }
+    /// Mission 130 (census): table capacity in entries (0 = no table).
+    pub fn m130_capacity(&self) -> usize {
+        self.inner.as_ref().map_or(0, |i| i.table.capacity())
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.as_ref().map_or(0, |i| i.table.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.as_ref().is_none_or(|i| i.table.is_empty())
+    }
+
+    /// WiiFlash Mission 156 (J1): bytes of the table that adding `key` needs now (0 = there is room, or the key exists).
+    pub fn wiiflash_growth(&self, key: &K) -> usize {
+        match &self.inner {
+            Some(i) if i.table.len() == i.table.capacity() && !i.contains_key(key) => {
+                ((i.table.capacity() + 1) * 8 / 7).next_power_of_two() * (std::mem::size_of::<(K, DynamicProperty<V>)>() + 1)
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn insert(&mut self, key: K, new_value: V) {
+        self.inner.get_or_insert_with(|| Box::new(DynamicMapInner::new())).insert(key, new_value)
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<DynamicProperty<V>> {
+        self.inner.as_mut()?.remove(key)
+    }
+
+    /// An empty, never-allocated map: `next` of an empty table returns None (and leaves both indices 0).
+    pub fn next(&self, index: usize) -> Option<usize> {
+        self.inner.as_ref()?.next(index)
+    }
+
+    pub fn pair_at(&self, index: usize) -> Option<&(K, DynamicProperty<V>)> {
+        self.inner.as_ref()?.pair_at(index)
+    }
+
+    pub fn key_at(&self, index: usize) -> Option<&K> {
+        self.pair_at(index).map(|(k, _)| k)
+    }
+
+    pub fn value_at(&self, index: usize) -> Option<&V> {
+        self.pair_at(index).map(|(_, p)| &p.value)
+    }
+
+    pub fn set_enumerable(&mut self, key: &K, enumerable: bool) {
+        if let Some(i) = self.inner.as_mut() {
+            i.set_enumerable(key, enumerable);
+        }
+    }
+}
+
+impl<K: Eq + Hash, V> DynamicMapInner<K, V> {
+    fn hash_key(&self, key: &K) -> u64 {
+        self.hasher.hash_one(key)
+    }
+
+    fn get(&self, key: &K) -> Option<&DynamicProperty<V>> {
         let hash = self.hash_key(key);
 
         self.table.find(hash, |(k, _)| k == key).map(|(_, v)| v)
     }
 
-    pub fn contains_key(&self, key: &K) -> bool {
+    fn contains_key(&self, key: &K) -> bool {
         let hash = self.hash_key(key);
 
         self.table.find(hash, |(k, _)| k == key).is_some()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&K, &DynamicProperty<V>)> {
-        self.table.iter().map(|(k, v)| (k, v))
-    }
-
-    pub fn keys(&self) -> impl Iterator<Item = &K> {
-        self.table.iter().map(|(k, _)| k)
-    }
-
-    pub fn len(&self) -> usize {
-        self.table.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.table.is_empty()
     }
 
     /// Gets the bucket index from the current public index.
@@ -172,7 +257,7 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
         None
     }
 
-    pub fn insert(&mut self, key: K, new_value: V) {
+    fn insert(&mut self, key: K, new_value: V) {
         let hash = self.hash_key(&key);
 
         match self
@@ -196,7 +281,7 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
         }
     }
 
-    pub fn remove(&mut self, key: &K) -> Option<DynamicProperty<V>> {
+    fn remove(&mut self, key: &K) -> Option<DynamicProperty<V>> {
         let hash = self.hash_key(key);
 
         match self.table.find_entry(hash, |(k, _)| k == key) {
@@ -212,7 +297,7 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
     // practice, but this is not a guaranteed API contract and should not be
     // relied on long-term.
     // https://docs.rs/hashbrown/0.16.1/hashbrown/struct.HashTable.html#method.find_bucket_index
-    pub fn next(&self, index: usize) -> Option<usize> {
+    fn next(&self, index: usize) -> Option<usize> {
         // Start iteration from the beginning
         if index == 0 {
             if let Some(real) = self.public_to_real_index(1) {
@@ -260,7 +345,7 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
         None
     }
 
-    pub fn pair_at(&self, index: usize) -> Option<&(K, DynamicProperty<V>)> {
+    fn pair_at(&self, index: usize) -> Option<&(K, DynamicProperty<V>)> {
         let real_index = if self.public_index.get() == 0 || self.public_index.get() != index {
             self.public_to_real_index(index)?
         } else {
@@ -270,15 +355,7 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
         self.table.get_bucket(real_index)
     }
 
-    pub fn key_at(&self, index: usize) -> Option<&K> {
-        self.pair_at(index).map(|(k, _)| k)
-    }
-
-    pub fn value_at(&self, index: usize) -> Option<&V> {
-        self.pair_at(index).map(|(_, p)| &p.value)
-    }
-
-    pub fn set_enumerable(&mut self, key: &K, enumerable: bool) {
+    fn set_enumerable(&mut self, key: &K, enumerable: bool) {
         let hash = self.hash_key(key);
 
         if let Some((_, prop)) = self.table.find_mut(hash, |(k, _)| k == key) {

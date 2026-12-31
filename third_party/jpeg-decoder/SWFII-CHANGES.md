@@ -5,6 +5,6 @@
 
 ## Changed by SWFii
 
-- `src/decoder.rs`, `src/worker/mod.rs`: always the immediate (single-thread) worker. The multithreaded worker started threads that libogc cannot detach, which leaked 2 MiB stacks on the Wii (Mission 47).
-
-All other files are identical to the upstream release.
+Threads, row output, memory use and exact speed changes in `src/`; `CHANGES.txt` here lists them by mission. The complete
+change against the upstream crate is in `jpeg-decoder-wii-source.zip` of the release packages (made by
+`tools/make_release_package.py`).

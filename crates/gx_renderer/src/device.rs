@@ -25,6 +25,121 @@ pub mod prim {
     pub const LINES: u8 = 1;
     pub const LINESTRIP: u8 = 2;
 }
+/// Mission 146 (G): GX display lists for hot cached indexed draws.
+///
+/// `dl_build` writes exactly the FIFO bytes `draw_indexed_arrays` (wiigx.c) emits between its state setup and the end
+/// of the draw: per chunk (same chunking: whole primitives, line strips continued by repeating the last index) the
+/// primitive command byte (GX primitive | vertex format 0), the big-endian u16 vertex count and one 32-bit word per
+/// index (position index in the high half, colour index in the low half: the M111 layout), then GX_NOP (0) padding to a
+/// multiple of 32 bytes (GX_CallDispList requirement). The device then sets the same state/arrays and calls the list
+/// instead of writing the indices through the FIFO (no per-draw CPU read of the index array, no FIFO stores for them).
+pub mod dl {
+    use super::prim;
+    /// GX primitive command byte (vertex format 0).
+    pub fn command(p: u8) -> u8 {
+        match p {
+            prim::LINES => 0xA8,
+            prim::LINESTRIP => 0xB0,
+            _ => 0x90,
+        }
+    }
+    fn chunk_max(p: u8) -> usize {
+        match p {
+            prim::TRIANGLES => 65532,
+            prim::LINES => 65534,
+            _ => 65535,
+        }
+    }
+    /// Chunks (start, count) exactly as the indexed draw submits them.
+    pub fn chunks(p: u8, nidx: usize) -> Vec<(usize, usize)> {
+        let (max, mut off, mut v) = (chunk_max(p), 0usize, Vec::new());
+        while off < nidx {
+            let n = (nidx - off).min(max);
+            v.push((off, n));
+            let step = if p == prim::LINESTRIP && off + n < nidx { n - 1 } else { n };
+            off += step;
+        }
+        v
+    }
+    /// Bytes of the list (padded to 32).
+    pub fn bytes(p: u8, nidx: usize) -> usize {
+        chunks(p, nidx).iter().map(|&(_, n)| 3 + 4 * n).sum::<usize>().next_multiple_of(32)
+    }
+    /// Writes the list into `out` (at least `bytes(p, idx.len())` long). None = the draw would be refused by the
+    /// indexed path (index out of range, partial primitive, too many vertices, empty).
+    pub fn build(p: u8, idx: &[u16], nverts: usize, out: &mut [u8]) -> Option<usize> {
+        let nidx = idx.len();
+        if nidx == 0 || nverts > 65536 || (p == prim::TRIANGLES && nidx % 3 != 0) || (p == prim::LINES && nidx % 2 != 0) {
+            return None;
+        }
+        if idx.iter().any(|&i| i as usize >= nverts) {
+            return None;
+        }
+        let size = bytes(p, nidx);
+        if out.len() < size {
+            return None;
+        }
+        let mut k = 0usize;
+        for (off, n) in chunks(p, nidx) {
+            out[k] = command(p);
+            out[k + 1..k + 3].copy_from_slice(&(n as u16).to_be_bytes());
+            k += 3;
+            for &i in &idx[off..off + n] {
+                let w = ((i as u32) << 16) | i as u32;
+                out[k..k + 4].copy_from_slice(&w.to_be_bytes());
+                k += 4;
+            }
+        }
+        out[k..size].fill(0);
+        Some(size)
+    }
+    /// PC check: the indices a list submits (chunk repeats included), decoded back.
+    pub fn decode(list: &[u8]) -> Vec<(u8, Vec<u16>)> {
+        let (mut k, mut v) = (0usize, Vec::new());
+        while k < list.len() && list[k] != 0 {
+            let cmd = list[k];
+            let n = u16::from_be_bytes([list[k + 1], list[k + 2]]) as usize;
+            k += 3;
+            let mut ids = Vec::with_capacity(n);
+            for _ in 0..n {
+                let w = u32::from_be_bytes([list[k], list[k + 1], list[k + 2], list[k + 3]]);
+                assert_eq!(w >> 16, w & 0xffff);
+                ids.push(w as u16);
+                k += 4;
+            }
+            v.push((cmd, ids));
+        }
+        v
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn m146_dl_roundtrip_and_chunks() {
+            for p in [prim::TRIANGLES, prim::LINES, prim::LINESTRIP] {
+                for n in [3usize, 6, 30, 65532, 65535, 70002, 131070] {
+                    let n = match p { prim::TRIANGLES => n / 3 * 3, prim::LINES => n / 2 * 2, _ => n };
+                    let idx: Vec<u16> = (0..n).map(|i| (i * 7 % 1000) as u16).collect();
+                    let mut out = vec![0xEEu8; bytes(p, n)];
+                    let size = build(p, &idx, 1000, &mut out).unwrap();
+                    assert_eq!(size % 32, 0);
+                    let d = decode(&out[..size]);
+                    // Every chunk is what the FIFO path would emit for it.
+                    let ch = chunks(p, n);
+                    assert_eq!(d.len(), ch.len());
+                    for ((cmd, ids), (off, cnt)) in d.iter().zip(ch) {
+                        assert_eq!(*cmd, command(p));
+                        assert_eq!(ids.as_slice(), &idx[off..off + cnt]);
+                    }
+                    assert!(out[..size].iter().rev().take_while(|&&b| b == 0).count() < 32 + 4);
+                }
+            }
+            assert!(build(prim::TRIANGLES, &[0, 1, 5], 5, &mut [0; 64]).is_none());
+            assert!(build(prim::TRIANGLES, &[0, 1], 5, &mut [0; 64]).is_none());
+        }
+    }
+}
 pub mod blend {
     /// src*srcA + dst*(1-srcA): straight-alpha colours (shapes, gradients).
     pub const NORMAL: u8 = 0;
@@ -35,6 +150,15 @@ pub mod blend {
     pub const SCREEN: u8 = 4;
     pub const SUBTRACT: u8 = 5;
     pub const ADD_PREMULTIPLIED: u8 = 6;
+    /// Mission 143 (E1): Flash Invert: dst*(1-srcA) + (1-dst)*srcA (the source colour is not used); destination alpha
+    /// kept. GX: a last TEV stage makes the colour the alpha, blended INVDSTCLR / INVSRCALPHA.
+    /// (7 is taken: the C side's internal "no defined mode" value, e.g. the M60 render-to-texture clear quad.)
+    pub const INVERT: u8 = 9;
+    /// Mission 144 (I1): Flash Difference over an opaque destination: |C*a - a*D| + (1-a)*D (straight colour; the GX
+    /// side reads D from a copy of the EFB taken when the Difference group starts, GxDevice::m144_diff_backdrop).
+    pub const DIFFERENCE: u8 = 10;
+    /// Mission 144 (I1): Difference of a premultiplied texture: |Cp - a*D| + (1-a)*D.
+    pub const DIFFERENCE_PREMULTIPLIED: u8 = 11;
 }
 pub mod zmode {
     /// No depth compare, no depth write.
@@ -169,6 +293,10 @@ fn m99_sim_refuses(len: usize) -> bool {
 }
 /// Mission 99: can a texture of `tex` bytes (GX alignment) and, if `rgba` > 0, an RGBA image of `rgba` bytes be
 /// allocated at the same time right now? Both are allocated (not zeroed) and freed at once.
+/// Mission 138 (A, window eviction): the allocator's GX region free blocks (host address, size) in address order, set by
+/// the main crate when its region is installed (Wii, PC Wii model). Unset = no window eviction (M134 behaviour).
+pub static M138_SPANS: std::sync::OnceLock<fn(&mut [(usize, usize)]) -> usize> = std::sync::OnceLock::new();
+
 pub fn m99_probe(tex: usize, rgba: usize) -> bool {
     // PC simulation: the probe stands for the rebuild's own allocation (it runs only for rebuilds).
     if tex >= 64 << 10 && M99_SIM_FAIL.load(std::sync::atomic::Ordering::Relaxed) {
@@ -270,9 +398,51 @@ impl Drop for AlignedBuf {
 #[derive(Clone, Copy)]
 pub enum Verts<'a> {
     /// Vertex array in DMA memory (`AlignedBuf` of `GxVertex`) + 16-bit indices.
-    Indexed { buf: &'a AlignedBuf, count: usize, idx: &'a [u16] },
+    /// Mission 144 (F2): `uni: Some(rgba)` = compact layout: `count` positions of 8 bytes (f32 x, f32 y), then the one
+    /// colour every vertex has (4 bytes at `count * 8`); the GX reads that colour through a stride-0 colour array.
+    Indexed { buf: &'a AlignedBuf, count: usize, idx: &'a [u16], uni: Option<[u8; 4]> },
     /// Small per-call geometry written directly into the GX FIFO.
     Direct(&'a [GxVertex]),
+}
+
+/// Mission 144 (F2): bytes of an indexed vertex array of `count` vertices (compact: positions + one colour).
+pub const fn indexed_bytes(count: usize, uni: bool) -> usize {
+    if uni { count * 8 + 4 } else { count * 12 }
+}
+/// Mission 144 (F2): vertex `i` of an indexed array (either layout). `i < count` and `buf` holds the layout's bytes.
+#[inline]
+pub fn indexed_vertex(buf: &AlignedBuf, count: usize, uni: Option<[u8; 4]>, i: usize) -> GxVertex {
+    debug_assert!(i < count && buf.len() >= indexed_bytes(count, uni.is_some()));
+    match uni {
+        None => unsafe { *(buf.as_ptr() as *const GxVertex).add(i) },
+        Some(rgba) => {
+            let p = unsafe { *(buf.as_ptr() as *const [f32; 2]).add(i) };
+            GxVertex { x: p[0], y: p[1], rgba }
+        }
+    }
+}
+/// Mission 144 (F2): the vertices as `GxVertex` (borrowed for the 12-byte layout; built for the compact one: PC
+/// devices and CPU paths only, the Wii draws the compact array directly).
+pub fn indexed_vertices(buf: &AlignedBuf, count: usize, uni: Option<[u8; 4]>) -> std::borrow::Cow<'_, [GxVertex]> {
+    match uni {
+        None => std::borrow::Cow::Borrowed(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const GxVertex, count) }),
+        Some(_) => std::borrow::Cow::Owned((0..count).map(|i| indexed_vertex(buf, count, uni, i)).collect()),
+    }
+}
+/// Mission 144 (F2): object bounds of an indexed array without building vertices.
+pub fn indexed_bounds(buf: &AlignedBuf, count: usize, uni: Option<[u8; 4]>) -> Option<[f32; 4]> {
+    match uni {
+        None => object_bounds(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const GxVertex, count) }),
+        Some(_) => {
+            let ps = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const [f32; 2], count) };
+            let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+            for q in ps {
+                if !q[0].is_finite() || !q[1].is_finite() { return None; }
+                b = [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])];
+            }
+            if ps.is_empty() { None } else { Some(b) }
+        }
+    }
 }
 
 /// Mission 23: a game frame narrower than the mode's 640, shown 1:1 by the VI.
@@ -370,6 +540,13 @@ pub trait GxDevice {
     fn audit_draw(&mut self,_p:&DrawParams,_v:Verts<'_>)->u64 {0}
     fn begin_frame(&mut self, clear: [u8; 4]);
     fn draw(&mut self, p: &DrawParams, v: Verts<'_>);
+    /// Mission 146 (G): `draw` of an indexed draw whose indices are also in the display list `list` (first `bytes`
+    /// bytes, built by `dl::build` for `p.prim` and these indices, flushed with `dl_flush`). Default: `draw`.
+    fn draw_dl(&mut self, p: &DrawParams, v: Verts<'_>, _list: &AlignedBuf, _bytes: u32) { self.draw(p, v) }
+    /// Mission 146 (G): true when `draw_dl` really calls lists (Wii GX).
+    fn dl_supported(&self) -> bool { false }
+    /// Mission 146 (G): make a written list visible to the GPU (data cache flush only).
+    fn dl_flush(&mut self, _list: &AlignedBuf, _bytes: u32) {}
     /// Finish: wait for the GPU, copy to the display, present.
     fn end_frame(&mut self);
     /// Mission 60: largest render-to-texture region (0, 0 = not supported). Both are multiples of 4.
@@ -383,6 +560,14 @@ pub trait GxDevice {
     fn rtt_end(&mut self, _dst: &mut AlignedBuf, _tex_w: u32, _tex_h: u32, _x0: u32, _y0: u32, _w: u32, _h: u32) {}
     /// Mission 60: [completed renders, refused begins] as the device counts them.
     fn rtt_counts(&self) -> [u32; 2] { [0, 0] }
+    /// Mission 144 (I1): copies the frame drawn so far as the destination read by the following Difference draws.
+    /// false = not possible here (hardware AA, render-to-texture, no memory): the caller draws them as Normal.
+    /// Devices that read their destination directly (soft) need nothing.
+    fn m144_diff_backdrop(&mut self) -> bool { true }
+    /// Mission 144 (I1): frees the backdrop buffer (no Difference for a while, or memory pressure). Bytes freed.
+    fn m144_diff_release(&mut self) -> usize { 0 }
+    /// Mission 144 (I1): [backdrops copied, refused, Difference draws, buffer bytes].
+    fn m144_diff_counts(&self) -> [u32; 4] { [0; 4] }
     /// Mission 110: true while the last frame may still be drawn by the GPU (end_frame left it in flight).
     /// Mission 118: Stage3D frame on the GPU (s3dgx.rs). begin: the frame's matrix (back-buffer pixels -> logical) and
     /// back-buffer size; clear / draw in order; end restores what the 2D renderer expects (depth = mask level 0).
@@ -410,8 +595,9 @@ pub fn reject_reason(p: &DrawParams, v: &Verts<'_>) -> Option<usize> {
     }
     let whole = |n: usize| !((p.prim == prim::TRIANGLES && n % 3 != 0) || (p.prim == prim::LINES && n % 2 != 0));
     match v {
-        Verts::Indexed { buf, count, idx } => {
+        Verts::Indexed { buf, count, idx, uni } => {
             if *count > 65536 || (buf.as_ptr() as usize) & 31 != 0 { return Some(5); }
+            if buf.len() < indexed_bytes(*count, uni.is_some()) { return Some(5); } // Mission 144 (F2)
             if !whole(idx.len()) { return Some(6); }
             if idx.iter().any(|&i| i as usize >= *count) { return Some(7); }
         }

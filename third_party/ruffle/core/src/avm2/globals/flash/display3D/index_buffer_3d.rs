@@ -54,17 +54,15 @@ pub fn upload_from_vector<'gc>(
 
         index_buffer.set_count(count as usize);
 
-        let data = vector
-            .iter()
-            .map(|val| {
-                // FIXME - use the low 16 bytes
-                val.as_u32() as u16
-            })
-            .take(count as usize)
-            .collect::<Vec<_>>();
-
         // WiiFlash Mission 118: little-endian bytes (see vertex_buffer_3d.rs)
-        let data_bytes: Vec<u8> = data.iter().flat_map(|i| i.to_le_bytes()).collect();
+        // WiiFlash Mission 155.2 (H): one list instead of two, its room made sure of first (Error #1000)
+        let n = (count as usize).min(vector.length());
+        crate::wiiflash_m1552::room_for(activation, &[n * 2])?;
+        let mut data_bytes: Vec<u8> = Vec::with_capacity(n * 2);
+        for val in vector.iter().take(n) {
+            // FIXME - use the low 16 bytes
+            data_bytes.extend_from_slice(&(val.as_u32() as u16).to_le_bytes());
+        }
 
         index_buffer.context3d().upload_index_buffer_data(
             index_buffer,

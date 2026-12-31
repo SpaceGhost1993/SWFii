@@ -297,17 +297,25 @@ fn classify_at(top: &Path, dir: &Path, swfii: bool, auto: bool, pick: &dyn Fn(&P
         choices,
     };
     if swfs.is_empty() {
-        if let [(sub, true)] = other.as_slice() {
-            if depth == 0 {
-                return classify_at(top, &dir.join(sub), swfii, auto, pick, notes, 1);
+        // Mission 132 (B1): a wrapper level holds one sub-folder and at most documentation files (readme, html page,
+        // pictures); up to WRAP_DEPTH levels (M118: one level, nothing else beside the sub-folder).
+        let subs: Vec<&String> = other.iter().filter(|(_, d)| *d).map(|(n, _)| n).collect();
+        let docs_only = other.iter().all(|(n, d)| *d || is_doc(&n.to_lowercase()));
+        if let ([sub], true) = (subs.as_slice(), docs_only) {
+            if depth < WRAP_DEPTH {
+                return classify_at(top, &dir.join(sub.as_str()), swfii, auto, pick, notes, depth + 1);
             }
-            return Classified::Skip(Some("nested more than one folder deep (move the game folder up)".into()));
+            return Classified::Skip(Some(format!("nested more than {WRAP_DEPTH} folders deep (move the game folder up)")));
         }
         return Classified::Skip(if depth == 0 && other.is_empty() { None } else { Some("no .swf file at its top level".into()) });
     }
     if swfs.len() == 1 {
         return Classified::Game(base(swfs[0].clone(), Kind::Single, Vec::new()));
     }
+    // Mission 132 (B1): .swf files that another .swf of this folder loads are its dependencies.
+    let refd = m132_referenced(dir, &swfs);
+    let roots: Vec<String> = swfs.iter().zip(&refd).filter(|(_, r)| !**r).map(|(s, _)| s.clone()).collect();
+    let deps = refd.iter().filter(|r| **r).count();
     // game files besides the .swf files: anything but swfii.txt, preview images (preview.*, <swf name>.*) and a
     // "previews" folder
     let stems: Vec<String> = swfs.iter().map(|s| s[..s.len() - 4].to_lowercase()).collect();
@@ -323,10 +331,105 @@ fn classify_at(top: &Path, dir: &Path, swfii: bool, auto: bool, pick: &dyn Fn(&P
         !(is_image(&l) && (stem == "preview" || stems.iter().any(|x| x == stem)))
     });
     if !game_files {
-        return Classified::Category(swfs.iter().map(|s| dir.join(s)).collect());
+        if deps == 0 || roots.is_empty() {
+            return Classified::Category(swfs.iter().map(|s| dir.join(s)).collect());
+        }
+        if roots.len() == 1 {
+            notes.push(format!("{deps} of {} .swf files are loaded by another one: one game, start file {} (the only one no other loads)", swfs.len(), roots[0]));
+            let main = pick(top).filter(|m| swfs.iter().any(|s| s == m)).unwrap_or_else(|| roots[0].clone());
+            return Classified::Game(base(main, Kind::Multi, swfs));
+        }
+        notes.push(format!("category: {deps} .swf files loaded by another one are not listed"));
+        return Classified::Category(roots.iter().map(|s| dir.join(s)).collect());
     }
-    let main = pick(top).filter(|m| swfs.iter().any(|s| s == m)).unwrap_or_default();
+    let mut main = pick(top).filter(|m| swfs.iter().any(|s| s == m)).unwrap_or_default();
+    if main.is_empty() && deps > 0 && roots.len() == 1 {
+        notes.push(format!("start file {} detected (the only .swf no other .swf of the folder loads)", roots[0]));
+        main = roots[0].clone();
+    }
     Classified::Game(base(main, Kind::Multi, swfs))
+}
+
+/// Mission 132 (B1): wrapper levels looked through (zip extraction folders, Flashpoint-style nesting).
+pub const WRAP_DEPTH: u32 = 3;
+/// Mission 132 (B1): decompressed bytes read per .swf and per folder by m132_referenced.
+pub const REF_FILE_MAX: usize = 2 << 20;
+pub const REF_FOLDER_MAX: usize = 8 << 20;
+
+/// Mission 132 (B1): files a wrapper level may hold beside its single sub-folder.
+fn is_doc(name_lower: &str) -> bool {
+    is_image(name_lower) || [".txt", ".htm", ".html", ".pdf", ".url", ".md", ".nfo", ".rtf"].iter().any(|x| name_lower.ends_with(x))
+}
+
+/// Mission 132 (B1): for each top-level .swf (same order as `swfs`), whether another one of them loads it: its file
+/// name occurs (ignoring case, after a non-name character) in the other's uncompressed bytes, where loadMovie /
+/// Loader / MovieClipLoader URLs are string constants. A name built at run time is not seen (the folder then behaves
+/// as in M118). Bounded (REF_FILE_MAX / REF_FOLDER_MAX, 32 KiB pieces); smallest files first; every file is scanned
+/// (no early stop: a cycle such as a level that loads the menu back must leave no root). A file that is not a
+/// readable SWF finds nothing.
+pub fn m132_referenced(dir: &Path, swfs: &[String]) -> Vec<bool> {
+    let names: Vec<Vec<u8>> = swfs.iter().map(|s| s.to_lowercase().into_bytes()).collect();
+    let mut refd = vec![false; swfs.len()];
+    let mut order: Vec<usize> = (0..swfs.len()).collect();
+    order.sort_by_key(|&i| std::fs::metadata(dir.join(&swfs[i])).map_or(u64::MAX, |m| m.len()));
+    let mut budget = REF_FOLDER_MAX;
+    for &i in &order {
+        if budget == 0 {
+            break;
+        }
+        let cap = REF_FILE_MAX.min(budget);
+        budget -= scan_names(&dir.join(&swfs[i]), &names, i, cap, &mut refd);
+    }
+    refd
+}
+
+/// Streams one SWF's uncompressed bytes (FWS as is, CWS through zlib) and marks the other names found. Returns the
+/// bytes read.
+fn scan_names(path: &Path, names: &[Vec<u8>], own: usize, cap: usize, refd: &mut [bool]) -> usize {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return 0 };
+    let mut head = [0u8; 8];
+    if f.read_exact(&mut head).is_err() {
+        return 0;
+    }
+    let mut r: Box<dyn Read> = match &head[..3] {
+        b"FWS" => Box::new(f),
+        b"CWS" => Box::new(flate2::read::ZlibDecoder::new(f)),
+        _ => return 0,
+    };
+    let longest = names.iter().map(|n| n.len()).max().unwrap_or(0);
+    let mut buf = vec![0u8; (32 << 10) + longest];
+    let mut keep = 0usize;
+    let mut total = 0usize;
+    while total < cap {
+        let want = (32 << 10).min(cap - total);
+        let n = match r.read(&mut buf[keep..keep + want]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        total += n;
+        let len = keep + n;
+        buf[keep..len].make_ascii_lowercase();
+        let w = &buf[..len];
+        // every ".swf" in the window: compare the bytes before it with each name
+        let mut p = 0;
+        while let Some(q) = w[p..].windows(4).position(|x| x == b".swf") {
+            let end = p + q + 4;
+            for (j, name) in names.iter().enumerate() {
+                if j != own && !refd[j] && end >= name.len() && &w[end - name.len()..end] == name.as_slice() {
+                    let start = end - name.len();
+                    let ok = start == 0 || !(w[start - 1].is_ascii_alphanumeric() || matches!(w[start - 1], b'_' | b'-' | b'.'));
+                    if ok {
+                        refd[j] = true;
+                    }
+                }
+            }
+            p = p + q + 1;
+        }
+        keep = longest.min(len);
+        buf.copy_within(len - keep..len, 0);
+    }
+    total
 }
 
 /// Preview images of a folder game, best first, as (folder, file stem): <folder>/preview.*, <folder>/<main stem>.*,
@@ -348,6 +451,10 @@ pub fn preview_candidates(g: &FolderGame) -> Vec<(PathBuf, String)> {
     }
     v
 }
+
+#[cfg(test)]
+#[path = "gamefolder_m132_tests.rs"]
+mod m132_tests;
 
 #[cfg(test)]
 mod tests {
@@ -439,7 +546,7 @@ mod tests {
         mk("wrap/PvZ/main.swf");
         mk("wrap/PvZ/music/a.mp3");
         mk("wrap/__MACOSX/junk");
-        mk("deep/a/b/game.swf");
+        mk("deep/a/b/c/d/game.swf"); // M132 B1: wrappers up to 3 levels (M118: 1)
         mk("empty/sub/");
         mk("onlydata/readme.txt");
         mk("bad/game.swf");

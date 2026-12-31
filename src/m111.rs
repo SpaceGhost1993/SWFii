@@ -32,7 +32,7 @@ fn fifo32() -> &'static str {
     "n/a (PC)"
 }
 
-static PREV: Mutex<[u32; 4]> = Mutex::new([0; 4]);
+pub(crate) static PREV: Mutex<[u32; 4]> = Mutex::new([0; 4]);
 
 /// One Measure Gameplay line for this measurement window (differences since the previous call).
 pub fn line() -> String {

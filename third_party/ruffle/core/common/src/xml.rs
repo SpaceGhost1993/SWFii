@@ -14,6 +14,13 @@ static AVM1_ENTITY_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&[^;&]
 // matched as a single entity, which fails to decode and is preserved.
 static AVM2_ENTITY_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&[^;]*;").unwrap());
 
+/// WiiFlash Mission 140 (A): builds both entity regexes now. Called once at start-up (before any game), so they are not
+/// built in the middle of a game's heap (first XML use) and kept there for good, splitting the memory freed at unload.
+pub fn wiiflash_m140_warm() {
+    LazyLock::force(&AVM1_ENTITY_REGEX);
+    LazyLock::force(&AVM2_ENTITY_REGEX);
+}
+
 /// AVM1 XML unescaping. Decodes entities individually, even when
 /// preceded by a bare '&' (e.g. "&&amp;" becomes "&&").
 pub fn avm1_unescape(input: &[u8]) -> Result<String, Utf8Error> {

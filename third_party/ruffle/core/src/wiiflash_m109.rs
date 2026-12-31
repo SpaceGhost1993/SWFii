@@ -21,7 +21,7 @@ pub fn call_on() -> bool { CALL.load(Relaxed) }
 #[inline(always)]
 pub fn member_on() -> bool { MEMBER.load(Relaxed) }
 #[inline(always)]
-pub fn verify() -> bool { VERIFY.load(Relaxed) }
+pub fn verify() -> bool { cfg!(not(target_os = "rvl-ios")) && VERIFY.load(Relaxed) } // M140 (B): PC-only mode, constant false on the Wii
 
 pub const N: usize = 45;
 pub static C: [AtomicU32; N] = [const { AtomicU32::new(0) }; N];

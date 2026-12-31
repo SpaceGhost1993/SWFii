@@ -9,7 +9,7 @@
 use std::sync::Mutex;
 
 /// This build's app folder name. package.py refuses to package when this differs from the folder it writes.
-pub const APP_FOLDER: &str = "SWFii-avm1-m118";
+pub const APP_FOLDER: &str = "SWFii-avm1-m156";
 /// Mission 116 (P1): the folder this binary uses as its fallback: "SWFii" in the tester build (WIIFLASH_TESTER set at
 /// compile time by build.py variant "tester"), APP_FOLDER otherwise.
 pub const APP_FOLDER_BUILD: &str = if option_env!("WIIFLASH_TESTER").is_some() { "SWFii" } else { APP_FOLDER };
@@ -24,7 +24,7 @@ pub fn ui_counts() -> (u32, u32) {
     (UI_OK.load(std::sync::atomic::Ordering::Relaxed), UI_FAILED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-static ARGV0: Mutex<Option<String>> = Mutex::new(None);
+pub(crate) static ARGV0: Mutex<Option<String>> = Mutex::new(None);
 
 /// Record the loader's argv[0] (bounded; called once at start-up).
 pub fn set_argv0(a: &str) {
@@ -89,7 +89,7 @@ mod tests {
     use super::*;
     #[test]
     fn m111_app_dir_from_argv0() {
-        assert_eq!(app_dir_from_argv0("sd:/apps/SWFii-avm1-m118/boot.dol").as_deref(), Some("sd:/apps/SWFii-avm1-m118"));
+        assert_eq!(app_dir_from_argv0("sd:/apps/SWFii-avm1-m156/boot.dol").as_deref(), Some("sd:/apps/SWFii-avm1-m156"));
         assert_eq!(app_dir_from_argv0("usb:/apps/My SWFii/BOOT.DOL").as_deref(), Some("usb:/apps/My SWFii"));
         assert_eq!(app_dir_from_argv0("/apps/SWFii-avm1-m99-lto/boot.elf").as_deref(), Some("sd:/apps/SWFii-avm1-m99-lto"));
         assert_eq!(app_dir_from_argv0("sd:\\apps\\x\\boot.dol").as_deref(), Some("sd:/apps/x"));
@@ -97,10 +97,10 @@ mod tests {
         assert_eq!(app_dir_from_argv0(""), None);
         assert_eq!(app_dir_from_argv0("sd:/apps/x/"), None);
         let v = app_dirs_for(Some("sd:/apps/Renamed/boot.dol"));
-        assert_eq!(v, ["sd:/apps/Renamed", "sd:/apps/SWFii-avm1-m118", "usb:/apps/SWFii-avm1-m118"]);
-        let v = app_dirs_for(Some("sd:/apps/SWFii-avm1-m118/boot.dol"));
-        assert_eq!(v, ["sd:/apps/SWFii-avm1-m118", "usb:/apps/SWFii-avm1-m118"]);
-        assert_eq!(app_dirs_for(None), ["sd:/apps/SWFii-avm1-m118", "usb:/apps/SWFii-avm1-m118"]);
+        assert_eq!(v, ["sd:/apps/Renamed", "sd:/apps/SWFii-avm1-m156", "usb:/apps/SWFii-avm1-m156"]);
+        let v = app_dirs_for(Some("sd:/apps/SWFii-avm1-m156/boot.dol"));
+        assert_eq!(v, ["sd:/apps/SWFii-avm1-m156", "usb:/apps/SWFii-avm1-m156"]);
+        assert_eq!(app_dirs_for(None), ["sd:/apps/SWFii-avm1-m156", "usb:/apps/SWFii-avm1-m156"]);
     }
 
     /// The packaging folder and this constant must agree (the M106-M110 bug was exactly this drift), and no source

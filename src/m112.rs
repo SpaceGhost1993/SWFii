@@ -12,7 +12,7 @@ pub fn set_switches(all_on: bool, on: &dyn Fn(&str) -> bool, opt_in: &dyn Fn(&st
     ruffle_core::wiiflash_m112::VAR.store(all_on && opt_in("VAR"), Relaxed);
 }
 
-static PREV: Mutex<[u32; ruffle_core::wiiflash_m112::C_N]> = Mutex::new([0; ruffle_core::wiiflash_m112::C_N]);
+pub(crate) static PREV: Mutex<[u32; ruffle_core::wiiflash_m112::C_N]> = Mutex::new([0; ruffle_core::wiiflash_m112::C_N]);
 
 /// One Measure Gameplay line for this measurement window (differences since the previous call).
 pub fn line() -> String {

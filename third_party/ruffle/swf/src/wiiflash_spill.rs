@@ -36,6 +36,25 @@ pub fn active() -> bool {
     ACTIVE.load(Relaxed)
 }
 
+/// WiiFlash Mission 119 (S4/G5): called with the decompressed body of every SWF a Loader loads (Loader.load and
+/// loadBytes), before the movie is shared, so the frontend can move its large media to the card as it does for the
+/// root movie. The marker index then names the cache file too (entry | file slot << 16; slot 0 = the root movie).
+/// Mission 146 (E4): returns the SHA-256 of the body when the frontend hashed it (its content identity).
+pub type ChildHook = fn(&mut Vec<u8>, &str) -> Option<[u8; 32]>;
+static CHILD_HOOK: RwLock<Option<ChildHook>> = RwLock::new(None);
+
+pub fn set_child_hook(h: Option<ChildHook>) {
+    if let Ok(mut g) = CHILD_HOOK.write() {
+        *g = h;
+    }
+}
+
+/// A loaded SWF's body (`url` for the log): handed to the frontend's hook, if any.
+pub fn child_loaded(body: &mut Vec<u8>, url: &str) -> Option<[u8; 32]> {
+    let h = CHILD_HOOK.read().ok().and_then(|g| *g);
+    h.and_then(|h| h(body, url))
+}
+
 /// (index, original length) when `data` is a marker and a resolver is installed.
 #[inline]
 pub fn marker(data: &[u8]) -> Option<(u32, u32)> {
@@ -109,6 +128,57 @@ fn marker_spots(code: u16, b: &[u8]) -> Vec<usize> {
         20 | 36 if b.len() > 2 => vec![if b[2] == 3 { 8 } else { 7 }],
         _ => Vec::new(),
     }
+}
+
+/// WiiFlash Mission 149 (A): the real payload of ONE top-level tag (`code`, payload `tb`) when it holds markers (None =
+/// unchanged): the per-tag part of `expand`, for segmented bodies walked by wiiflash_seg::for_each_logical.
+pub fn expand_payload(code: u16, tb: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    if let Some(v) = crate::wiiflash_pack::expand_payload(code, tb)? {
+        return Ok(Some(v)); // Mission 156 (E1)
+    }
+    if !active() {
+        return Ok(None);
+    }
+    let spots: Vec<usize> = marker_spots(code, tb).into_iter()
+        .filter(|&s| tb.get(s..s + MARKER_LEN).is_some_and(is_marker)).collect();
+    if spots.is_empty() {
+        return Ok(None);
+    }
+    let mut nb = Vec::new();
+    let mut prev = 0;
+    let mut jpeg_len = None;
+    for (k, &s) in spots.iter().enumerate() {
+        nb.extend_from_slice(&tb[prev..s]);
+        let real = resolve(&tb[s..s + MARKER_LEN])?;
+        if k == 0 && (code == 35 || code == 90) && s == if code == 35 { 6 } else { 8 } {
+            jpeg_len = Some(real.len());
+        }
+        nb.extend_from_slice(&real);
+        prev = s + MARKER_LEN;
+    }
+    nb.extend_from_slice(&tb[prev..]);
+    if let Some(j) = jpeg_len {
+        nb[2..6].copy_from_slice(&(j as u32).to_le_bytes());
+    }
+    Ok(Some(nb))
+}
+
+/// WiiFlash Mission 149 (A): the child hook for a SEGMENTED loaded SWF (core + segments, not shared yet).
+pub type ChildSegHook = fn(&mut Vec<u8>, &mut crate::wiiflash_seg::Segments, &str) -> Option<[u8; 32]>;
+static CHILD_SEG_HOOK: RwLock<Option<ChildSegHook>> = RwLock::new(None);
+
+pub fn set_child_seg_hook(h: Option<ChildSegHook>) {
+    if let Ok(mut g) = CHILD_SEG_HOOK.write() {
+        *g = h;
+    }
+}
+
+/// `child_loaded` for a segmented body.
+pub fn child_loaded_seg(core: &mut Vec<u8>, segs: &mut crate::wiiflash_seg::Segments, url: &str) -> Option<[u8; 32]> {
+    let h = CHILD_SEG_HOOK.read().ok().and_then(|g| *g);
+    let r = h.and_then(|h| h(core, segs, url));
+    crate::wiiflash_pack::pack(core, segs); // Mission 156 (E1)
+    r
 }
 
 /// The original SWF body (as it was before the frontend moved payloads to the card): every marker is replaced by its

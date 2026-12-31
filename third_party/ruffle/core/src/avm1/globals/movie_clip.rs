@@ -589,7 +589,12 @@ fn begin_bitmap_fill<'gc>(
     let fill_style = if let [Value::Object(bitmap_data), ..] = args {
         if let NativeObject::BitmapData(bitmap_data) = bitmap_data.native() {
             // Register the bitmap data with the drawing.
-            let handle = bitmap_data.bitmap_handle(activation.gc(), activation.context.renderer);
+            // WiiFlash Mission 138 (B): no texture even after the recovery = no fill (counted), no panic
+            let Some(handle) = bitmap_data.wiiflash_try_handle(activation.gc(), activation.context.renderer) else {
+                // Mission 139 (A): counted as not done (AVM1 beginBitmapFill has no error); the drawing is unchanged
+                crate::wiiflash_m139::not_done(crate::wiiflash_m139::FILL);
+                return Ok(Value::Undefined);
+            };
             let bitmap = ruffle_render::bitmap::BitmapInfo {
                 handle,
                 width: bitmap_data.width(),

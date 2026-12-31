@@ -44,6 +44,9 @@ SPAWN_OK = {
     'wiiflash_memory_player::wii::start_watchdog',
     'wiiflash_memory_player::wii::wiiflash_player_run',
     'wiiflash_memory_player::m1161::start_watchdog',
+    # Mission 141 (I): the crash-report writer, spawned only on the FATAL screen (the process ends there); its
+    # JoinHandle is forgotten (std::mem::forget: no drop, so no detach path) and the hook waits at most 2 s for it.
+    'wiiflash_memory_player::wii::m141_crash_save',
 }
 DETACH_OK = {'<jpeg_decoder::worker::multithreaded::MpscWorker as jpeg_decoder::worker::Worker>::start',
              'wiiflash_memory_player::wii::finish_session', 'wiiflash_player_run',

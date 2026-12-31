@@ -269,7 +269,9 @@ impl Stream {
     }
     pub fn from_reader<R: Read + Seek + Send + Sync + 'static>(mut r: R) -> Result<Self, String> {
         skip_id3(&mut r).map_err(|e| format!("cannot read: {e}"))?;
-        let mss = MediaSourceStream::new(Box::new(ReadOnlySource::new(r)), MediaSourceStreamOptions { buffer_len: STREAM_BUFFER });
+        // Mission 141 (G): the stream's ring buffer fallibly (a refusal = no menu music, never an abort)
+        let mss = MediaSourceStream::try_new(Box::new(ReadOnlySource::new(r)), MediaSourceStreamOptions { buffer_len: STREAM_BUFFER })
+            .ok_or("not enough memory for the music stream")?;
         let reader = MpaReader::try_new(mss, &FormatOptions::default()).map_err(|e| format!("not an MP3 stream: {e}"))?;
         let params = reader.tracks().first().ok_or("no audio track")?.codec_params.clone();
         let rate = params.sample_rate.ok_or("no sample rate")?;
@@ -624,7 +626,7 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 static VOLUME: AtomicU32 = AtomicU32::new(DEFAULT_VOLUME as u32);
 /// A decoder is allocated (set by the mixer thread).
 static OPEN: AtomicBool = AtomicBool::new(false);
-static PLAYER: Mutex<Option<Player>> = Mutex::new(None);
+pub(crate) static PLAYER: Mutex<Option<Player>> = Mutex::new(None);
 /// Mission 89: Shuffle (persistent, default on), the user's pause (not saved), and the seed source for new playlists.
 static SHUFFLE: AtomicBool = AtomicBool::new(true);
 static PAUSED: AtomicBool = AtomicBool::new(false);
@@ -634,10 +636,10 @@ static NOW: AtomicU32 = AtomicU32::new(u32::MAX);
 fn publish_now(p: &Player) {
     NOW.store(if p.tracks.is_empty() || p.gave_up { u32::MAX } else { p.cur as u32 }, Release);
 }
-static SEED: Mutex<u64> = Mutex::new(0x9E37_79B9_7F4A_7C15);
+pub(crate) static SEED: Mutex<u64> = Mutex::new(0x9E37_79B9_7F4A_7C15);
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
-static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub(crate) static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Mixer-thread time spent decoding music, microseconds, and frames sent (statistics).
 pub static DECODE_US: AtomicU32 = AtomicU32::new(0);
 pub static FRAMES_OUT: AtomicU32 = AtomicU32::new(0);

@@ -4,7 +4,7 @@
 //! `wiiflash_gx`. Platform-independent pieces (input translation, controls,
 //! saves, diagnostics, SWF validation) live here and are exercised on the PC by
 //! src/bin/*; the Wii application (selector, play loop, menus) is in `wii`.
-#![cfg_attr(target_os = "rvl-ios", feature(alloc_error_hook))]
+#![feature(alloc_error_hook)] // Wii: FATAL screen; PC (M138): the fault-injection harness prints the failing call stack
 
 pub mod audio;
 pub mod music;
@@ -35,6 +35,66 @@ pub mod m1161; // Mission 116.1: restart robustness (watchdog, breadcrumbs, swit
 pub mod m1162; // Mission 116.2: silent restart, centred scrollbar handle
 pub mod m117; // Mission 117: multi-file games, keyboard + Wii Remote pointer, silent first boot
 pub mod m118; // Mission 118: automatic game folders, Run 3 / Stage3D
+pub mod m119; // Mission 119: MP3 streaming, media cache limit, Stage3D textures
+pub mod m120; // Mission 120: AS3 memory diet
+pub mod m121; // Mission 121: AS3 performance barrier (B1 HOME escape)
+pub mod m122; // Mission 122: render-target residency, forwarder-aware Exit to HBC
+pub mod m123; // Mission 123: AS3 performance and memory architecture (row bands, ...)
+pub mod m124; // Mission 124: session memory, allocator, slow-loop attribution, AVM2, Stage3D
+pub mod m125; // Mission 125: Stage3D render-to-texture, AVM2, PvZ residency, BitmapData
+pub mod m126; // Mission 126: GX render-to-texture, sustained memory, diagnostics
+pub mod m127; // Mission 127: AVM2 compare-and-branch fusion, ...
+pub mod m128; // Mission 128: AVM2 execution / memory architecture
+pub mod m129; // Mission 129: second-generation execution architecture
+pub mod m133; // Mission 133: community compatibility fixes (switches)
+pub mod m134; // Mission 134: texture memory / rendering (switches)
+pub mod m136; // Mission 136: gradient bakes / memory (switches)
+pub mod m137; // Mission 137: memory architecture / rendering integrity (switches)
+pub mod m138; // Mission 138: allocation resilience / session reliability (switches)
+pub mod m139;
+pub mod m139pool;
+pub mod m140; // Mission 139: allocation safety / memory architecture (switches)
+pub mod m141; // Mission 141: physical-evidence fixes, Developer Settings (switches)
+pub mod m142; // Mission 142: session memory, tiles, AVM1, textures, fatal allocations (switches)
+pub mod m143; // Mission 143: AVM1 predecoded streams, texture backing, tile sampling, blend modes (switches)
+pub mod m144; // Mission 144: physical-Wii recovery (switches, export line)
+pub mod m145; // Mission 145: performance switches (native AVM1)
+pub mod m146; // Mission 146: switches + export lines (localized invalidation, ...)
+pub mod m147; // Mission 147: switches + export lines (bounded shape construction, shape retry gate, ...)
+pub mod m148; // Mission 148: switches + export lines (banded BitmapData writes, ...)
+pub mod m149; // Mission 149: switches + export lines (segmented SWF bodies, ...)
+pub mod m150; // Mission 150: switches + export line
+pub mod m151; // Mission 151: switches + export line
+pub mod m152; // Mission 152: switches + export line
+#[cfg(test)]
+extern crate alloc;
+pub mod m153; // Mission 153: switches + export line
+pub mod m154; // Mission 154: switches + export line
+pub mod m1551;
+pub mod m1552; // Mission 155.2: switch
+pub mod m156; // Mission 156: switch, report line
+pub mod bundle; // Mission 155.1: switches
+pub mod m155; // Mission 155: switches + export line
+#[cfg(test)]
+#[path = "../lyon_tessellation-m142/src/scratch.rs"]
+mod m153_scratch_tests; // that crate's tests cannot be built offline
+mod m153_fixture; // Mission 153 (A2/C4, region-tests binary only): the physical FATAL state of beta 1.52
+pub mod m152t; // Mission 152 (D1): loading-episode summaries
+pub mod m145d; // Mission 145 (I): automatic diagnostics policy (public defaults off), storage budget, retention
+pub mod m144k; // Mission 144 (K): crash-surviving checkpoints, interrupted-session detection, crash-report reserve
+pub mod devcfg; // Mission 141 (H): Developer Settings file + marker routing
+mod m136_fixture; // Mission 136 (region-tests binary only): gradient rebake under synthetic fragmentation
+mod m147_fixture; // Mission 147 (A3, region-tests binary only): FPAW2 shapes under synthetic fragmentation
+mod m147c_fixture; // Mission 147 (C2): room for a refused movie body (region-tests only)
+mod m148a_fixture; // Mission 148 (A4): a 2880x1501 BitmapData under fragmentation (region-tests only)
+#[cfg(test)]
+mod m149_tests; // Mission 149 (A5): segmented bodies of real game files (read only)
+mod m149a_fixture; // Mission 149 (A5): segmented bodies under fragmentation (region-tests only)
+#[cfg(test)]
+mod m149e_fixture; // Mission 149 (E1): floodFill refused under memory pressure (region-tests only)
+pub mod m130; // Mission 130: memory and execution architecture (census driver, switches)
+pub mod m127timing; // Mission 127: per-update timing log of an M113 replay
+pub mod m124pool; // Mission 124 (D): small-object pool in front of newlib
 pub mod spill; // Mission 118 (R4): large media payloads of the root SWF on the SD card
 pub mod gamefolder; // Mission 117: game folders with swfii.txt
 pub mod m113replay; // Mission 113 (O2): Wii replay of M105 input recordings
@@ -165,6 +225,60 @@ pub mod m45 {
             let f: fn() = unsafe { std::mem::transmute::<usize, fn()>(p) };
             f();
         }
+    }
+    /// Mission 147 (D1): the largest LIVE Rust allocations of at least BIG bytes with their owner category (memtag at the
+    /// allocation) and play loop: a fixed table (no allocation), entries removed when freed. When full, a new block
+    /// replaces the smallest one if larger (so the table holds the largest blocks made since it last had room). Shown on
+    /// the FATAL screen / exports: the beta 1.46 FATAL listed live blocks of 8,861 / 1,025 / 723 KiB with no owner.
+    pub const LIVE_N: usize = 16;
+    pub static LIVE: [[AtomicUsize; 4]; LIVE_N] = [const { [Z; 4] }; LIVE_N];
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn live_add(p: usize, size: usize) {
+        let tag = ruffle_core::memtag::current() as usize;
+        let (mut slot, mut small) = (usize::MAX, usize::MAX);
+        for (i, e) in LIVE.iter().enumerate() {
+            let z = e[1].load(Relaxed);
+            if z == 0 {
+                slot = i;
+                break;
+            }
+            if z < small {
+                small = z;
+                slot = i;
+            }
+        }
+        if slot == usize::MAX || (LIVE[slot][1].load(Relaxed) != 0 && small >= size) {
+            return;
+        }
+        let e = &LIVE[slot];
+        e[0].store(p, Relaxed);
+        e[1].store(size, Relaxed);
+        e[2].store(tag, Relaxed);
+        e[3].store(LOOP.load(Relaxed), Relaxed);
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn live_del(p: usize) {
+        for e in LIVE.iter() {
+            if e[0].load(Relaxed) == p && e[1].load(Relaxed) != 0 {
+                e[1].store(0, Relaxed);
+                e[0].store(0, Relaxed);
+                return;
+            }
+        }
+    }
+    /// "8861 KiB SWF_LOAD (loop 12), ..." largest first. Allocation-free formatting is not needed here (report time).
+    pub fn live_line() -> String {
+        let mut v: [(usize, usize, usize); LIVE_N] = [(0, 0, 0); LIVE_N];
+        for (i, e) in LIVE.iter().enumerate() {
+            v[i] = (e[1].load(Relaxed), e[2].load(Relaxed), e[3].load(Relaxed));
+        }
+        v.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let parts: Vec<String> = v.iter().filter(|x| x.0 != 0).take(8)
+            .map(|&(z, t, l)| format!("{} KiB {} (loop {l})", z >> 10, ruffle_core::memtag::NAMES.get(t).copied().unwrap_or("?")))
+            .collect();
+        if parts.is_empty() { "none".into() } else { parts.join(", ") }
     }
     #[cold]
     #[inline(never)]
@@ -312,9 +426,19 @@ pub mod memprof {
         let g = wiiflash_gx::memtag::current();
         (if g != 0 { g } else { ruffle_core::memtag::current() }) as usize % N
     }
+    /// Mission 120 (M1): header size = alignment of the whole block. On the Wii a block aligned to at most 8 now gets
+    /// an 8-byte header, so it still goes through plain malloc like in the normal build (a 16-byte header forced
+    /// memalign(16) for EVERY block, which left ~113k 24-byte holes in Run 3 and made memprof fragmentation unlike the
+    /// normal build). PC unchanged (16).
+    #[cfg(target_os = "rvl-ios")]
+    pub const MIN_HDR: usize = 8;
+    #[cfg(not(target_os = "rvl-ios"))]
+    pub const MIN_HDR: usize = 16;
+    /// Mission 120: marker byte at user-3, so a heap walk can find the tag of any chunk (tools/m120_chunkowners.py).
+    pub const MARK: u8 = 0xA5;
     #[inline]
     pub fn off(align: usize) -> usize {
-        align.max(16)
+        align.max(MIN_HDR)
     }
     pub fn on_alloc(t: usize, n: usize) {
         let c = CUR[t].fetch_add(n, Relaxed) + n;
@@ -349,6 +473,42 @@ pub mod memprof {
         IN_TRACE.with(|g| g.set(false));
     }
     pub static TRACE_FRAME: AtomicUsize = Z;
+    /// Mission 120 (PC memory-profiler build only): backtraces of the first WIIFLASH_M120_TRACE_N (default 20)
+    /// allocations of at least WIIFLASH_M120_TRACE_MIN bytes (default 512) made under memtag WIIFLASH_M120_TRACE_TAG.
+    #[cfg(not(target_os = "rvl-ios"))]
+    pub static M120_TRACE: [AtomicUsize; 5] = [AtomicUsize::new(usize::MAX), Z, Z, Z, Z];
+    #[cfg(not(target_os = "rvl-ios"))]
+    pub fn m120_trace_init() {
+        let get = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        if std::env::var_os("WIIFLASH_M120_TRACE_TAG").is_some() {
+            M120_TRACE[0].store(get("WIIFLASH_M120_TRACE_TAG", usize::MAX), Relaxed);
+            M120_TRACE[1].store(get("WIIFLASH_M120_TRACE_MIN", 512), Relaxed);
+            M120_TRACE[2].store(get("WIIFLASH_M120_TRACE_N", 20), Relaxed);
+            M120_TRACE[3].store(get("WIIFLASH_M120_TRACE_EVERY", 1).max(1), Relaxed);
+        }
+    }
+    #[cfg(not(target_os = "rvl-ios"))]
+    pub fn m120_trace(tag: usize, size: usize) {
+        if tag != M120_TRACE[0].load(Relaxed) || size < M120_TRACE[1].load(Relaxed) || M120_TRACE[2].load(Relaxed) == 0 {
+            return;
+        }
+        if M120_TRACE[4].fetch_add(1, Relaxed) % M120_TRACE[3].load(Relaxed).max(1) != 0 {
+            return;
+        }
+        if IN_TRACE.with(|g| g.replace(true)) {
+            return;
+        }
+        M120_TRACE[2].fetch_sub(1, Relaxed);
+        // Mission 151R: the trace's own memory (symbolization) stays outside the M115 Wii model
+        super::m151r_host_scope(|| {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let keep: Vec<&str> = bt.lines().filter(|l| l.contains(": ") && !l.contains(": std::") && !l.contains(": core::") && !l.contains(": alloc::") && !l.contains("backtrace")).take(24).collect();
+        eprintln!("m120trace: alloc {size} tag {}
+{}", ruffle_core::memtag::NAMES[tag], keep.join("
+"));
+        });
+        IN_TRACE.with(|g| g.set(false));
+    }
     /// Mission 49 (PC memory-profiler build only): allocation event log for blocks of at least `EV_MIN` bytes
     /// (0 = off). Fixed static storage, no allocation inside the allocator. Entry: [kind 1 alloc / 2 free /
     /// 3 realloc, size (new size for realloc), old size, Rust live bytes after the event, tag].
@@ -421,10 +581,20 @@ pub fn m102_large_reserve() -> usize {
     return 0;
 }
 
+/// Mission 151R (PC): harness-only buffers stay outside the M115 Wii model (WIIFLASH_M151R_MODEL_HARNESS_IN=1 = the old
+/// behaviour, for comparisons with earlier model results).
+#[cfg(not(target_os = "rvl-ios"))]
+pub static M151R_MODEL_HARNESS_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// Mission 102 (PC): run a harness-only allocation outside the heap limit (see M102_EXCL_HARNESS).
 #[cfg(not(target_os = "rvl-ios"))]
 pub fn m102_harness_alloc<R>(f: impl FnOnce() -> R) -> R {
-    if !M102_EXCL_HARNESS.load(Relaxed) {
+    // Mission 138 (D): the scope also marks harness-only buffers for the fault injection (never refused there).
+    let excl = M102_EXCL_HARNESS.load(Relaxed);
+    // Mission 151R: also under the M115 Wii memory model. Before, the scope was skipped there, so the harness's own
+    // buffers (the captured audio grows ~172 KiB per second of game) lived inside the modelled Wii heap; a long model
+    // run then failed on a 12.5 MiB harness PCM resize (FPAW2, runs/m151r/m5-h4bt) and model fragmentation was skewed.
+    if !excl && !m138_fault::active() && !(M151R_MODEL_HARNESS_OUT.load(Relaxed) && wiimodel::ON.load(Relaxed)) {
         return f();
     }
     // Only the outermost scope records the net change (a nested scope is part of it).
@@ -432,9 +602,18 @@ pub fn m102_harness_alloc<R>(f: impl FnOnce() -> R) -> R {
     let before = CUR.load(Relaxed);
     let r = f();
     let after = CUR.load(Relaxed);
-    if outer {
+    if outer && excl {
         M102_HARNESS_BYTES.fetch_add(after.wrapping_sub(before), Relaxed);
     }
+    M102_IN_HARNESS.fetch_sub(1, Relaxed);
+    r
+}
+
+/// Mission 151R (PC diagnostic): run `f` with every allocation on the host allocator (outside the Wii model).
+#[cfg(not(target_os = "rvl-ios"))]
+pub fn m151r_host_scope<R>(f: impl FnOnce() -> R) -> R {
+    M102_IN_HARNESS.fetch_add(1, Relaxed);
+    let r = f();
     M102_IN_HARNESS.fetch_sub(1, Relaxed);
     r
 }
@@ -466,6 +645,228 @@ fn limit_use() -> usize {
 /// Mission 102: heap use as the limit sees it (heap_current() except in the opt-in PC mode above).
 pub fn heap_current_for_limit() -> usize {
     limit_use()
+}
+
+/// Mission 138 (D): PC-only allocation fault injection (never compiled for the Wii). It refuses REAL allocations made by
+/// the real engine paths, so a sweep of the game library shows which paths survive a refusal (fallible handling,
+/// recovery, deferral) and which end the program. Modes (PC harness environment, see player-host-run.rs):
+/// MAXBLOCK = refuse every request larger than N bytes (the Wii's "largest free block" stand-in: 287 KiB after SM63's
+/// level 1, 80 KiB in owner export 23); EXACT = refuse requests of exactly N bytes, LEFT times; EVERY = refuse every
+/// k-th request of at least MIN bytes. All are inactive before play-loop AFTER (the SWF body and the first frames load
+/// on a fresh heap on the Wii too), and inactive while the PC harness allocates its own buffers.
+#[cfg(not(target_os = "rvl-ios"))]
+pub mod m138_fault {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+    pub static MAXBLOCK: AtomicUsize = AtomicUsize::new(0);
+    pub static AFTER: AtomicUsize = AtomicUsize::new(0);
+    pub static EXACT: AtomicUsize = AtomicUsize::new(0);
+    pub static EXACT_LEFT: AtomicU32 = AtomicU32::new(0);
+    /// Mission 139 (J2): EXACT refuses only requests of this alignment (0 = any), e.g. 32 = GX texture buffers.
+    pub static EXACT_ALIGN: AtomicUsize = AtomicUsize::new(0);
+    pub static EVERY: AtomicU32 = AtomicU32::new(0);
+    pub static EVERY_MIN: AtomicUsize = AtomicUsize::new(0);
+    static EVERY_N: AtomicU32 = AtomicU32::new(0);
+    /// refusals made, their bytes, and the largest refused request
+    pub static REFUSED: AtomicU32 = AtomicU32::new(0);
+    pub static REFUSED_KIB: AtomicUsize = AtomicUsize::new(0);
+    pub static REFUSED_MAX: AtomicUsize = AtomicUsize::new(0);
+    /// Mission 144 (J1): SITE mode: requests of at least SITE_MIN bytes whose call stack contains the SITE text (a
+    /// function path, e.g. "decode_png") are counted (SITE_HITS: proof the path ran) and, after SITE_SKIP hits, refused
+    /// SITE_LEFT times. The stack is resolved per candidate request (slow: choose SITE_MIN accordingly); the check's own
+    /// allocations are not checked again.
+    pub static SITE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    pub static SITE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub static SITE_MIN: AtomicUsize = AtomicUsize::new(0);
+    pub static SITE_SKIP: AtomicU32 = AtomicU32::new(0);
+    pub static SITE_LEFT: AtomicU32 = AtomicU32::new(0);
+    /// [candidate requests checked, hits (stack matched), refused at the site]
+    pub static SITE_STATS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+    pub static SITE_LAST_HIT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! { static IN_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    /// Mission 155.2 (PC test): inside code that makes sure of its room first (a refusal between the check and the use
+    /// cannot happen on the single play thread; injected there it shows nothing).
+    fn prechecked() -> bool {
+        if IN_CHECK.with(|c| c.replace(true)) {
+            return true;
+        }
+        let s = std::backtrace::Backtrace::force_capture().to_string();
+        IN_CHECK.with(|c| c.set(false));
+        !s.contains("blocks_ok") && !s.contains("wiiflash_png_admit")
+            && ["png::", "miniz_oxide::", "::optimizer::", "new_utf8_bytes", "string::join", "BinaryData>::to_vec", "index_buffer_3d::upload_from_vector", "vtable::VTable>::init_vtable", "regexp::RegExp"].iter().any(|k| s.contains(k))
+    }
+    fn site_refuse(n: usize) -> bool {
+        if n < SITE_MIN.load(Relaxed) || IN_CHECK.with(|c| c.replace(true)) {
+            return false;
+        }
+        SITE_STATS[0].fetch_add(1, Relaxed);
+        let hit = {
+            let s = std::backtrace::Backtrace::force_capture().to_string();
+            let want = SITE.lock().map(|g| g.clone()).unwrap_or_default();
+            !want.is_empty() && s.contains(want.as_str())
+        };
+        IN_CHECK.with(|c| c.set(false));
+        if !hit {
+            return false;
+        }
+        let h = SITE_STATS[1].fetch_add(1, Relaxed) + 1;
+        SITE_LAST_HIT.store(n, Relaxed);
+        if h > SITE_SKIP.load(Relaxed) && SITE_LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)).is_ok() {
+            SITE_STATS[2].fetch_add(1, Relaxed);
+            return true;
+        }
+        false
+    }
+    /// Any injection mode set (also after the fatal hook cleared them: then false).
+    /// Mission 144 (J, PC): the measured run is over (the harness report follows): no further refusals. The counters
+    /// stay readable; the fatal hook stays installed.
+    pub fn stop() {
+        MAXBLOCK.store(0, Relaxed);
+        EXACT.store(0, Relaxed);
+        EXACT_LEFT.store(0, Relaxed);
+        EVERY.store(0, Relaxed);
+        SITE_ON.store(false, Relaxed);
+    }
+    pub fn active() -> bool {
+        (MAXBLOCK.load(Relaxed) | EXACT.load(Relaxed)) != 0 || EVERY.load(Relaxed) != 0 || SITE_ON.load(Relaxed)
+    }
+    /// Mission 148 (E1, PC only): census of large requests (WIIFLASH_M148_BIGLOG=<min bytes>): per call site (the first
+    /// engine frames of the stack) the count, largest and total bytes, first frame, and whether the request came through
+    /// a fallible path (a `try_` frame inside std/alloc, i.e. try_reserve / try_with_capacity / Box::try_new).
+    pub static BIG_MIN: AtomicUsize = AtomicUsize::new(0);
+    pub struct BigSite { pub key: String, pub count: u32, pub max: usize, pub total: u64, pub frame: usize, pub fallible: bool }
+    pub static BIG: std::sync::Mutex<Vec<BigSite>> = std::sync::Mutex::new(Vec::new());
+    fn big_note(n: usize) {
+        if IN_CHECK.with(|c| c.replace(true)) {
+            return;
+        }
+        let s = std::backtrace::Backtrace::force_capture().to_string();
+        let mut fallible = false;
+        let mut key = Vec::new();
+        for line in s.lines() {
+            let t = line.trim_start();
+            if t.starts_with("at ") {
+                continue;
+            }
+            let Some((_, f)) = t.split_once(": ") else { continue };
+            let f = f.trim_start_matches('<');
+            if f.starts_with("std::") || f.starts_with("core::") || f.starts_with("alloc::") || f.starts_with("__") || f.contains("m138_fault") || f.contains("m138_refuse") || f.contains("CountingAlloc")
+                || f.starts_with("wiiflash_memory_player::") && f.contains("alloc") && key.is_empty()
+                || f.starts_with("hashbrown::") || f.starts_with("backtrace")
+            {
+                // (try_allocate_in is also behind the infallible with_capacity: not a sign)
+                if key.is_empty() && (f.contains("try_reserve") || f.contains("try_with_capacity") || f.contains("try_new")) {
+                    fallible = true;
+                }
+                continue;
+            }
+            if key.is_empty() && f.rsplit("::").next().is_some_and(|last| last.starts_with("try_") || last.contains("_try_")) {
+                fallible = true; // the engine's own fallible helper
+            }
+            // drop the hash suffix
+            let f = f.rsplit_once("::h").filter(|(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())).map_or(f, |(a, _)| a);
+            key.push(f.to_string());
+            if key.len() == 6 {
+                break;
+            }
+        }
+        let key = key.join(" <- ");
+        let fr = super::m45::LOOP.load(Relaxed);
+        if let Ok(mut v) = BIG.lock() {
+            if let Some(e) = v.iter_mut().find(|e| e.key == key) {
+                e.count += 1;
+                e.max = e.max.max(n);
+                e.total += n as u64;
+                e.fallible &= fallible;
+            } else if v.len() < 2000 {
+                v.push(BigSite { key, count: 1, max: n, total: n as u64, frame: fr, fallible });
+            }
+        }
+        IN_CHECK.with(|c| c.set(false));
+    }
+    /// The census, largest request first (one line per site).
+    pub fn big_report() -> Vec<String> {
+        BIG_MIN.store(0, Relaxed); // M155.2: the report's own requests are not recorded (they waited for the lock held here)
+        let Ok(mut v) = BIG.lock() else { return Vec::new() };
+        v.sort_by(|a, b| b.max.cmp(&a.max));
+        v.iter().map(|e| format!("M148 big {} max {} KiB x{} total {} KiB first frame {} | {}",
+            if e.fallible { "FALLIBLE  " } else { "INFALLIBLE" }, e.max >> 10, e.count, e.total >> 10, e.frame, e.key)).collect()
+    }
+    #[inline]
+    pub fn refuse(n: usize, align: usize) -> bool {
+        let bm = BIG_MIN.load(Relaxed);
+        if bm != 0 && n >= bm && super::M102_IN_HARNESS.load(Relaxed) == 0 {
+            big_note(n);
+        }
+        let (mb, ex, ev) = (MAXBLOCK.load(Relaxed), EXACT.load(Relaxed), EVERY.load(Relaxed));
+        let site = SITE_ON.load(Relaxed);
+        if (mb | ex) == 0 && ev == 0 && !site {
+            return false;
+        }
+        if super::m45::LOOP.load(Relaxed) < AFTER.load(Relaxed) || super::M102_IN_HARNESS.load(Relaxed) != 0
+            || wiiflash_gx::soft::PC_DEVICE.load(Relaxed) != 0
+        {
+            return false;
+        }
+        if site && site_refuse(n) {
+            REFUSED.fetch_add(1, Relaxed);
+            REFUSED_KIB.fetch_add(n >> 10, Relaxed);
+            REFUSED_MAX.fetch_max(n, Relaxed);
+            return true;
+        }
+        let r = (mb != 0 && n > mb)
+            || (ex != 0 && n == ex && { let a = EXACT_ALIGN.load(Relaxed); a == 0 || a == align }
+                && EXACT_LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)).is_ok())
+            || (ev != 0 && n >= EVERY_MIN.load(Relaxed) && EVERY_N.fetch_add(1, Relaxed) % ev == ev - 1 && !prechecked());
+        if r {
+            REFUSED.fetch_add(1, Relaxed);
+            REFUSED_KIB.fetch_add(n >> 10, Relaxed);
+            REFUSED_MAX.fetch_max(n, Relaxed);
+        }
+        r
+    }
+
+    /// A refusal that reaches an infallible allocation prints "M138 FATAL alloc N B" and the call stack (then Rust aborts).
+    pub fn install_fatal_hook() {
+        std::alloc::set_alloc_error_hook(|l| {
+            MAXBLOCK.store(0, Relaxed);
+            EXACT.store(0, Relaxed);
+            EVERY.store(0, Relaxed);
+            SITE_ON.store(false, Relaxed);
+            let fr = super::m45::LOOP.load(Relaxed);
+            eprintln!("M138 FATAL alloc {} B align {} at frame {fr} (refused {} so far)", l.size(), l.align(), REFUSED.load(Relaxed));
+            println!("M138 FATAL alloc {} B align {} at frame {fr}", l.size(), l.align());
+            let s = std::backtrace::Backtrace::force_capture().to_string();
+            // frame lines are "  N: path"; drop file lines ("at ...") and std/core/alloc internals (not ruffle_core)
+            let internal = |x: &str| {
+                let f = x.trim_start().split_once(": ").map(|(_, f)| f.trim_start_matches('<')).unwrap_or("");
+                f.starts_with("std::") || f.starts_with("core::") || f.starts_with("alloc::")
+            };
+            // Mission 144 (J): every frame is listed (internal ones marked "~", e.g. a Vec generic or a trait impl on a
+            // std type), and the source line of each non-internal frame (an allocation inlined into a caller is found)
+            let mut show_at = false;
+            for line in s.lines().take(160) {
+                let t = line.trim_start();
+                if t.starts_with("at ") {
+                    if show_at {
+                        eprintln!("M138 stack      {t}");
+                    }
+                    show_at = false;
+                    continue;
+                }
+                let int = internal(line);
+                show_at = !int;
+                eprintln!("M138 stack {}{line}", if int { "~" } else { "" });
+            }
+        });
+    }
+}
+
+#[inline]
+fn m138_refuse(_n: usize, _align: usize) -> bool {
+    #[cfg(not(target_os = "rvl-ios"))]
+    return m138_fault::refuse(_n, _align);
+    #[allow(unreachable_code)]
+    false
 }
 
 #[inline]
@@ -573,7 +974,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         if m109_atrace::ON.load(Relaxed) {
             m109_atrace::record();
         }
-        if over_limit(l.size()) {
+        if over_limit(l.size()) || m138_refuse(l.size(), l.align()) {
             m45::failed(l.size(), l.align(), 1, 1, CUR.load(Relaxed), 0, 0);
             return std::ptr::null_mut();
         }
@@ -582,15 +983,22 @@ unsafe impl GlobalAlloc for CountingAlloc {
         if !p.is_null() {
             m45::m54_ev(1 | l.align() << 8, p as usize, l.size(), 0, 0);
         }
+        #[cfg(not(target_os = "rvl-ios"))]
+        m140::bt::on_alloc(p as usize, l.size()); // Mission 140 (A1, PC diagnostics)
         #[cfg(target_os = "rvl-ios")]
         if !p.is_null() {
             m98::on_alloc(p as usize, l.size());
+        }
+        #[cfg(all(feature = "census", target_os = "rvl-ios"))]
+        if !p.is_null() {
+            crate::m130::atrace::record(l.size());
         }
         if !p.is_null() {
             grow(l.size());
             m45::cls_add(l.size());
             if l.size() >= m45::BIG {
                 m45::big(l.size(), l.align(), 1, CUR.load(Relaxed));
+                m45::live_add(p as usize, l.size());
             }
         } else {
             m45::failed(l.size(), l.align(), 1, 2, CUR.load(Relaxed), 0, 0);
@@ -599,7 +1007,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
     #[cfg(not(feature = "memprof"))]
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        if over_limit(l.size()) {
+        if over_limit(l.size()) || m138_refuse(l.size(), l.align()) {
             m45::failed(l.size(), l.align(), 2, 1, CUR.load(Relaxed), 0, 0);
             return std::ptr::null_mut();
         }
@@ -608,15 +1016,22 @@ unsafe impl GlobalAlloc for CountingAlloc {
         if !p.is_null() {
             m45::m54_ev(2 | l.align() << 8, p as usize, l.size(), 0, 0);
         }
+        #[cfg(not(target_os = "rvl-ios"))]
+        m140::bt::on_alloc(p as usize, l.size()); // Mission 140 (A1, PC diagnostics)
         #[cfg(target_os = "rvl-ios")]
         if !p.is_null() {
             m98::on_alloc(p as usize, l.size());
+        }
+        #[cfg(all(feature = "census", target_os = "rvl-ios"))]
+        if !p.is_null() {
+            crate::m130::atrace::record(l.size());
         }
         if !p.is_null() {
             grow(l.size());
             m45::cls_add(l.size());
             if l.size() >= m45::BIG {
                 m45::big(l.size(), l.align(), 2, CUR.load(Relaxed));
+                m45::live_add(p as usize, l.size());
             }
         } else {
             m45::failed(l.size(), l.align(), 2, 2, CUR.load(Relaxed), 0, 0);
@@ -630,8 +1045,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
         unsafe { dmaregion::dealloc(p, l) };
         #[cfg(not(target_os = "rvl-ios"))]
         m45::m54_ev(4 | l.align() << 8, 0, 0, p as usize, l.size());
+        #[cfg(not(target_os = "rvl-ios"))]
+        m140::bt::on_free(p as usize, l.size()); // Mission 140 (A1, PC diagnostics)
         CUR.fetch_sub(l.size(), Relaxed);
         m45::cls_sub(l.size());
+        if l.size() >= m45::BIG {
+            m45::live_del(p as usize);
+        }
         #[cfg(not(target_os = "rvl-ios"))]
         if l.size() >= m45::BIG {
             m45::m52_call(4, l.size(), l.align(), CUR.load(Relaxed));
@@ -639,7 +1059,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
     #[cfg(not(feature = "memprof"))]
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        if new > l.size() && over_limit(new - l.size()) {
+        if new > l.size() && (over_limit(new - l.size()) || m138_refuse(new, l.align())) {
             m45::failed(new, l.align(), 3, 1, CUR.load(Relaxed), l.size(), p as usize);
             return std::ptr::null_mut();
         }
@@ -648,14 +1068,29 @@ unsafe impl GlobalAlloc for CountingAlloc {
         if !q.is_null() {
             m45::m54_ev(3 | l.align() << 8, q as usize, new, p as usize, l.size());
         }
+        #[cfg(not(target_os = "rvl-ios"))]
+        if !q.is_null() {
+            m140::bt::on_free(p as usize, l.size()); // Mission 140 (A1, PC diagnostics)
+            m140::bt::on_alloc(q as usize, new);
+        }
         #[cfg(target_os = "rvl-ios")]
         if !q.is_null() {
             m98::on_free(p as usize, l.size());
             m98::on_alloc(q as usize, new);
         }
+        #[cfg(all(feature = "census", target_os = "rvl-ios"))]
+        if !q.is_null() {
+            crate::m130::atrace::record(new);
+        }
         if !q.is_null() {
             m45::cls_sub(l.size());
             m45::cls_add(new);
+            if l.size() >= m45::BIG {
+                m45::live_del(p as usize);
+            }
+            if new >= m45::BIG {
+                m45::live_add(q as usize, new);
+            }
             if new >= l.size() {
                 grow(new - l.size());
                 if new >= m45::BIG {
@@ -683,7 +1118,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         let o = memprof::off(l.align());
         let t = unsafe { *p.sub(1) } as usize % memprof::N;
         let e = unsafe { *p.sub(2) } as usize % memprof::EPOCHS;
-        unsafe { dmaregion::dealloc(p.sub(o), Layout::from_size_align_unchecked(l.size() + o, l.align().max(16))) }; // M57: region-aware (PC memprof only)
+        unsafe { dmaregion::dealloc(p.sub(o), Layout::from_size_align_unchecked(l.size() + o, l.align().max(memprof::MIN_HDR))) }; // M57: region-aware (PC memprof only)
         CUR.fetch_sub(l.size(), Relaxed);
         memprof::on_free(t, l.size());
         memprof::ep_free(e, t, l.size());
@@ -699,7 +1134,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         }
         let o = memprof::off(l.align());
         let t = unsafe { *p.sub(1) } as usize % memprof::N;
-        let old = unsafe { Layout::from_size_align_unchecked(l.size() + o, l.align().max(16)) };
+        let old = unsafe { Layout::from_size_align_unchecked(l.size() + o, l.align().max(memprof::MIN_HDR)) };
         let q = unsafe { dmaregion::realloc(p.sub(o), old, new + o) };
         if q.is_null() {
             return q;
@@ -735,7 +1170,7 @@ impl CountingAlloc {
             return std::ptr::null_mut();
         }
         let o = memprof::off(l.align());
-        let Ok(full) = Layout::from_size_align(l.size() + o, l.align().max(16)) else {
+        let Ok(full) = Layout::from_size_align(l.size() + o, l.align().max(memprof::MIN_HDR)) else {
             return std::ptr::null_mut();
         };
         let base = unsafe { dmaregion::alloc(full, zero) };
@@ -745,8 +1180,11 @@ impl CountingAlloc {
         let p = unsafe { base.add(o) };
         let t = memprof::tag();
         let e = memprof::epoch();
+        #[cfg(not(target_os = "rvl-ios"))]
+        memprof::m120_trace(t, l.size());
         unsafe { *p.sub(1) = t as u8 };
         unsafe { *p.sub(2) = e as u8 };
+        unsafe { *p.sub(3) = memprof::MARK };
         memprof::on_alloc(t, l.size());
         memprof::ep_alloc(e, t, l.size());
         memprof::BLOCKS.fetch_add(1, Relaxed);
@@ -918,7 +1356,7 @@ pub fn parse_movie(data: &[u8], url: String) -> Result<(SwfMovieData, MovieInfo)
         height: m.height().to_pixels(),
         compression,
         file_bytes,
-        swf_bytes: m.data().len(),
+        swf_bytes: m.wiiflash_logical_len(), // Mission 149: the original body size
     };
     Ok((m, info))
 }
@@ -1114,8 +1552,11 @@ pub fn load_movie_from<F: std::io::Read>(
         let inflated = inflated.map_err(|e| ("parsing the SWF", e))?;
         temp_bytes = inflated.len();
         // Ruffle copies it into its own block, which it cannot allocate fallibly: ask for that block first, while the
-        // intermediate copy is still held, so a shortage is a load error instead of a crash.
-        if Vec::<u8>::new().try_reserve_exact(inflated.len()).is_err() {
+        // intermediate copy is still held, so a shortage is a load error instead of a crash. Mission 149: a segmented
+        // body (swf::wiiflash_seg, from_data) needs no such block (its blocks are fallible, at most one tag or pool).
+        let seg = swf::wiiflash_seg::ON.load(std::sync::atomic::Ordering::Relaxed)
+            && inflated.len() >= swf::wiiflash_seg::MIN_BODY.load(std::sync::atomic::Ordering::Relaxed);
+        if !seg && Vec::<u8>::new().try_reserve_exact(inflated.len()).is_err() {
             return Err(("checking free memory", format!(
                 "not enough memory in one piece: the uncompressed SWF needs a second {} KiB block while it is copied{}",
                 inflated.len() / 1024, largest_block_note())));
@@ -1154,7 +1595,7 @@ pub fn load_movie_from<F: std::io::Read>(
         height: movie.height().to_pixels(),
         compression: head.compression,
         file_bytes: hr.bytes as usize,
-        swf_bytes: movie.data().len(),
+        swf_bytes: movie.wiiflash_logical_len(), // Mission 149: the original body size (segmented or not)
     };
     Ok(StreamedMovie { movie, info, sha256: hr.sha.finish(), temp_bytes })
 }
@@ -1163,6 +1604,13 @@ pub fn load_movie_from<F: std::io::Read>(
 /// loading, before the player is built. None = the body is already shared (nothing changed).
 pub fn m118_media(movie: &mut SwfMovieData, sha256: &str) -> Option<spill::Report> {
     let _memtag = ruffle_core::memtag::scope(ruffle_core::memtag::SWF_LOAD);
+    if movie.wiiflash_segs().is_some() {
+        // Mission 149 (A): a segmented body (core + out-of-line segments)
+        let (core, segs) = movie.wiiflash_seg_body_mut()?;
+        let r = spill::compact_seg(core, segs, sha256);
+        swf::wiiflash_pack::pack_root(core, segs); // Mission 156 (E1)
+        return Some(r);
+    }
     let body = movie.wiiflash_body_mut()?;
     Some(spill::compact(body, sha256))
 }
@@ -1218,6 +1666,7 @@ pub struct Built {
 impl Built {
     pub fn run_loads(&mut self) {
         let _memtag = ruffle_core::memtag::scope(ruffle_core::memtag::LOADER);
+        ruffle_core::loader::wiiflash_m144_retry::wake_frame(); // Mission 144 (J): memory-refused loads retry
         self.loads.run();
     }
 }

@@ -1,4 +1,29 @@
-use crate::bitmap::bitmap_data::{BitmapData, BitmapRawData};
+use crate::bitmap::bitmap_data::{BitmapData, BitmapRawData, Color};
+
+/// Mission 125 (lazybands): true when destination row `y` lies in a band that is not made yet (every pixel = its fill
+/// colour) and `f(fill, source pixel)` (the value the copy would store) equals the fill colour for every source pixel:
+/// the copy would not change the row.
+#[inline]
+fn m125_unchanged(dest: &BitmapRawData<'_>, y: u32, src: &[Color], f: impl Fn(Color, Color) -> Color) -> bool {
+    let Some(fill) = dest.m125_unmade_row_fill(y) else { return false };
+    if src.iter().all(|&s| f(fill, s) == fill) {
+        crate::bitmap::bitmap_data::WIIFLASH_M125_LAZYBAND_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+/// Mission 123 (E): `width` pixels of destination row `y` from `x`: in the written bands when `banded`, else in the
+/// contiguous buffer.
+#[inline]
+pub(crate) fn m123_dest_row<'a>(dest: &'a mut BitmapRawData<'_>, banded: bool, y: u32, x: u32, width: usize) -> &'a mut [Color] {
+    if banded && let Some(b) = dest.m123_rows_mut() {
+        crate::bitmap::bitmap_data::WIIFLASH_M123_WBAND_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return &mut b.row_mut(y)[x as usize..x as usize + width];
+    }
+    let s = (x + y * dest.width()) as usize;
+    &mut dest.raw_pixels_mut()[s..s + width]
+}
 use gc_arena::Mutation;
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::PixelRegion;
@@ -11,23 +36,39 @@ pub fn copy_on_cpu<'gc>(
     source_region: PixelRegion,
     dest_region: PixelRegion,
     mut blend: bool,
-) {
+) -> bool {
     if !source.transparency() {
         // We don't need to blend if we're copying an opaque texture, the alpha would be 255 anyway
         blend = false;
     }
     if !blend && source.ptr_eq(dest) && source_region == dest_region {
         // Copying the same area of self to self, noop
-        return;
+        return true;
     }
 
     let dest_is_source = source.ptr_eq(dest);
     let mut dest = dest.sync(renderer).borrow_mut(context);
+    // Mission 139 (B2): the destination rows' memory (pixel buffer or written bands) made fallibly first: refused =
+    // nothing copied (M138: a refused band in the middle of the copy was fatal, Canabalt 32,640 B).
+    // A copy within one bitmap writes through its whole pixel buffer (set_pixel32_raw).
+    let prepared = if dest_is_source && crate::bitmap::bitmap_data::m148_on() {
+        // Mission 148: a large bitmap copies within its row bands (the destination rows made fallibly)
+        dest.m148_prepare_rows(dest_region.y_min, dest_region.y_max)
+    } else if dest_is_source {
+        !crate::wiiflash_m139::B_ON.load(std::sync::atomic::Ordering::Relaxed) || dest.m139_try_pixels()
+    } else {
+        dest.m139_prepare_write(dest_region.y_min, dest_region.y_max)
+    };
+    if !prepared {
+        return false;
+    }
 
     if dest_is_source {
         copy_on_cpu_self(&mut dest, source_region, dest_region, blend);
     } else {
         let source = source.read_area(source_region, renderer);
+        // Mission 123 (E): a large destination without a pixel buffer is written in row bands
+        let banded = dest.m123_rows_mut().is_some();
 
         if !blend && (dest.transparency() || !source.transparency()) {
             // Copying (not blending) anything to a transparent texture,
@@ -39,18 +80,38 @@ pub fn copy_on_cpu<'gc>(
                 && dest_region.height() == dest.height()
                 && dest_region.width() == source.width()
                 && dest_region.height() == source.height()
+                && source.m123_src_bands().is_none()
+                && !banded
             {
                 // Copying an entire texture that's the same size and type? Just replace the whole thing
                 dest.raw_pixels_mut().copy_from_slice(source.raw_pixels());
             } else {
                 let width = dest_region.width() as usize;
-                for y in 0..dest_region.height() {
-                    let src_start =
-                        (source_region.x_min + (source_region.y_min + y) * source.width()) as usize;
-                    let dest_start =
-                        (dest_region.x_min + (dest_region.y_min + y) * dest.width()) as usize;
-                    dest.raw_pixels_mut()[dest_start..dest_start + width]
-                        .copy_from_slice(&source.raw_pixels()[src_start..src_start + width]);
+                // Mission 131 (D1b): full-width plain copy between banded bitmaps of equal width: whole bands shared
+                let full = banded
+                    && dest_region.x_min == 0
+                    && source_region.x_min == 0
+                    && width as u32 == dest.width()
+                    && width as u32 == source.width();
+                let h = dest_region.height();
+                let mut y = 0;
+                while y < h {
+                    if full
+                        && let Some(n) =
+                            dest.m131_share_rows_from(&*source, dest_region.y_min + y, source_region.y_min + y, h - y)
+                    {
+                        y += n;
+                        continue;
+                    }
+                    // Mission 123: the source row (row bands of a never-written library image, else its buffer)
+                    let x0 = source_region.x_min as usize;
+                    let src_row = &source.m123_row(source_region.y_min + y)[x0..x0 + width];
+                    // Mission 125 (lazybands): a row of a band not made yet whose copy changes no pixel is left alone
+                    if !(banded && m125_unchanged(&dest, dest_region.y_min + y, src_row, |_, s| s)) {
+                        m123_dest_row(&mut dest, banded, dest_region.y_min + y, dest_region.x_min, width)
+                            .copy_from_slice(src_row);
+                    }
+                    y += 1;
                 }
             }
         } else {
@@ -65,8 +126,29 @@ pub fn copy_on_cpu<'gc>(
                     (source_region.x_min + (source_region.y_min + y) * source.width()) as usize;
                 let dest_start =
                     (dest_region.x_min + (dest_region.y_min + y) * dest.width()) as usize;
-                let dest_row = &mut dest.raw_pixels_mut()[dest_start..dest_start + width];
-                let src_row = &source.raw_pixels()[src_start..src_start + width];
+                let _ = dest_start;
+                // Mission 123: the source row (row bands of a never-written library image, else its buffer)
+                let _ = src_start;
+                let x0 = source_region.x_min as usize;
+                let src_row = &source.m123_row(source_region.y_min + y)[x0..x0 + width];
+                // Mission 125 (lazybands): the same per-pixel result as below, evaluated on the fill colour; a row
+                // that would change no pixel of a band not made yet is left alone
+                if banded
+                    && m125_unchanged(&dest, dest_region.y_min + y, src_row, |d, s| {
+                        if blend {
+                            let mut c = d.blend_over(&s);
+                            if opaque {
+                                c = c.with_alpha(255);
+                            }
+                            c
+                        } else {
+                            s.to_un_multiplied_alpha().with_alpha(255)
+                        }
+                    })
+                {
+                    continue;
+                }
+                let dest_row = m123_dest_row(&mut dest, banded, dest_region.y_min + y, dest_region.x_min, width);
                 if blend {
                     // Keep the `opaque` check inside the loop: LLVM if-converts it and
                     // vectorizes the whole body, measurably better than two split loops.
@@ -90,6 +172,7 @@ pub fn copy_on_cpu<'gc>(
     }
 
     dest.set_cpu_dirty(context, dest_region);
+    true
 }
 
 /// Copies `source_region` to `dest_region` within the same bitmap.
@@ -168,6 +251,35 @@ fn copy_on_cpu_self_no_blend(
 ) {
     let width = dest_region.width() as usize;
     let bitmap_width = data.width();
+
+    // Mission 148: a bitmap kept in row bands copies row by row through one row-sized buffer (the same order of rows,
+    // and within a row the same result as copy_within): no contiguous pixel buffer
+    if crate::bitmap::bitmap_data::m148_on() && data.m148_bands_mut().is_some() {
+        let mut tmp: Vec<Color> = Vec::new();
+        if tmp.try_reserve_exact(width).is_err() {
+            crate::bitmap::bitmap_data::WIIFLASH_M148_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        crate::bitmap::bitmap_data::WIIFLASH_M148_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut copy_row_banded = |y: u32| {
+            let (sx, sy) = (source_region.x_min, source_region.y_min + y);
+            tmp.clear();
+            tmp.extend_from_slice(&data.m123_row(sy)[sx as usize..sx as usize + width]);
+            data.m148_row_mut(dest_region.y_min + y, dest_region.x_min, dest_region.x_min + width as u32)
+                .copy_from_slice(&tmp);
+        };
+        let height = dest_region.height();
+        if reverse {
+            for y in (0..height).rev() {
+                copy_row_banded(y);
+            }
+        } else {
+            for y in 0..height {
+                copy_row_banded(y);
+            }
+        }
+        return;
+    }
 
     let mut copy_row = |y: u32| {
         let src_start = (source_region.x_min + (source_region.y_min + y) * bitmap_width) as usize;

@@ -1,6 +1,9 @@
 //! Array support types
 
+use crate::avm2::Error;
+use crate::avm2::activation::Activation;
 use crate::avm2::value::Value;
+use crate::avm2::vector::{m1552_copy, m1552_room};
 use gc_arena::Collect;
 use std::collections::BTreeMap;
 
@@ -91,6 +94,41 @@ impl<'gc> ArrayStorage<'gc> {
         }
     }
 
+    /// Mission 155.2 (H): room for `more` pushed or inserted elements, fallibly (Error #1000, nothing changed).
+    /// A sparse array needs none (small map nodes).
+    #[inline]
+    pub fn m1552_room(&mut self, more: usize, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
+        match self {
+            ArrayStorage::Dense { storage, .. } => m1552_room(activation, storage, more),
+            ArrayStorage::Sparse { .. } => Ok(()),
+        }
+    }
+
+    /// The same for `set(item, ..)` and `set_length(item + 1)`; an array that turns sparse there needs none.
+    #[inline]
+    pub fn m1552_room_for(&mut self, item: usize, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
+        match self {
+            ArrayStorage::Dense { storage, occupied_count } if item >= storage.len() => {
+                if Self::should_convert_to_sparse(item + 1, *occupied_count) {
+                    return Ok(());
+                }
+                let more = item + 1 - storage.len();
+                m1552_room(activation, storage, more)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A copy whose dense store is requested fallibly.
+    pub fn m1552_clone(&self, activation: &mut Activation<'_, 'gc>) -> Result<Self, Error<'gc>> {
+        match self {
+            ArrayStorage::Dense { storage, occupied_count } => {
+                Ok(ArrayStorage::Dense { storage: m1552_copy(activation, storage)?, occupied_count: *occupied_count })
+            }
+            ArrayStorage::Sparse { .. } => Ok(self.clone()),
+        }
+    }
+
     /// Convert a set of arguments into array storage.
     pub fn from_args(values: &[Value<'gc>]) -> Self {
         Self::from_iter(values.iter().copied())
@@ -176,6 +214,8 @@ impl<'gc> ArrayStorage<'gc> {
                             storage.insert(item, value);
                         }
                     } else {
+                        let more = item + 1 - storage.len();
+                        crate::wiiflash_m127::grow(storage, more); // Mission 127 (C3)
                         storage.resize(item + 1, None);
                         storage[item] = Some(value);
                         *occupied_count += 1;
@@ -296,6 +336,7 @@ impl<'gc> ArrayStorage<'gc> {
                 storage,
                 occupied_count,
             } => {
+                crate::wiiflash_m127::grow(storage, 1); // Mission 127 (C3)
                 storage.push(Some(item));
                 *occupied_count += 1;
             }
@@ -532,6 +573,28 @@ impl<'gc> ArrayStorage<'gc> {
                 }
             }
         }
+    }
+
+    /// Mission 155.2 (H): `splice` whose room is requested first, fallibly (on refusal nothing was moved).
+    pub fn m1552_splice(
+        &mut self,
+        start: usize,
+        delete_count: usize,
+        items: &[Value<'gc>],
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<ArrayStorage<'gc>, Error<'gc>> {
+        if let ArrayStorage::Dense { storage, occupied_count } = self {
+            let del = delete_count.min(storage.len() - start);
+            m1552_room(activation, storage, items.len().saturating_sub(del))?;
+            let mut removed = Vec::new();
+            m1552_room(activation, &mut removed, del)?;
+            removed.extend(storage.splice(start..start + del, items.iter().map(|i| Some(*i))));
+            let removed = ArrayStorage::from_storage(removed);
+            let ArrayStorage::Dense { occupied_count: gone, .. } = &removed else { unreachable!() };
+            *occupied_count = *occupied_count + items.len() - gone;
+            return Ok(removed);
+        }
+        Ok(self.splice(start, delete_count, items))
     }
 
     pub fn splice(

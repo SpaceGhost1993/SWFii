@@ -72,8 +72,18 @@ where
             return Ok(false);
         }
 
-        let tag_slice = &reader.get_ref()[..tag_len];
+        let mut tag_slice = &reader.get_ref()[..tag_len];
         let end_slice = &reader.get_ref()[tag_len..];
+        let mut tag_code = tag_code;
+        // WiiFlash Mission 149 (A2): a marker of a segmented body stands for a definition tag stored out of line: the
+        // callback gets that tag's own code and its payload (one contiguous slice inside its segment). The stream
+        // position afterwards is the marker's end, so every timeline position stays inside this stream.
+        if tag_code == swf::wiiflash_seg::MARKER_CODE {
+            if let Some((code, _, payload)) = reader.wiiflash_segs().and_then(|g| g.resolve(tag_slice)) {
+                tag_code = code;
+                tag_slice = payload;
+            }
+        }
         if let Some(tag) = TagCode::from_u16(tag_code) {
             *reader.get_mut() = tag_slice;
             let result = tag_callback(reader, tag);

@@ -14,7 +14,7 @@ import os
 # Mission 99: WIIFLASH_VARIANT=lto packages out/lto/boot.dol as SD:/apps/SWFii-avm1-m116-lto in out/sd-lto.
 VAR = os.environ.get('WIIFLASH_VARIANT', '')
 sd = here / 'out' / ('sd-' + VAR if VAR else 'sd')
-app = sd / 'apps' / ('SWFii' if VAR == 'tester' else 'SWFii-avm1-m118-' + VAR if VAR else 'SWFii-avm1-m118')  # M116 P1: tester = SWFii
+app = sd / 'apps' / ('SWFii' if VAR in ('tester', 'public', 'compact') else 'SWFii-avm1-m156-' + VAR if VAR else 'SWFii-avm1-m156')  # M116 P1: tester = SWFii
 APPNAME = app.name
 import sys as _sys
 _sys.path.insert(0, str(here / 'tools'))  # Mission 116.1 (H9): meta.xml version from VERSION.toml
@@ -25,7 +25,7 @@ assert _VERSION['build_id'].encode() in (here / 'out' / VAR / 'boot.dol' if VAR 
 # no argv[0]) must be this build's folder. Until M110 the theme/browser/mapping folders were hard-coded and drifted.
 import re as _re
 _af = _re.search(r'pub const APP_FOLDER: &str = "([^"]+)";', (here / 'src' / 'appdir.rs').read_text(encoding='utf-8'))
-assert _af and _af.group(1) == 'SWFii-avm1-m118', f'src/appdir.rs APP_FOLDER {_af and _af.group(1)} != SWFii-avm1-m118'
+assert _af and _af.group(1) == 'SWFii-avm1-m156', f'src/appdir.rs APP_FOLDER {_af and _af.group(1)} != SWFii-avm1-m156'
 wf = sd / 'wiiflash'
 for d in (app, wf):
     assert d.resolve().is_relative_to(sd.resolve()) and d.resolve() != sd.resolve()
@@ -145,7 +145,7 @@ for f in ('tools/wiiflash_receiver.py', 'tools/mock_wii_sender.py', 'tools/wfb_t
     shutil.copy2(here / f, wf / 'diagnostics/pc-tools' / Path(f).name)
 (app / 'meta.xml').write_text('''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <app version="1">
-  <name>SWFii''' + ({'lto': ' (LTO test)', 'cgu1': ' M106 cgu1', 'cgu16': ' M107 cgu16', 'tester': ''}.get(VAR, '') if VAR else '') + '''</name>
+  <name>SWFii''' + ({'lto': ' (LTO test)', 'cgu1': ' M106 cgu1', 'cgu16': ' M107 cgu16', 'tester': '', 'public': '', 'compact': ' (compact test)'}.get(VAR, '') if VAR else '') + '''</name>
   <coder>SWFii project</coder>
   <version>''' + _VERSION['meta_version'] + '''</version>
   <short_description>SWFii is a Flash player for the Nintendo Wii. Play your favorite Flash games using Wii Remotes, Classic Controllers, GameCube controllers, or a USB keyboard.</short_description>

@@ -48,7 +48,8 @@ macro_rules! make_lock_wrapper {
         $(
         impl<T> $locked_type<T> {
             #[inline]
-            pub fn new(t: T) -> $locked_type<T> {
+            // WiiFlash Mission 130 (C1b): const (std's Cell/RefCell/OnceCell constructors are const)
+            pub const fn new(t: T) -> $locked_type<T> {
                 Self { cell: $unlocked_type::new(t) }
             }
 

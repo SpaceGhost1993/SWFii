@@ -23,6 +23,56 @@ pub enum Error {
 
     #[error("Invalid channels")]
     InvalidChannels,
+
+    /// WiiFlash Mission 138 (B): the decoder's state could not be allocated (memory refused): the sound is not started.
+    #[error("Not enough memory for an MP3 decoder")]
+    Memory,
+}
+
+/// WiiFlash Mission 138 (B): symphonia allocates the MP3 decoder's state (about 22 KiB for layer III, plus the reader's
+/// and the sample buffers) infallibly. A fallible probe of that size first (freed at once, so the decoder takes the same
+/// block right after) turns a refusal into `Error::Memory` (the sound does not start, counted) instead of a FATAL.
+/// Switch: follows `wiiflash_m138::OPTIONAL_ON` (m138-optional-off.txt = M137 behaviour).
+fn m138_room() -> Result<(), Error> {
+    m138_room_of(32 << 10)
+}
+
+/// The probe for `bytes` (also used for the media stream's 64 KiB read buffer, made before the decoder).
+fn m138_room_of(bytes: usize) -> Result<(), Error> {
+    if !crate::wiiflash_m138::OPTIONAL_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let mut v: Vec<u8> = Vec::new();
+    if v.try_reserve_exact(bytes).is_err() {
+        crate::wiiflash_m138::SOUND_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(Error::Memory);
+    }
+    Ok(())
+}
+
+/// WiiFlash Mission 141 (G): the media stream with its 64 KiB ring allocated fallibly (symphonia-core-m102 try_new); a
+/// refusal is a refused sound (M138/M139: AVM1 Sound objects then complete silently on time), never an abort.
+fn m141_stream(source: Box<dyn io::MediaSource>) -> Result<io::MediaSourceStream, Error> {
+    match io::MediaSourceStream::try_new(source, Default::default()) {
+        Some(s) => Ok(s),
+        None => {
+            crate::wiiflash_m138::SOUND_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(Error::Memory)
+        }
+    }
+}
+
+/// WiiFlash Mission 141 (G): the MP3 decoder; its 22,064 B Layer 3 state is allocated fallibly (symphonia-bundle-mp3-m139),
+/// a refusal becomes Error::Memory like the stream's.
+fn m141_make(codec_params: &codecs::CodecParameters) -> Result<Box<dyn codecs::Decoder>, Error> {
+    match symphonia::default::get_codecs().make(codec_params, &Default::default()) {
+        Ok(d) => Ok(d),
+        Err(symphonia::core::errors::Error::LimitError(m)) if m.contains("WiiFlash M141") => {
+            crate::wiiflash_m138::SOUND_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(Error::Memory)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub struct Mp3Decoder {
@@ -41,11 +91,13 @@ impl Mp3Decoder {
 
     pub fn new<R: 'static + Read + Send + Sync>(reader: R) -> Result<Self, Error> {
         let source = Box::new(io::ReadOnlySource::new(reader)) as Box<dyn io::MediaSource>;
-        let source = io::MediaSourceStream::new(source, Default::default());
+        m138_room_of(64 << 10)?; // WiiFlash Mission 138: the stream's 64 KiB read buffer
+        let source = m141_stream(source)?;
         let reader = SymphoniaMpaReader::try_new(source, &Default::default())?;
         let track = reader.default_track().ok_or(Error::NoDefaultTrack)?;
         let codec_params = track.codec_params.clone();
-        let decoder = symphonia::default::get_codecs().make(&codec_params, &Default::default())?;
+        m138_room()?;
+        let decoder = m141_make(&codec_params)?;
         let sample_rate = codec_params.sample_rate.ok_or(Error::InvalidSampleRate)?;
         let channels = codec_params.channels.ok_or(Error::InvalidChannels)?;
         Ok(Mp3Decoder {
@@ -66,11 +118,39 @@ impl Mp3Decoder {
         reader: Cursor<R>,
     ) -> Result<Self, Error> {
         let source = Box::new(reader) as Box<dyn io::MediaSource>;
-        let source = io::MediaSourceStream::new(source, Default::default());
+        m138_room_of(64 << 10)?; // WiiFlash Mission 138: the stream's 64 KiB read buffer
+        let source = m141_stream(source)?;
         let reader = SymphoniaMpaReader::try_new(source, &Default::default())?;
         let track = reader.default_track().ok_or(Error::NoDefaultTrack)?;
         let codec_params = track.codec_params.clone();
-        let decoder = symphonia::default::get_codecs().make(&codec_params, &Default::default())?;
+        m138_room()?;
+        let decoder = m141_make(&codec_params)?;
+        let sample_rate = codec_params.sample_rate.ok_or(Error::InvalidSampleRate)?;
+        let channels = codec_params.channels.ok_or(Error::InvalidChannels)?;
+        Ok(Mp3Decoder {
+            reader,
+            decoder,
+            sample_buf: audio::SampleBuffer::new(
+                Self::SAMPLE_BUFFER_DURATION,
+                audio::SignalSpec::new(sample_rate, channels),
+            ),
+            cur_sample: 0,
+            num_channels: channels.count() as u8,
+            sample_rate: sample_rate as u16,
+            stream_ended: false,
+        })
+    }
+
+    /// WiiFlash Mission 119 (S2): the seekable decoder of `new_seekable`, over any media source (an MP3 file on the SD
+    /// card read in pieces) instead of bytes in memory. Same reader, decoder and buffers, so the same samples.
+    pub fn new_from_source(source: Box<dyn io::MediaSource>) -> Result<Self, Error> {
+        m138_room_of(64 << 10)?; // WiiFlash Mission 138: the stream's 64 KiB read buffer
+        let source = m141_stream(source)?;
+        let reader = SymphoniaMpaReader::try_new(source, &Default::default())?;
+        let track = reader.default_track().ok_or(Error::NoDefaultTrack)?;
+        let codec_params = track.codec_params.clone();
+        m138_room()?;
+        let decoder = m141_make(&codec_params)?;
         let sample_rate = codec_params.sample_rate.ok_or(Error::InvalidSampleRate)?;
         let channels = codec_params.channels.ok_or(Error::InvalidChannels)?;
         Ok(Mp3Decoder {
@@ -183,10 +263,32 @@ impl Decoder for Mp3Decoder {
     }
 }
 
+/// WiiFlash Mission 119 (S2): `mp3_metadata` (plus the channel count) from any media source. With a seekable source
+/// that reports its length, symphonia reads exactly what it reads from a `Cursor` over the same bytes (the first frame,
+/// a Xing/Info/VBRI header or 16 frame headers for the bitrate estimate), so the length is the same.
+pub fn mp3_metadata_from_source(source: Box<dyn io::MediaSource>) -> Result<(Mp3Metadata, u8), Error> {
+    let source = m141_stream(source)?;
+    let reader = SymphoniaMpaReader::try_new(source, &Default::default())?;
+    let track = reader.default_track().ok_or(Error::NoDefaultTrack)?;
+    let num_sample_frames = track.codec_params.n_frames.unwrap_or_default() as u32;
+    let sample_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or(Error::InvalidSampleRate)? as u16;
+    let channels = track.codec_params.channels.ok_or(Error::InvalidChannels)?.count() as u8;
+    Ok((
+        Mp3Metadata {
+            num_sample_frames,
+            sample_rate,
+        },
+        channels,
+    ))
+}
+
 /// Returns the sample rate and length of the given MP3.
 pub fn mp3_metadata(data: &std::sync::Arc<[u8]>) -> Result<Mp3Metadata, Error> {
     let source =
-        io::MediaSourceStream::new(Box::new(Cursor::new(data.clone())), Default::default());
+        m141_stream(Box::new(Cursor::new(data.clone())))?;
     let reader = SymphoniaMpaReader::try_new(source, &Default::default())?;
     let track = reader.default_track().ok_or(Error::NoDefaultTrack)?;
     let num_sample_frames = track.codec_params.n_frames.unwrap_or_default() as u32;

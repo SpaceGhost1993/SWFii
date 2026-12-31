@@ -13,9 +13,8 @@
 
 use crate::avm2::{Avm2, EventObject};
 use crate::context::UpdateContext;
-use crate::display_object::{DisplayObject, MovieClip, TDisplayObject};
+use crate::display_object::{DisplayObject, MovieClip, TDisplayObject, m155_walk};
 use crate::loader::LoadManager;
-use crate::orphan_manager::OrphanManager;
 use tracing::instrument;
 
 /// Which phase of the frame we're currently in.
@@ -78,23 +77,17 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
     }
 
     *context.frame_phase = FramePhase::Enter;
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.enter_frame(context);
-    });
+    m155_walk::roots::walk(m155_walk::Phase::Enter, context);
     stage.enter_frame(context);
 
     *context.frame_phase = FramePhase::Construct;
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.construct_frame(context);
-    });
-    stage.construct_frame(context);
+    m155_walk::roots::walk(m155_walk::Phase::Construct, context);
+    m155_walk::construct(stage.into(), context);
     broadcast_frame_constructed(context);
 
     *context.frame_phase = FramePhase::FrameScripts;
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.run_frame_scripts(context);
-    });
-    stage.run_frame_scripts(context);
+    m155_walk::roots::walk(m155_walk::Phase::Scripts, context);
+    m155_walk::scripts(stage.into(), context);
     run_frame_script_cleanup(context);
 
     *context.frame_phase = FramePhase::Exit;
@@ -134,6 +127,7 @@ pub fn run_inner_goto_frame<'gc>(
         return;
     }
 
+    crate::wiiflash_m155::GOTOS.add(1);
     let stage = context.stage;
     let old_phase = *context.frame_phase;
 
@@ -144,20 +138,16 @@ pub fn run_inner_goto_frame<'gc>(
     // Note - we do *not* call `enter_frame` or dispatch an `enterFrame` event
 
     *context.frame_phase = FramePhase::Construct;
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.construct_frame(context);
-    });
-    stage.construct_frame(context);
+    m155_walk::roots::walk(m155_walk::Phase::Construct, context);
+    m155_walk::construct(stage.into(), context);
     broadcast_frame_constructed(context);
 
     *context.frame_phase = FramePhase::FrameScripts;
-    stage.run_frame_scripts(context);
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.run_frame_scripts(context);
-    });
+    m155_walk::scripts(stage.into(), context);
+    m155_walk::roots::walk(m155_walk::Phase::Scripts, context);
 
     for child in removed_frame_scripts {
-        child.run_frame_scripts(context);
+        m155_walk::scripts(*child, context);
     }
 
     *context.frame_phase = FramePhase::Exit;
@@ -179,6 +169,9 @@ pub fn broadcast_frame_entered<'gc>(context: &mut UpdateContext<'gc>) {
     if !context.avm2.is_ready() {
         return;
     }
+    if context.avm2.m155_no_listener(1) {
+        return; // Mission 155 (A1): nobody ever listened: no event object
+    }
     let enter_frame_evt = EventObject::bare_default_event(context, "enterFrame");
     let dobject_constr = context.avm2.classes().display_object;
     Avm2::broadcast_event(context, enter_frame_evt, dobject_constr);
@@ -189,6 +182,9 @@ pub fn broadcast_frame_constructed<'gc>(context: &mut UpdateContext<'gc>) {
     if !context.avm2.is_ready() {
         return;
     }
+    if context.avm2.m155_no_listener(2) {
+        return; // Mission 155 (A1)
+    }
     let frame_constructed_evt = EventObject::bare_default_event(context, "frameConstructed");
     let dobject_constr = context.avm2.classes().display_object;
     Avm2::broadcast_event(context, frame_constructed_evt, dobject_constr);
@@ -196,7 +192,7 @@ pub fn broadcast_frame_constructed<'gc>(context: &mut UpdateContext<'gc>) {
 
 /// Broadcast a `exitFrame` event to all `DisplayObject`s.
 pub fn broadcast_frame_exited<'gc>(context: &mut UpdateContext<'gc>) {
-    if context.avm2.is_ready() {
+    if context.avm2.is_ready() && !context.avm2.m155_no_listener(4) {
         let exit_frame_evt = EventObject::bare_default_event(context, "exitFrame");
         let dobject_constr = context.avm2.classes().display_object;
         Avm2::broadcast_event(context, exit_frame_evt, dobject_constr);

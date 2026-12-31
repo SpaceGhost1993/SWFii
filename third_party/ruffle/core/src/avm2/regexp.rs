@@ -297,9 +297,17 @@ impl<'gc> RegExp<'gc> {
         }
 
         let mut ret = WString::new();
+        let mut room = 0;
         while let Some(segment) = m {
+            let new = f(activation, text, &segment)?;
+            // WiiFlash Mission 156 (J1): the text doubles its buffer when this does not fit any more
+            let need = ret.len() + (segment.range.start - start) + new.len() + 1;
+            if need > room {
+                room = need.max(room * 2);
+                crate::wiiflash_m1552::room_for(activation, &[room * 2])?;
+            }
             ret.push_str(&text[start..segment.range.start]);
-            ret.push_str(&f(activation, text, &segment)?);
+            ret.push_str(&new);
 
             start = segment.range.end;
 

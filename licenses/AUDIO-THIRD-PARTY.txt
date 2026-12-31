@@ -3,7 +3,8 @@ WiiFlash Audio (Mission 5) - audio and decompression libraries
 
 This build adds the following libraries at the exact versions listed in
 Ruffle's Cargo.lock at commit 7a5f3a15. All are used unmodified except
-symphonia-core (see "MPL-2.0 source availability" below). Their licence texts
+symphonia-core and symphonia-bundle-mp3 (see "MPL-2.0 source availability"
+below). Their licence texts
 (MIT, Apache-2.0, MPL-2.0) are reproduced in full in RUFFLE-LICENSE.md
 ("Licenses of Third-Party Libraries"), which also lists their copyright
 holders. RUFFLE-LICENSE.md is in this same LICENSES folder.
@@ -18,12 +19,23 @@ holders. RUFFLE-LICENSE.md is in this same LICENSES folder.
 
 MPL-2.0 source availability: symphonia-core 0.5.5 is MODIFIED in this build
 (WiiFlash Mission 102: the FFT twiddle tables are built on the heap at first
-use; one file changed, src/dsp/fft.rs). The complete source of the modified
+use, src/dsp/fft.rs; WiiFlash Mission 141: MediaSourceStream::try_new, a
+constructor that returns None instead of stopping the program when its read
+buffer cannot be allocated, src/io/media_source_stream.rs; WiiFlash Mission
+153: AudioBuffer::wiiflash_try_new, src/audio.rs). The complete source of the modified
 crate, with its MPL-2.0 licence text and a CHANGES.txt describing the change,
 is in symphonia-core-m102-source.zip in this same LICENSES folder.
+symphonia-bundle-mp3 0.5.5 is also MODIFIED (WiiFlash Mission 139: the MP3
+decoder's reset writes its initial state into the existing state instead of
+allocating a new one; src/layer3/mod.rs and src/decoder.rs; WiiFlash Mission
+141: the Layer 3 decoder state is boxed and, in try_new, allocated fallibly, so
+a decoder that cannot get its memory returns an error instead of stopping the
+program; WiiFlash Mission 153: the same for the decoded-frame buffer;
+src/decoder.rs). Its complete
+source, with the MPL-2.0 licence text and a CHANGES.txt, is in
+symphonia-bundle-mp3-m139-source.zip in this same LICENSES folder.
 The other Symphonia crates (symphonia, symphonia-metadata,
-symphonia-bundle-mp3, symphonia-codec-aac 0.5.5) are used without
-modification; their source code is available at
+symphonia-codec-aac 0.5.5) are used without modification; their source code is available at
 https://github.com/pdeljanov/Symphonia and on crates.io (version 0.5.5). The
 exact source archives used for this build are kept, checksum-verified, in the
 WiiFlash project under toolchains/downloads/audio/crates/.

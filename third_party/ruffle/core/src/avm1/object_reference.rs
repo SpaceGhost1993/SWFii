@@ -262,9 +262,12 @@ impl<'gc> MovieClipReference<'gc> {
             // display list without the clip being marked removed) is only reachable through this weak pointer, so
             // whether it is still returned here depended on whether the garbage collector had freed it yet. Diagnostic
             // counter (PC) + switch m110-gc-off.txt: with the fix on, such a clip is treated like a removed one.
-            let detached = crate::wiiflash_m110::gc_check() && crate::wiiflash_m110::detached(display_object, activation.context.stage.into());
             // Mission 110: diagnostic only (the detached-reference hypothesis was disproven: 0 hits on SM63 title and gameplay).
-            let _ = detached;
+            // Mission 140 (B): the parent walk to the stage ran on every cached clip reference although its result was
+            // never used; it now runs only for the PC diagnostic counters (WIIFLASH_M110_GC_DIAG).
+            if crate::wiiflash_m110::GC_DIAG.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = crate::wiiflash_m110::detached(display_object, activation.context.stage.into());
+            }
             if !display_object.avm1_removed() {
                 let display_object = Self::process_swf5_references(activation, display_object)?;
 

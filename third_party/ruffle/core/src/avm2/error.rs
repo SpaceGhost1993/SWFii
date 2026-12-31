@@ -1082,6 +1082,8 @@ pub fn make_error_2027<'gc>(
 }
 
 make_error_fn!(make_error_2030, 2030, eof_error);
+// WiiFlash Mission 138 (B): "The system is out of memory." (Flash throws it as flash.errors.MemoryError, an Error)
+make_error_fn!(make_error_1000, 1000, error);
 make_error_fn!(make_error_2037, 2037, error);
 make_error_fn!(make_error_2058, 2058, io_error);
 make_error_fn!(make_error_2067, 2067, error);

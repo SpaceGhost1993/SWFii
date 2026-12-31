@@ -5,7 +5,8 @@
 
 ## Changed by SWFii
 
-- `src/metrics.rs`, `src/context.rs`, `src/gc.rs`: memory accounting used by SWFii's memory pressure controller, and optional allocation-origin counting (Cargo features `wiiflash-types`, `wiiflash-origins`, used only by PC diagnostics).
-- `Cargo.toml`: the two features above.
+- `src/metrics.rs`, `src/context.rs`, `src/gc.rs`, `src/types.rs`: memory accounting for SWFii's memory pressure control, short collection steps, reading ahead while objects are visited, and optional allocation-origin counting (Cargo features `wiiflash-types`, `wiiflash-origins`, used only by PC diagnostics).
+- `src/lib.rs`, `src/lock.rs`: what the above needs from the rest of the crate.
+- `Cargo.toml`: the features.
 
 All other files are identical to the upstream release.

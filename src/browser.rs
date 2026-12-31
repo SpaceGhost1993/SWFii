@@ -720,6 +720,10 @@ pub fn save_prefs_with(path: &std::path::Path, c: HighlightColor, theme: Option<
         if let Some(on) = shuffle {
             text += &crate::music::format_shuffle(on);
         }
+        // Mission 119 (C2): the media cache limit is set by hand in this file; a save keeps it
+        if let Some(n) = std::fs::read(path).ok().and_then(|b| crate::spill::parse_limit(&String::from_utf8_lossy(&b))) {
+            text += &format!("media_cache_mib={n}\n");
+        }
         f.write_all(text.as_bytes())?;
         f.flush()?;
         let _ = f.sync_all();
@@ -873,7 +877,20 @@ pub fn parse_theme_pref(text: &str) -> Option<String> {
     None
 }
 pub fn load_theme_pref(path: &std::path::Path) -> Option<String> {
-    std::fs::read(path).ok().and_then(|b| parse_theme_pref(&String::from_utf8_lossy(&b)))
+    load_theme_pref_checked(path).ok().flatten()
+}
+/// Mission 155.1 (C1): Ok(None) = no saved choice; Err = the settings exist but could not be read (the caller tries again
+/// and never takes the default theme for the owner's). A save that was cut between its two renames leaves only `.bak`.
+pub fn load_theme_pref_checked(path: &std::path::Path) -> Result<Option<String>, String> {
+    let text = match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::read(path.with_extension("bak")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            r => r,
+        },
+        r => r,
+    }
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(parse_theme_pref(&String::from_utf8_lossy(&text)))
 }
 
 // ------------------------------------------------------------------ interaction model
@@ -929,6 +946,41 @@ pub enum MusicPanel {
     Tracks(ListState, bool),
 }
 
+/// Mission 141 (H): one Developer Settings row (filled by the Wii side from src/devcfg.rs; the browser only shows and
+/// edits the choice index).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevRow {
+    pub label: String,
+    pub group: String,
+    pub help: String,
+    pub applies: String,
+    pub choices: Vec<String>,
+    pub cur: usize,
+    pub default: usize,
+    /// e.g. "set by legacy file m140-tiles-on.txt"
+    pub note: String,
+}
+
+/// Mission 141 (H): Settings > Developer Settings (button 2 on the Settings page). The rows, then Restore Defaults,
+/// Save and Back; DEV_ROWS visible at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevPanel {
+    pub rows: Vec<DevRow>,
+    pub list: ListState,
+    pub changed: bool,
+    /// legacy marker files found on the card (shown on the Legacy row's help)
+    pub legacy: Vec<String>,
+}
+pub const DEV_ROWS: usize = 7;
+pub const DEV_ACTIONS: [&str; 4] = ["Restore Defaults", "Save", "Export Diagnostic Bundle", "Back"];
+
+impl DevPanel {
+    pub fn new(rows: Vec<DevRow>, legacy: Vec<String>) -> Self {
+        let n = rows.len() + DEV_ACTIONS.len();
+        Self { rows, list: ListState::new(n, 0, DEV_ROWS), changed: false, legacy }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
@@ -946,6 +998,12 @@ pub enum Action {
     MusicChanged(crate::music::MusicPrefs),
     /// Mission 89: Music Player command.
     Music(MusicCmd),
+    /// Mission 141 (H): open Developer Settings (the Wii side fills `Browser::dev`).
+    DevOpen,
+    /// Mission 141 (H): save the Developer Settings shown in `Browser::dev` (and apply what applies now).
+    DevSave,
+    /// Mission 155.1 (H1): write the diagnostic bundle (src/bundle.rs).
+    DevBundle,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1038,6 +1096,8 @@ pub struct Browser {
     pub music_now: Option<usize>,
     pub music_paused: bool,
     pub music_shuffle: bool,
+    /// Mission 141 (H): Settings > Developer Settings (None: not open).
+    pub dev: Option<DevPanel>,
     repeat: u32,
     a_repeat: u32,
     dirty: bool,
@@ -1054,7 +1114,7 @@ impl Browser {
         let list = ListState::new(count, sel, layout.rows);
         Self { layout, list, color, hover: Target::None, pressed: None, drag: None, settings: None, message: None, pointer: None,
                themes: vec![THEME_BLACK_LABEL.to_string()], theme: 0, music: crate::music::MusicPrefs::default(), music_tracks: 0,
-               music_panel: None, music_names: Vec::new(), music_now: None, music_paused: false, music_shuffle: true,
+               music_panel: None, music_names: Vec::new(), music_now: None, music_paused: false, music_shuffle: true, dev: None,
                repeat: 0, a_repeat: 0, dirty: true, nav: mapping::Nav::Directional, anchor: None }
     }
     /// Mission 89: the playlist (after startup or Rescan): names shown in the track list. Also sets `music_tracks`.
@@ -1401,8 +1461,14 @@ impl Browser {
         }
     }
     fn update_settings(&mut self, inp: &Input, moved: bool) -> Action {
+        if self.dev.is_some() {
+            return self.update_dev(inp);
+        }
         if self.music_panel.is_some() {
             return self.update_music(inp, moved);
+        }
+        if inp.down & bit::TWO != 0 {
+            return Action::DevOpen; // Mission 141 (H)
         }
         let _ = moved;
         let mut row = self.settings.unwrap_or(0);
@@ -1483,6 +1549,54 @@ impl Browser {
 }
 
 impl Browser {
+    /// Mission 141 (H): Developer Settings input. UP/DOWN: row; LEFT/RIGHT (or A on a setting): change its value;
+    /// A on Restore Defaults / Save / Back; B (or 1, 2): back to Settings (unsaved changes are dropped, with a note).
+    fn update_dev(&mut self, inp: &Input) -> Action {
+        let step = self.nav_step(inp.down, inp.held);
+        if step != 0 || inp.down != 0 {
+            self.dirty = true;
+        }
+        let Some(d) = self.dev.as_mut() else { return Action::None };
+        let n = d.rows.len();
+        if step & bit::UP != 0 {
+            d.list.step(-1);
+        } else if step & bit::DOWN != 0 {
+            d.list.step(1);
+        }
+        let back = inp.down & (bit::B | bit::ONE | bit::TWO) != 0;
+        let sel = d.list.sel;
+        let lr = step & (bit::LEFT | bit::RIGHT);
+        let a = inp.down & bit::A != 0;
+        if sel < n && (lr != 0 || a) {
+            let r = &mut d.rows[sel];
+            let k = r.choices.len().max(1);
+            r.cur = (r.cur + if lr & bit::LEFT != 0 { k - 1 } else { 1 }) % k;
+            d.changed = true;
+            return Action::None;
+        }
+        let act = if a { sel.checked_sub(n) } else { None };
+        if back || act == Some(3) {
+            let dropped = d.changed;
+            self.dev = None;
+            if dropped {
+                self.message = Some("Developer Settings: changes not saved".into());
+            }
+            return Action::None;
+        }
+        match act {
+            Some(0) => {
+                for r in d.rows.iter_mut() {
+                    r.cur = r.default;
+                }
+                d.changed = true;
+                Action::None
+            }
+            Some(1) => Action::DevSave,
+            Some(2) => Action::DevBundle,
+            _ => Action::None,
+        }
+    }
+
     /// Mission 89: Settings > Music Player input (D-pad, pointer, A, B, LEFT / RIGHT). B goes back one page.
     fn update_music(&mut self, inp: &Input, moved: bool) -> Action {
         let step = self.nav_step(inp.down, inp.held);
@@ -1824,6 +1938,11 @@ pub fn background_texture(png: &[u8], w: u32, h: u32) -> Result<TexImage, String
     if (bmp.width(), bmp.height()) != (w, h) {
         return Err(format!("background is {} x {}, expected {w} x {h}", bmp.width(), bmp.height()));
     }
+    // Mission 155.1 (C1): the decoder gives an EMPTY image for a damaged PNG (a bad read): not a theme picture
+    let px = (w * h) as usize * if bmp.format() == ruffle_render::bitmap::BitmapFormat::Rgb { 3 } else { 4 };
+    if bmp.data().len() < px {
+        return Err(format!("background is damaged ({} of {px} bytes decoded)", bmp.data().len()));
+    }
     let t = match bmp.format() {
         ruffle_render::bitmap::BitmapFormat::Rgb => TexImage::from_rgb(bmp.data(), w, h),
         ruffle_render::bitmap::BitmapFormat::Rgba => TexImage::from_rgba(bmp.data(), w, h),
@@ -2096,7 +2215,10 @@ impl Renderer {
             push_rect(&mut self.verts, Rect::new(-200.0, -200.0, l.cw + 400.0, l.ch + 400.0), [0, 0, 0, 150]);
             round_fill(&mut self.verts, panel, 14.0, [24, 24, 28, 245], [10, 10, 12, 245]);
             round_ring(&mut self.verts, panel, 14.0, 0.0, 2.0, [col[0], col[1], col[2], 255], [col[0], col[1], col[2], 255]);
-            if let Some(mp) = b.music_panel {
+            if let Some(dp) = b.dev.as_ref() {
+                // Mission 141 (H): Settings > Developer Settings (same frame).
+                self.draw_dev_panel(dev, dp, panel, col, fh);
+            } else if let Some(mp) = b.music_panel {
                 // Mission 89: Settings > Music Player (same frame).
                 self.draw_music_panel(dev, b, mp, panel, col, fh);
             } else {
@@ -2150,7 +2272,7 @@ impl Renderer {
             self.text(dev, &format!("{}%", b.music.volume), false, (minus.right() + plus.x) / 2.0, y, 1, TEXT_LIGHT);
             self.text(dev, "-", false, minus.x + minus.w / 2.0, minus.y + (minus.h - fh) / 2.0, 1, TEXT_LIGHT);
             self.text(dev, "+", false, plus.x + plus.w / 2.0, plus.y + (plus.h - fh) / 2.0, 1, TEXT_LIGHT);
-            let help = ["A: Select    LEFT/RIGHT: Change    B: Back", "Display, audio and controller mappings:", "HOME menu while a game is running."];
+            let help = ["A: Select    LEFT/RIGHT: Change    B: Back", "HOME menu in a game: display, audio, controls.", "2: Developer Settings"];
             for (i, s) in help.iter().enumerate() {
                 self.text(dev, s, false, panel.x + panel.w / 2.0, panel.bottom() - 3.0 * fh - 6.0 + i as f32 * fh, 1, [170, 172, 180]);
             }
@@ -2179,6 +2301,69 @@ impl Renderer {
 }
 
 impl Renderer {
+    /// Mission 141 (H): the Developer Settings page inside the Settings panel frame already drawn.
+    fn draw_dev_panel<D: GxDevice>(&mut self, dev: &mut D, d: &DevPanel, panel: Rect, col: [u8; 3], fh: f32) {
+        const HELP: [u8; 3] = [170, 172, 180];
+        const CHANGED: [u8; 3] = [255, 214, 120];
+        let cx = panel.x + panel.w / 2.0;
+        let mid = |r: Rect| r.y + (r.h - fh) / 2.0;
+        let n = d.rows.len();
+        let l = d.list;
+        if l.sel >= l.top && l.sel < l.top + DEV_ROWS {
+            selection_shape(&mut self.verts, settings_row_rect(panel, l.sel - l.top), col);
+        }
+        self.flush_verts(dev);
+        let title = format!("Developer Settings{}", if d.changed { " (not saved)" } else { "" });
+        self.text(dev, &title, true, cx, panel.y + 12.0, 1, TEXT_LIGHT);
+        for slot in 0..DEV_ROWS {
+            let i = l.top + slot;
+            let rr = settings_row_rect(panel, slot);
+            if i < n {
+                let r = &d.rows[i];
+                self.text(dev, &small_font().fit(&ascii(&r.label), (rr.w * 0.5) as u32), false, rr.x + 10.0, mid(rr), 0, TEXT_LIGHT);
+                let v = r.choices.get(r.cur).map(String::as_str).unwrap_or("?");
+                let v = small_font().fit(&format!("< {} >", ascii(v)), (rr.w * 0.46) as u32);
+                self.text(dev, &v, false, rr.right() - 10.0, mid(rr), 2, if r.cur != r.default { CHANGED } else { TEXT_LIGHT });
+            } else if let Some(s) = DEV_ACTIONS.get(i - n) {
+                self.text(dev, s, false, rr.x + 10.0, mid(rr), 0, TEXT_LIGHT);
+            }
+        }
+        let wmax = (panel.w - 30.0) as u32;
+        let (h1, h2) = if l.sel < n {
+            let r = &d.rows[l.sel];
+            let extra = if !r.note.is_empty() {
+                format!(" | {}", r.note)
+            } else if r.group == "Legacy Marker Files" && !d.legacy.is_empty() {
+                format!(" | on the card: {}", d.legacy.join(" "))
+            } else {
+                String::new()
+            };
+            (r.help.clone(), format!("{} | {}{extra}", r.group, r.applies))
+        } else {
+            match l.sel - n {
+                0 => ("Every setting back to its default (then Save).".to_string(), String::new()),
+                1 => ("Saves SD:/wiiflash/config/developer-settings.txt (previous copy kept as .bak).".to_string(), String::new()),
+                2 => ("Copies all SWFii logs, crash reports and saved exports into one file: SD:/SWFii_Diagnostic_Bundle.txt.".to_string(), "Nothing is changed or deleted.".to_string()),
+                _ => ("Back to Settings (changes not saved are dropped).".to_string(), String::new()),
+            }
+        };
+        // the help over two lines (word wrap), then group / applies / note
+        let (mut a1, mut a2) = (String::new(), String::new());
+        for w in ascii(&h1).split(' ') {
+            let t = if a1.is_empty() { w.to_string() } else { format!("{a1} {w}") };
+            if a2.is_empty() && small_font().width(&t) <= wmax {
+                a1 = t;
+            } else {
+                a2 = if a2.is_empty() { w.to_string() } else { format!("{a2} {w}") };
+            }
+        }
+        let h2 = if h2.is_empty() { "LEFT/RIGHT: Change    A: Select    B: Back".to_string() } else { h2 };
+        let lines = [a1, small_font().fit(&a2, wmax), small_font().fit(&ascii(&h2), wmax)];
+        for (i, s) in lines.iter().enumerate() {
+            self.text(dev, s, false, cx, panel.bottom() - 3.0 * fh - 6.0 + i as f32 * fh, 1, HELP);
+        }
+    }
+
     /// Mission 89: the Music Player page or its track list, inside the Settings panel frame already drawn.
     fn draw_music_panel<D: GxDevice>(&mut self, dev: &mut D, b: &Browser, mp: MusicPanel, panel: Rect, col: [u8; 3], fh: f32) {
         const HELP: [u8; 3] = [170, 172, 180];

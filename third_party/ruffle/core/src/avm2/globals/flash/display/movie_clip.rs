@@ -141,7 +141,14 @@ fn labels_for_scene<'gc>(
         .labels_in_range(*scene_start, scene_start + scene_length)
         .into_iter()
         .map(|(name, frame)| {
-            let name: Value<'gc> = AvmString::new(activation.gc(), name).into();
+            // WiiFlash Mission 155.1 (E4): the same few names again for every clip; games keep the lists (Super Mario
+            // Crossover: 36,374 labels per level = two blocks each). One shared string per name; not visible to AS3.
+            let name: Value<'gc> = if crate::wiiflash_m155::LABELS.load(std::sync::atomic::Ordering::Relaxed) {
+                let atom = activation.strings().intern_wstr(name);
+                AvmString::from(atom).into()
+            } else {
+                AvmString::new(activation.gc(), name).into()
+            };
             let local_frame = frame - scene_start + 1;
             let args = [name, local_frame.into()];
 

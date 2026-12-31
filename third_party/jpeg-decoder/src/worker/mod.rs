@@ -25,6 +25,10 @@ pub trait Worker {
     fn start(&mut self, row_data: RowData) -> Result<()>;
     fn append_row(&mut self, row: (usize, Vec<i16>)) -> Result<()>;
     fn get_result(&mut self, index: usize) -> Result<Vec<u8>>;
+    /// WiiFlash Mission 138 (G4): a row from a buffer the caller keeps (the immediate worker reads it in place).
+    fn append_row_slice(&mut self, index: usize, data: &[i16]) -> Result<()> {
+        self.append_row((index, data.to_vec()))
+    }
     /// Default implementation for spawning multiple tasks.
     fn append_rows(&mut self, row: &mut dyn Iterator<Item = (usize, Vec<i16>)>) -> Result<()> {
         for item in row {
@@ -125,6 +129,26 @@ pub fn compute_image_parallel(
 
         Ok(image)
     }
+}
+
+/// WiiFlash Mission 122: the rows of `compute_image_parallel`'s single-thread branch for 3 components, one at a time
+/// (same upsampling and colour-conversion calls, one reused line buffer) given to `sink`.
+pub fn compute_rows(
+    components: &[Component],
+    data: &[Vec<u8>],
+    output_size: Dimensions,
+    color_transform: ColorTransform,
+    sink: &mut dyn FnMut(usize, &[u8]),
+) -> Result<()> {
+    let color_convert_func = choose_color_convert_func(components.len(), color_transform)?;
+    let upsampler = Upsampler::new(components, output_size.width, output_size.height)?;
+    let width = output_size.width as usize;
+    let mut line = alloc::vec![0u8; width * components.len()];
+    for row in 0..output_size.height as usize {
+        upsampler.upsample_and_interleave_row(data, row, width, &mut line, color_convert_func);
+        sink(row, &line);
+    }
+    Ok(())
 }
 
 /// WiiFlash Mission 49: `compute_image_parallel` (single-thread branch) for 3 components with a 4-byte destination

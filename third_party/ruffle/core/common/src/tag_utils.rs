@@ -24,6 +24,18 @@ impl<'gc> SwfMovie<'gc> {
         SwfMovieWeak(Gc::downgrade(self.0))
     }
 
+    /// WiiFlash Mission 120 (A2): the uncompressed SWF data for as long as the movie lives (M149: the core of a
+    /// segmented body; see `wiiflash_block_data`).
+    pub fn wiiflash_data(self) -> &'gc [u8] {
+        Gc::as_ref(self.0).data()
+    }
+
+    /// WiiFlash Mission 149 (A): block `block` of the movie data (SwfMovieData::wiiflash_block) for as long as the movie
+    /// lives.
+    pub fn wiiflash_block_data(self, block: u32) -> &'gc [u8] {
+        Gc::as_ref(self.0).wiiflash_block(block)
+    }
+
     pub fn as_ptr(self) -> *const SwfMovieData {
         Gc::as_ptr(self.0)
     }
@@ -108,6 +120,14 @@ pub struct SwfMovieData {
     /// event will not be fired on the `loaderInfo` of this movie.
     is_from_bytes: bool,
 
+    /// WiiFlash Mission 146 (E4): SHA-256 of the decompressed body when the frontend hashed it (M119 media cache of a
+    /// loaded SWF). Identifies every byte of this movie, so (SHA, character id) names one exact image.
+    wiiflash_sha: Option<[u8; 32]>,
+
+    /// WiiFlash Mission 149 (A): the out-of-line segments of a segmented body (`data` is then the core tag stream with
+    /// marker tags; see swf::wiiflash_seg). None = one contiguous body, as before.
+    wiiflash_segs: Option<Arc<swf::wiiflash_seg::Segments>>,
+
     /// Security sandbox type enforced for this movie.
     ///
     /// It absolutely cannot be changed after constructing
@@ -133,6 +153,8 @@ impl SwfMovieData {
             compressed_len: 0,
             is_movie: false,
             force_avm1: false,
+            wiiflash_sha: None,
+            wiiflash_segs: None,
             is_from_bytes: false,
             sandbox_type,
         }
@@ -162,6 +184,8 @@ impl SwfMovieData {
             encoding: swf::UTF_8,
             is_movie: false,
             force_avm1: false,
+            wiiflash_sha: None,
+            wiiflash_segs: None,
             is_from_bytes: false,
             sandbox_type,
         }
@@ -189,6 +213,8 @@ impl SwfMovieData {
             encoding: swf::UTF_8,
             is_movie: false,
             force_avm1: false,
+            wiiflash_sha: None,
+            wiiflash_segs: None,
             is_from_bytes: false,
             sandbox_type,
         }
@@ -214,6 +240,8 @@ impl SwfMovieData {
             compressed_len: 0,
             is_movie: false,
             force_avm1: false,
+            wiiflash_sha: None,
+            wiiflash_segs: None,
             is_from_bytes: false,
             sandbox_type,
         }
@@ -229,8 +257,11 @@ impl SwfMovieData {
         load_bytes_info: Option<LoadBytesInfo>,
     ) -> Result<Self, swf::error::Error> {
         let compressed_len = swf_data.len();
-        let swf_buf = swf::read::decompress_swf(swf_data)?;
-        Ok(Self::from_swf_buf(swf_buf, compressed_len, url, loader_url, load_bytes_info))
+        // WiiFlash Mission 149 (A4): segmented while decompressing (contiguous when off or small)
+        let (swf_buf, segs) = swf::read::wiiflash_decompress_swf_segmented(swf_data)?;
+        let mut m = Self::from_swf_buf(swf_buf, compressed_len, url, loader_url, load_bytes_info);
+        m.wiiflash_segs = segs.map(Arc::new);
+        Ok(m)
     }
 
     /// WiiFlash Mission 34: like `from_data`, but decompresses straight from `reader` (for example a file on the SD
@@ -243,8 +274,11 @@ impl SwfMovieData {
         url: String,
         loader_url: Option<String>,
     ) -> Result<Self, swf::error::Error> {
-        let swf_buf = swf::read::decompress_swf(reader)?;
-        Ok(Self::from_swf_buf(swf_buf, compressed_len, url, loader_url, None))
+        // WiiFlash Mission 149 (A4): segmented while decompressing (contiguous when off or small)
+        let (swf_buf, segs) = swf::read::wiiflash_decompress_swf_segmented(reader)?;
+        let mut m = Self::from_swf_buf(swf_buf, compressed_len, url, loader_url, None);
+        m.wiiflash_segs = segs.map(Arc::new);
+        Ok(m)
     }
 
     fn from_swf_buf(
@@ -275,6 +309,8 @@ impl SwfMovieData {
             compressed_len,
             is_movie: true,
             force_avm1: false,
+            wiiflash_sha: None,
+            wiiflash_segs: None,
             is_from_bytes: load_bytes_info.is_some(),
             sandbox_type,
         };
@@ -306,6 +342,8 @@ impl SwfMovieData {
             is_movie: false,
             force_avm1: false,
             is_from_bytes,
+            wiiflash_sha: None,
+            wiiflash_segs: None,
             sandbox_type,
         };
         movie.append_parameters_from_url();
@@ -342,9 +380,61 @@ impl SwfMovieData {
     }
 
     /// WiiFlash Mission 118 (R4): the body for the frontend's media-on-SD rewrite, only while nothing else references it
-    /// (right after loading, before the player exists). None once the body is shared.
+    /// (right after loading, before the player exists). None once the body is shared, and (M149) for a segmented body
+    /// (use `wiiflash_seg_body_mut`).
     pub fn wiiflash_body_mut(&mut self) -> Option<&mut Vec<u8>> {
+        if self.wiiflash_segs.is_some() {
+            return None;
+        }
         Arc::get_mut(&mut self.data)
+    }
+
+    /// WiiFlash Mission 149 (A): core + segments of a segmented body while nothing else references them.
+    pub fn wiiflash_seg_body_mut(&mut self) -> Option<(&mut Vec<u8>, &mut swf::wiiflash_seg::Segments)> {
+        let segs = Arc::get_mut(self.wiiflash_segs.as_mut()?)?;
+        Some((Arc::get_mut(&mut self.data)?, segs))
+    }
+
+    /// WiiFlash Mission 149 (A): the segments of a segmented body.
+    #[inline]
+    pub fn wiiflash_segs(&self) -> Option<&Arc<swf::wiiflash_seg::Segments>> {
+        self.wiiflash_segs.as_ref()
+    }
+
+    /// WiiFlash Mission 149 (A): the size of the original (contiguous) body: `data().len()` for an unsegmented one.
+    pub fn wiiflash_logical_len(&self) -> usize {
+        self.wiiflash_segs.as_ref().map(|g| g.logical_len()).unwrap_or(self.data.len())
+    }
+
+    /// WiiFlash Mission 149 (A): (block, offset) of `bytes` inside this movie's data: block u32::MAX = the core (or the
+    /// contiguous body), else a segment index. None when `bytes` lies elsewhere.
+    pub fn wiiflash_locate(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+        let (a, b) = (bytes.as_ptr() as usize, self.data.as_ptr() as usize);
+        if a >= b && a + bytes.len() <= b + self.data.len() && a - b < u32::MAX as usize {
+            return Some((u32::MAX, (a - b) as u32));
+        }
+        let segs = self.wiiflash_segs.as_ref()?;
+        let (seg, off) = segs.find(bytes.as_ptr(), bytes.len())?;
+        let idx = (0..segs.len() as u32).find(|&i| segs.get(i).is_some_and(|g| Arc::ptr_eq(g, seg)))?;
+        Some((idx, off as u32))
+    }
+
+    /// WiiFlash Mission 149 (A): the bytes of block `block` (see `wiiflash_locate`).
+    #[inline]
+    pub fn wiiflash_block(&self, block: u32) -> &[u8] {
+        if block == u32::MAX {
+            return &self.data;
+        }
+        self.wiiflash_segs.as_ref().and_then(|g| g.get(block)).map(|s| &s[..]).unwrap_or(&[])
+    }
+
+    /// WiiFlash Mission 146 (E4): see the field.
+    pub fn wiiflash_sha(&self) -> Option<[u8; 32]> {
+        self.wiiflash_sha
+    }
+
+    pub fn wiiflash_set_sha(&mut self, sha: Option<[u8; 32]>) {
+        self.wiiflash_sha = sha;
     }
 
     /// Returns the suggested string encoding for the given SWF version.
@@ -458,7 +548,12 @@ impl Debug for SwfMovieData {
 #[derive(Debug, Clone, Collect)]
 #[collect(no_drop)]
 pub struct SwfSlice {
+    /// The block holding this slice: the movie's body (core), or (M149) the segment holding the payload.
     entire_data: Arc<Vec<u8>>,
+    /// WiiFlash Mission 149 (A): the movie's segments (pointer -> segment when a slice is made from a resolved payload;
+    /// readers made from this slice resolve markers with them).
+    #[collect(require_static)]
+    wiiflash_segs: Option<Arc<swf::wiiflash_seg::Segments>>,
     swf_version: u8,
 
     pub start: usize,
@@ -471,6 +566,7 @@ impl<'gc> From<SwfMovie<'gc>> for SwfSlice {
 
         Self {
             entire_data: movie.data.clone(),
+            wiiflash_segs: movie.wiiflash_segs.clone(),
             swf_version: movie.version(),
             start: 0,
             end,
@@ -491,6 +587,7 @@ impl SwfSlice {
     pub fn empty(movie: SwfMovie<'_>) -> Self {
         Self {
             entire_data: movie.data.clone(),
+            wiiflash_segs: movie.wiiflash_segs.clone(),
             swf_version: movie.version(),
             start: 0,
             end: 0,
@@ -502,6 +599,7 @@ impl SwfSlice {
     pub fn copy_empty(&self) -> Self {
         Self {
             entire_data: self.entire_data.clone(),
+            wiiflash_segs: self.wiiflash_segs.clone(),
             swf_version: self.swf_version,
             start: 0,
             end: 0,
@@ -519,12 +617,13 @@ impl SwfSlice {
         if (self_pval + self.start) <= slice_pval && slice_pval < (self_pval + self.end) {
             Self {
                 entire_data: self.entire_data.clone(),
+                wiiflash_segs: self.wiiflash_segs.clone(),
                 swf_version: self.swf_version,
                 start: slice_pval - self_pval,
                 end: (slice_pval - self_pval) + slice.len(),
             }
         } else {
-            self.copy_empty()
+            self.wiiflash_in_segment(slice).unwrap_or_else(|| self.copy_empty())
         }
     }
 
@@ -540,12 +639,13 @@ impl SwfSlice {
         if self_pval <= slice_pval && slice_pval < (self_pval + self_len) {
             Self {
                 entire_data: self.entire_data.clone(),
+                wiiflash_segs: self.wiiflash_segs.clone(),
                 swf_version: self.swf_version,
                 start: slice_pval - self_pval,
                 end: (slice_pval - self_pval) + slice.len(),
             }
         } else {
-            self.copy_empty()
+            self.wiiflash_in_segment(slice).unwrap_or_else(|| self.copy_empty())
         }
     }
 
@@ -556,15 +656,39 @@ impl SwfSlice {
         let base = self.entire_data.as_ptr() as usize;
         let len = self.entire_data.len();
         let p = slice.as_ptr() as usize;
-        if slice.is_empty() || p < base || p - base >= len || slice.len() > len - (p - base) {
+        if slice.is_empty() {
             return None;
+        }
+        if p < base || p - base >= len || slice.len() > len - (p - base) {
+            return self.wiiflash_in_segment(slice);
         }
         Some(Self {
             entire_data: self.entire_data.clone(),
+            wiiflash_segs: self.wiiflash_segs.clone(),
             swf_version: self.swf_version,
             start: p - base,
             end: p - base + slice.len(),
         })
+    }
+
+    /// WiiFlash Mission 149 (A): the slice covering exactly `slice` when it lies wholly inside one of the movie's
+    /// segments (a payload decode_tags resolved from a marker). None otherwise.
+    fn wiiflash_in_segment(&self, slice: &[u8]) -> Option<Self> {
+        let segs = self.wiiflash_segs.as_ref()?;
+        let (seg, off) = segs.find(slice.as_ptr(), slice.len())?;
+        Some(Self {
+            entire_data: seg.clone(),
+            wiiflash_segs: self.wiiflash_segs.clone(),
+            swf_version: self.swf_version,
+            start: off,
+            end: off + slice.len(),
+        })
+    }
+
+    /// WiiFlash Mission 149 (A): the movie's segments (None for a contiguous body).
+    #[inline]
+    pub fn wiiflash_segs(&self) -> Option<&swf::wiiflash_seg::Segments> {
+        self.wiiflash_segs.as_deref()
     }
 
     /// Construct a new SwfSlice from a SwfStream.
@@ -593,6 +717,13 @@ impl SwfSlice {
         &self.entire_data
     }
 
+    /// WiiFlash Mission 143 (A2): the shared movie body itself (identity key of the predecoded-action cache: a `Weak`
+    /// to it keeps the allocation from being reused while a cache slot names it).
+    #[inline]
+    pub fn wiiflash_m143_body(&self) -> &Arc<Vec<u8>> {
+        &self.entire_data
+    }
+
     /// Checks if this slice is empty
     pub fn is_empty(&self) -> bool {
         self.end == self.start
@@ -602,7 +733,7 @@ impl SwfSlice {
     ///
     /// The `from` parameter is the offset to start reading the slice from.
     pub fn read_from(&self, from: u64) -> swf::read::Reader<'_> {
-        swf::read::Reader::new(&self.data()[from as usize..], self.swf_version)
+        swf::read::Reader::new(&self.data()[from as usize..], self.swf_version).wiiflash_with_segs(self.wiiflash_segs.as_deref())
     }
 
     /// Get the length of the SwfSlice.

@@ -7,10 +7,6 @@ use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2_stub_getter;
 use crate::display_object::SoundTransform;
-use std::{
-    ops::Deref,
-    sync::{Arc, LazyLock},
-};
 
 /// Implements `soundTransform`'s getter
 ///
@@ -108,10 +104,8 @@ pub fn compute_spectrum<'gc>(
 
     if fft {
         // Flash Player appears to do a 2048-long FFT with only the first 512 samples filled in...
-        static FFT: LazyLock<Arc<dyn realfft::RealToComplex<f32>>> =
-            LazyLock::new(|| realfft::RealFftPlanner::new().plan_fft_forward(2048));
-
-        let fft = FFT.deref();
+        // (WiiFlash Mission 155.1: kept until the end of the game, was until the end of the program)
+        let fft = crate::wiiflash_m155::fft_2048();
 
         let mut in_left = fft.make_input_vec();
         let mut in_right = fft.make_input_vec();

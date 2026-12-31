@@ -26,10 +26,13 @@ pub fn byte_array_allocator<'gc>(
     {
         if let Some(lib) = activation.context.library.library_for_movie(movie) {
             if let Some(Character::BinaryData(binary_data)) = lib.character_by_id(id) {
-                Some(ByteArrayStorage::from_vec(
-                    activation.context,
-                    binary_data.to_vec(),
-                ))
+                crate::wiiflash_m1552::room_for(activation, &[binary_data.len()])?; // WiiFlash Mission 155.2 (H)
+                // WiiFlash Mission 156 (E1): unpacked here when the movie holds it compressed; no memory = Error #1000
+                let Some(data) = binary_data.try_to_vec() else {
+                    crate::wiiflash_m1552::BYTES_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(crate::avm2::error::make_error_1000(activation));
+                };
+                Some(ByteArrayStorage::from_vec(activation.context, data))
             } else {
                 None
             }

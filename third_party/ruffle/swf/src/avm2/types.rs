@@ -130,6 +130,50 @@ pub struct MethodParam {
     pub default_value: Option<DefaultValue>,
 }
 
+/// WiiFlash Mission 156 (E1): a list that is empty in nearly every method body: one pointer until it has elements (4 bytes
+/// on the Wii instead of 12; a method body is 40 bytes instead of 64, and a game's bodies stay loaded: 11,128 in Run 3).
+#[derive(Clone, PartialEq)]
+pub struct Seldom<T>(Option<Box<Vec<T>>>);
+
+impl<T> From<Vec<T>> for Seldom<T> {
+    fn from(v: Vec<T>) -> Self {
+        Seldom((!v.is_empty()).then(|| Box::new(v)))
+    }
+}
+
+impl<T> std::ops::Deref for Seldom<T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.0.as_ref().map_or(&[], |v| v)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Seldom<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut Seldom<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.as_mut().map_or(&mut [][..], |v| &mut v[..]).iter_mut()
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Seldom<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<MethodBody>() == 40);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MethodBody {
     pub method: Index<Method>,
@@ -137,9 +181,15 @@ pub struct MethodBody {
     pub num_locals: u32,
     pub init_scope_depth: u32,
     pub max_scope_depth: u32,
-    pub code: Vec<u8>,
-    pub exceptions: Vec<Exception>,
-    pub traits: Vec<Trait>,
+    /// The bytecode. WiiFlash Mission 120 (A2): empty when the ABC was read with `Reader::new_wiiflash_ranges`; the
+    /// bytes are then `code_len` bytes at `code_at` in the ABC data the reader was given.
+    pub code: Seldom<u8>,
+    /// WiiFlash Mission 120 (A2): offset of the bytecode in the ABC data (0 when `code` holds a copy).
+    pub code_at: u32,
+    /// WiiFlash Mission 120 (A2): length of the bytecode (always set).
+    pub code_len: u32,
+    pub exceptions: Seldom<Exception>,
+    pub traits: Seldom<Trait>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

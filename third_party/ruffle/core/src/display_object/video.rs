@@ -124,7 +124,8 @@ pub struct SwfVideoSource {
     ///
     /// Each frame consists of a start and end parameter which can be used
     /// to reconstruct a reference to the embedded bitstream.
-    frames: RefCell<BTreeMap<u32, (usize, usize)>>,
+    /// (block, start, end) of each frame's data in the movie data (WiiFlash Mission 149: block = core or segment).
+    frames: RefCell<BTreeMap<u32, (u32, usize, usize)>>,
 }
 
 impl<'gc> Video<'gc> {
@@ -219,13 +220,14 @@ impl<'gc> Video<'gc> {
         match self.0.source.get() {
             VideoSource::Swf(swf_source) => {
                 let subslice = SwfSlice::from(movie).to_subslice(tag.data);
+                let block = movie.wiiflash_locate(subslice.data()).map(|b| b.0).unwrap_or(u32::MAX);
                 let mut frames = swf_source.frames.borrow_mut();
 
                 if frames.contains_key(&tag.frame_num.into()) {
                     tracing::warn!("Duplicate frame {}", tag.frame_num);
                 }
 
-                frames.insert(tag.frame_num.into(), (subslice.start, subslice.end));
+                frames.insert(tag.frame_num.into(), (block, subslice.start, subslice.end));
             }
             VideoSource::NetStream { .. } => {}
             VideoSource::Unconnected { .. } => {}
@@ -318,10 +320,10 @@ impl<'gc> Video<'gc> {
 
         let res = match self.0.source.get() {
             VideoSource::Swf(swf_source) => match swf_source.frames.borrow().get(&frame_id) {
-                Some((slice_start, slice_end)) => {
+                Some((block, slice_start, slice_end)) => {
                     let encframe = EncodedFrame {
                         codec: swf_source.streamdef.codec,
-                        data: &self.0.movie.data()[*slice_start..*slice_end],
+                        data: self.0.movie.wiiflash_block(*block).get(*slice_start..*slice_end).unwrap_or(&[]),
                         frame_id,
                     };
                     context
@@ -390,12 +392,12 @@ impl<'gc> TDisplayObject<'gc> for Video<'gc> {
                     let stream = stream.unwrap();
                     let mut keyframes = BTreeSet::new();
 
-                    for (frame_id, (frame_start, frame_end)) in swf_source.frames.borrow().iter() {
+                    for (frame_id, (block, frame_start, frame_end)) in swf_source.frames.borrow().iter() {
                         let dep = context.video.preload_video_stream_frame(
                             stream,
                             EncodedFrame {
                                 codec: streamdef.codec,
-                                data: &movie.data()[*frame_start..*frame_end],
+                                data: movie.wiiflash_block(*block).get(*frame_start..*frame_end).unwrap_or(&[]),
                                 frame_id: *frame_id,
                             },
                         );

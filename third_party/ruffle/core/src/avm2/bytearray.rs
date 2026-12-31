@@ -1,6 +1,6 @@
 use crate::avm2::Activation;
 use crate::avm2::Error;
-use crate::avm2::error::{Error2006Type, make_error_2006, make_error_2030};
+use crate::avm2::error::{Error2006Type, make_error_1000, make_error_2006, make_error_2030};
 use crate::context::UpdateContext;
 use flate2::Compression;
 use flate2::read::*;
@@ -32,6 +32,9 @@ pub enum CompressionAlgorithm {
 pub enum ByteArrayError {
     EndOfFile,
     IndexOutOfBounds,
+    /// WiiFlash Mission 138 (B): the ByteArray could not grow (memory refused): Flash's "Error #1000: The system is
+    /// out of memory." (catchable by the game) instead of ending the program.
+    OutOfMemory,
 }
 
 impl ByteArrayError {
@@ -42,6 +45,7 @@ impl ByteArrayError {
             ByteArrayError::IndexOutOfBounds => {
                 make_error_2006(activation, Error2006Type::RangeError)
             }
+            ByteArrayError::OutOfMemory => make_error_1000(activation),
         }
     }
 }
@@ -51,6 +55,25 @@ impl ByteArrayError {
 pub enum ObjectEncoding {
     Amf0 = 0,
     Amf3 = 3,
+}
+
+/// WiiFlash Mission 149 (E4): ByteArray.compress results built fallibly and moved in (m149-off = Ruffle's path).
+pub static WIIFLASH_M149_ZLIB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// WiiFlash Mission 149 (E4): compress calls refused for memory (ByteArray unchanged, MemoryError thrown).
+pub static WIIFLASH_M149_ZLIB_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// WiiFlash Mission 149 (E4): the compress path of `ByteArray.compress` on `bytes` (tests/fixtures; no context
+/// needed). Returns the compressed bytes (Ok) or Err(original bytes, unchanged) when memory was refused.
+pub fn wiiflash_m149_compress(bytes: Vec<u8>, deflate: bool) -> Result<Vec<u8>, Vec<u8>> {
+    let mut st = ByteArrayStorage { bytes, position: Cell::new(0), endian: Endian::Big, object_encoding: ObjectEncoding::Amf3 };
+    let alg = if deflate { CompressionAlgorithm::Deflate } else { CompressionAlgorithm::Zlib };
+    match st.wiiflash_compress(alg) {
+        Ok(v) => {
+            st.wiiflash_set_bytes(v);
+            Ok(st.bytes)
+        }
+        Err(()) => Err(st.bytes),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -145,7 +168,7 @@ impl ByteArrayStorage {
         // We know this is safe as we've already checked it's u32::MAX or lower
         let new_len = offset + buf.len();
         if self.len() < new_len {
-            self.set_length(new_len);
+            self.try_set_length(new_len)?;
         }
         self.bytes
             .get_mut(offset..new_len)
@@ -187,7 +210,7 @@ impl ByteArrayStorage {
         // We know this is safe as we've already checked it's u32::MAX or lower
         let new_len = offset + amnt;
         if self.len() < new_len {
-            self.set_length(new_len);
+            self.try_set_length(new_len)?;
         }
 
         self.bytes.copy_within(start..end, offset);
@@ -223,9 +246,88 @@ impl ByteArrayStorage {
         buffer
     }
 
+    /// WiiFlash Mission 149 (E4): `compress` whose memory is fallible: the zlib/deflate output is reserved at its bound
+    /// first (one exact block; before: grown by doubling, up to 2x), and running out of memory is Err (the caller keeps
+    /// the ByteArray unchanged and throws MemoryError) instead of an empty result that cleared the ByteArray (silent
+    /// loss of the game's data). Other errors and LZMA: as `compress`.
+    pub fn wiiflash_compress(&mut self, algorithm: CompressionAlgorithm) -> Result<Vec<u8>, ()> {
+        let n = self.bytes.len();
+        let mut buffer = Vec::new();
+        if !matches!(algorithm, CompressionAlgorithm::Lzma) {
+            // zlib's compressBound + the zlib header/trailer
+            let on = crate::wiiflash_m1552::ON.load(std::sync::atomic::Ordering::Relaxed);
+            let bound = n + (n >> 12) + (n >> 14) + (n >> 25) + 13 + 6 + if on { 5 * (n / 65535 + 1) } else { 0 };
+            if buffer.try_reserve_exact(bound).is_err() {
+                WIIFLASH_M149_ZLIB_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(());
+            }
+        }
+        // Mission 155.2 (H1): the compressor's tables are infallible blocks (33 to 90 KiB). When they cannot be had, the
+        // data is written as stored deflate blocks: valid zlib/deflate data of the same bytes, only not smaller, so a
+        // game's save is kept. Otherwise the same stream as before, without flate2's 32 KiB copy of the input.
+        if crate::wiiflash_m1552::ON.load(std::sync::atomic::Ordering::Relaxed) && !matches!(algorithm, CompressionAlgorithm::Lzma) {
+            let zlib = matches!(algorithm, CompressionAlgorithm::Zlib);
+            if !crate::wiiflash_m1552::blocks_ok(&crate::wiiflash_m1552::DEFLATE_BLOCKS) {
+                crate::wiiflash_m1552::STORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::wiiflash_m1552::stored(&self.bytes, zlib, &mut buffer);
+                return Ok(buffer);
+            }
+            let r = if zlib {
+                flate2::bufread::ZlibEncoder::new(&*self.bytes, Compression::best()).read_to_end(&mut buffer)
+            } else {
+                flate2::bufread::DeflateEncoder::new(&*self.bytes, Compression::best()).read_to_end(&mut buffer)
+            };
+            return r.map(|_| buffer).map_err(|_| {
+                WIIFLASH_M149_ZLIB_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+        let r = match algorithm {
+            CompressionAlgorithm::Zlib => ZlibEncoder::new(&*self.bytes, Compression::best()).read_to_end(&mut buffer),
+            CompressionAlgorithm::Deflate => DeflateEncoder::new(&*self.bytes, Compression::best()).read_to_end(&mut buffer),
+            CompressionAlgorithm::Lzma => return Ok(self.compress(algorithm)),
+        };
+        match r {
+            Ok(_) => Ok(buffer),
+            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                WIIFLASH_M149_ZLIB_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(())
+            }
+            Err(e) => {
+                tracing::warn!("ByteArray.compress: {}", e);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// WiiFlash Mission 149 (E4): replaces the bytes with `v` (moved, no copy; the old block is freed). Position and
+    /// the other fields are left to the caller, as after `clear` + `write_bytes`.
+    pub fn wiiflash_set_bytes(&mut self, v: Vec<u8>) {
+        self.bytes = v;
+        self.position.set(0);
+    }
+
     /// Decompress the ByteArray into a temporary buffer.
     pub fn decompress(&mut self, algorithm: CompressionAlgorithm) -> Option<Vec<u8>> {
-        let mut buffer = Vec::new();
+       let mut buffer = Vec::new();
+        if crate::wiiflash_m1552::ON.load(std::sync::atomic::Ordering::Relaxed) && !matches!(algorithm, CompressionAlgorithm::Lzma) {
+            // Mission 155.2 (H1): no 32 KiB copy of the input; the decoder's window is asked for fallibly first
+            if !crate::wiiflash_m1552::blocks_ok(&crate::wiiflash_m1552::INFLATE_BLOCKS) {
+                WIIFLASH_M149_ZLIB_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
+            let r = if matches!(algorithm, CompressionAlgorithm::Zlib) {
+                flate2::bufread::ZlibDecoder::new(&*self.bytes).read_to_end(&mut buffer)
+            } else {
+                flate2::bufread::DeflateDecoder::new(&*self.bytes).read_to_end(&mut buffer)
+            };
+            return match r {
+                Ok(_) => Some(buffer),
+                Err(e) => {
+                    tracing::warn!("ByteArray.decompress: {}", e);
+                    None
+                }
+            };
+        }
         let error: Option<Box<dyn std::error::Error>> = match algorithm {
             CompressionAlgorithm::Zlib => {
                 let mut decoder = ZlibDecoder::new(&*self.bytes);
@@ -283,6 +385,20 @@ impl ByteArrayStorage {
     #[inline]
     pub fn shrink_to_fit(&mut self) {
         self.bytes.shrink_to_fit()
+    }
+
+    /// WiiFlash Mission 138 (B): `set_length` whose growth is fallible (OutOfMemory = nothing changed). Amortised
+    /// growth first (as `resize`), then the exact size; a shrink never allocates.
+    pub fn try_set_length(&mut self, new_len: usize) -> Result<(), ByteArrayError> {
+        if new_len > self.bytes.len() && crate::wiiflash_m138::OPTIONAL_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            let more = new_len - self.bytes.len();
+            if self.bytes.try_reserve(more).is_err() && self.bytes.try_reserve_exact(more).is_err() {
+                crate::wiiflash_m138::BYTEARRAY_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(ByteArrayError::OutOfMemory);
+            }
+        }
+        self.set_length(new_len);
+        Ok(())
     }
 
     #[inline]

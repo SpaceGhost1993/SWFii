@@ -156,7 +156,7 @@ impl Mapper {
     pub fn set_remote(&mut self,held:u32) {self.remote_held=held;}
     /// Mission 80: take these buttons away from Flash until they are released (keys they hold are released on the
     /// next update). Used for the diagnostics chord, so its buttons never act in the game while it is recognised.
-    pub fn block(&mut self,bits:u32) {self.blocked|=bits;}
+    pub fn block(&mut self,bits:u32) {self.blocked|=bits;self.remote_blocked|=bits&3;} // M134: also Wii Remote A/B as mouse (USB keyboard profile)
     /// Mission 89: Player 2's mapper uses Player 1's pointer (Flash has one mouse pointer): same position, and its mouse
     /// buttons work only once Player 1's pointer has been seen (exactly as Player 1's own buttons).
     pub fn follow(&mut self,other:&Mapper) {self.cursor=other.cursor;self.seen_pointer=other.seen_pointer;}
@@ -198,10 +198,11 @@ impl Mapper {
     }
 }
 
-/// Mission 80: Wii Remote 1 + 2 + D-pad Down (physical buttons, gamepad::BUTTONS bits 14, 15 and 11) toggles the
-/// live diagnostics overlay. Buttons 1 and 2 alone are ordinary gameplay buttons.
-pub const DIAG_CHORD:u32=(1<<14)|(1<<15)|(1<<11);
-/// Edge detector for DIAG_CHORD: fires once when all three are held, then not again until all three were let go
+/// Mission 80: Wii Remote 1 + 2 + D-pad Down (physical buttons, gamepad::BUTTONS bits 14, 15 and 11) toggled the
+/// live diagnostics overlay. Mission 134 (A1): B (bit 1) is required too, so the overlay no longer opens by accident in
+/// games that use 1, 2 and Down together: 1 + 2 + D-pad Down + B. Any part of the combination is ordinary gameplay input.
+pub const DIAG_CHORD:u32=(1<<14)|(1<<15)|(1<<11)|(1<<1);
+/// Edge detector for DIAG_CHORD: fires once when all four are held, then not again until all four were let go
 /// (holding does not repeat; pressing the combination again toggles back).
 #[derive(Default,Debug)]
 pub struct Chord {latched:bool}
@@ -221,8 +222,8 @@ impl Chord {
 /// releasing its held keys. Repeats within one source remain intact.
 /// Mission 85: mouse buttons too: a remapped USB key and a Wii Remote button pressing the same mouse button give one
 /// MouseDown (the first) and one MouseUp (the last release).
-pub struct EventMux {owners:[u8;256],suppress_text:[bool;3],mouse_owners:[u8;3],m106_down_loop:Vec<u32>}
-impl Default for EventMux {fn default()->Self{Self{owners:[0;256],suppress_text:[false;3],mouse_owners:[0;3],m106_down_loop:vec![0;256]}}}
+pub struct EventMux {owners:[u8;256],suppress_text:[bool;3],mouse_owners:[u8;3],m106_down_loop:Vec<u32>,m150_up_loop:Vec<u32>}
+impl Default for EventMux {fn default()->Self{Self{owners:[0;256],suppress_text:[false;3],mouse_owners:[0;3],m106_down_loop:vec![0;256],m150_up_loop:vec![0;256]}}}
 /// Mission 106 (O4): key events the mux delivered to the player: downs, ups, ups delivered in the same main loop as the
 /// key's down (the press began and ended between two Flash updates, so no update saw the key held), and the loop count.
 pub mod m106k {
@@ -232,8 +233,12 @@ pub mod m106k {
     pub static SAME_LOOP_UPS: AtomicU32 = AtomicU32::new(0);
     /// main-loop number (1, 2, ...); the host calls `next_loop` once per loop, before polling input
     pub static LOOP: AtomicU32 = AtomicU32::new(1);
+    /// Mission 150 (F, diagnostics only): a key pressed again at most 3 main loops after its release (a fighting game can
+    /// read that as a double tap / dash); of them arrow keys; the event itself is unchanged.
+    pub static M150_REPRESS: AtomicU32 = AtomicU32::new(0);
+    pub static M150_REPRESS_ARROWS: AtomicU32 = AtomicU32::new(0);
     pub fn next_loop() { LOOP.fetch_add(1, Relaxed); }
-    pub fn take() -> [u32; 3] { [DOWNS.swap(0, Relaxed), UPS.swap(0, Relaxed), SAME_LOOP_UPS.swap(0, Relaxed)] }
+    pub fn take() -> [u32; 3] { M150_REPRESS.store(0, Relaxed); M150_REPRESS_ARROWS.store(0, Relaxed); [DOWNS.swap(0, Relaxed), UPS.swap(0, Relaxed), SAME_LOOP_UPS.swap(0, Relaxed)] }
 }
 impl EventMux {
     /// Mission 106 (O4): keys the player currently sees held (delivered down, no up yet).
@@ -261,8 +266,10 @@ impl EventMux {
         }
         // Mission 106 (O4): delivery counters (the event itself is unchanged)
         {use std::sync::atomic::Ordering::Relaxed;let l=m106k::LOOP.load(Relaxed);match &e {
-            PlayerEvent::KeyDown{..}=>{m106k::DOWNS.fetch_add(1,Relaxed);self.m106_down_loop[i]=l;},
-            PlayerEvent::KeyUp{..}=>{m106k::UPS.fetch_add(1,Relaxed);if self.m106_down_loop[i]==l{m106k::SAME_LOOP_UPS.fetch_add(1,Relaxed);}},_=>{},
+            PlayerEvent::KeyDown{..}=>{m106k::DOWNS.fetch_add(1,Relaxed);self.m106_down_loop[i]=l;
+                let u=self.m150_up_loop[i];if u!=0&&l.wrapping_sub(u)<=3{m106k::M150_REPRESS.fetch_add(1,Relaxed);
+                    if matches!(k,ruffle_core::events::PhysicalKey::ArrowLeft|ruffle_core::events::PhysicalKey::ArrowRight|ruffle_core::events::PhysicalKey::ArrowUp|ruffle_core::events::PhysicalKey::ArrowDown){m106k::M150_REPRESS_ARROWS.fetch_add(1,Relaxed);}}},
+            PlayerEvent::KeyUp{..}=>{m106k::UPS.fetch_add(1,Relaxed);self.m150_up_loop[i]=l;if self.m106_down_loop[i]==l{m106k::SAME_LOOP_UPS.fetch_add(1,Relaxed);}},_=>{},
         }}}}
         emit(e);
     }
@@ -290,6 +297,23 @@ pub fn save_profile(path:&std::path::Path,p:&Profile)->std::io::Result<()> {
 #[cfg(test)] #[path="gamepad_m87_tests.rs"] mod m87_tests;
 #[cfg(test)] mod m106_input_tests {
     use super::*;
+    /// Mission 150 (F): a release followed by a press of the same key within 3 loops is counted (arrows separately);
+    /// a press 5 loops after the release is not; the events pass unchanged.
+    #[test] fn m150_repress_counter(){
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut m=EventMux::default();let left=keyboard::descriptor(80,0,0).unwrap();let mut v=vec![];
+        let (r0,a0)=(m106k::M150_REPRESS.load(Relaxed),m106k::M150_REPRESS_ARROWS.load(Relaxed));
+        m106k::next_loop();m.event(1,PlayerEvent::KeyDown{key:left},|e|v.push(e));
+        m106k::next_loop();m.event(1,PlayerEvent::KeyUp{key:left},|e|v.push(e));
+        m106k::next_loop();m106k::next_loop();m.event(1,PlayerEvent::KeyDown{key:left},|e|v.push(e));
+        assert!(m106k::M150_REPRESS.load(Relaxed)>r0&&m106k::M150_REPRESS_ARROWS.load(Relaxed)>a0,"re-press after 2 loops counted");
+        let (r1,_)=(m106k::M150_REPRESS.load(Relaxed),0);
+        m.event(1,PlayerEvent::KeyUp{key:left},|e|v.push(e));
+        for _ in 0..5{m106k::next_loop();}
+        m.event(1,PlayerEvent::KeyDown{key:left},|e|v.push(e));
+        assert_eq!(m106k::M150_REPRESS.load(Relaxed),r1,"press 5 loops later not counted");
+        assert_eq!(v.len(),5);
+    }
     /// Mission 106 (O4): several key events in one loop reach the player in order, none lost or merged; a press and
     /// release in the same loop is counted; nothing stays held.
     #[test] fn m106_several_events_in_one_loop_keep_order_and_count(){
@@ -355,7 +379,7 @@ pub fn save_profile(path:&std::path::Path,p:&Profile)->std::io::Result<()> {
     #[test] fn diagnostics_chord_toggles_once_and_buttons_1_and_2_stay_gameplay_buttons(){
         // Horizontal defaults: 1 = Z (29), 2 = Space (44), physical Down = Right Arrow (79).
         let mut p=Profile::default();p.map[14]=Binding::key(29);p.map[15]=Binding::key(44);p.map[11]=Binding::key(79);
-        let (one,two,down)=(1u32<<14,1u32<<15,1u32<<11);
+        let (one,two,down,b)=(1u32<<14,1u32<<15,1u32<<11,1u32<<1);
         let keys_down=|v:&[PlayerEvent]|v.iter().filter_map(|e|if let PlayerEvent::KeyDown{key}=e{Some(key.physical_key)}else{None}).collect::<Vec<_>>();
         let mut m=Mapper::default();let mut c=Chord::default();
         // 1 alone and 2 alone reach the game and never toggle diagnostics.
@@ -363,20 +387,25 @@ pub fn save_profile(path:&std::path::Path,p:&Profile)->std::io::Result<()> {
         assert!(!c.update(true,0));feed(&mut m,&p,snapshot(0));
         assert!(!c.update(true,two));assert_eq!(keys_down(&feed(&mut m,&p,snapshot(two))),vec![ruffle_core::events::PhysicalKey::Space]);
         assert!(!c.update(true,0));feed(&mut m,&p,snapshot(0));
-        // Sequential press 1, then 2, then Down: fires exactly when the third button arrives.
+        // Mission 134: 1 + 2 + Down without B is gameplay input (the old chord no longer toggles).
+        assert!(!c.update(true,one|two|down));assert_eq!(feed(&mut m,&p,snapshot(one|two|down)).iter().filter(|e|matches!(e,PlayerEvent::KeyDown{..})).count(),3);
+        assert!(!c.update(true,0));feed(&mut m,&p,snapshot(0));
+        // Sequential press 1, then 2, then Down, then B: fires exactly when the fourth button arrives.
         let mut toggles=0;let mut ups=0;let mut downs_after=0;
-        for (frame,held) in [one,one|two,one|two|down,one|two|down,one|two|down,two|down,down,0].into_iter().enumerate() {
+        for (frame,held) in [one,one|two,one|two|down,one|two|down|b,one|two|down|b,one|two|down|b,two|down,down,0].into_iter().enumerate() {
             if c.update(true,held) {toggles+=1;m.block(DIAG_CHORD);}
             let v=feed(&mut m,&p,snapshot(held));
             ups+=v.iter().filter(|e|matches!(e,PlayerEvent::KeyUp{..})).count();
-            if frame>=2 {downs_after+=v.iter().filter(|e|matches!(e,PlayerEvent::KeyDown{..})).count();}
+            if frame>=3 {downs_after+=v.iter().filter(|e|matches!(e,PlayerEvent::KeyDown{..})).count();}
         }
         assert_eq!(toggles,1,"holding the chord toggles once");
         assert_eq!(downs_after,0,"recognised chord input never reaches the game");
-        assert_eq!(ups,2,"Z and Space pressed before the chord completed are released");
+        assert_eq!(ups,3,"Z, Space and Right pressed before the chord completed are released");
         // Repeating the combination toggles again (off); disconnecting never fires.
-        assert!(c.update(true,one|two|down));assert!(!c.update(true,one|two|down));c.update(true,0);
-        assert!(!c.update(false,one|two|down));
+        assert!(c.update(true,one|two|down|b));assert!(!c.update(true,one|two|down|b));c.update(true,0);
+        assert!(!c.update(false,one|two|down|b));
+        // Letting go of only B and pressing it again (1 + 2 + Down still held) does not re-open: all four must be released.
+        assert!(c.update(true,one|two|down|b));assert!(!c.update(true,one|two|down));assert!(!c.update(true,one|two|down|b));c.update(true,0);
         // After release, 1 and 2 work in the game again.
         let mut m2=Mapper::default();m2.block(DIAG_CHORD);feed(&mut m2,&p,snapshot(0));
         assert_eq!(keys_down(&feed(&mut m2,&p,snapshot(one))),vec![ruffle_core::events::PhysicalKey::KeyZ]);

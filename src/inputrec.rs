@@ -308,7 +308,7 @@ pub struct Script {
 }
 
 /// Mission 107: storage keys already recorded in this recording (cleared by `InputRec::start`; at most 64).
-static SAVES_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static SAVES_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Mission 107: largest save recorded (bigger ones are recorded as "too large" and must be supplied by hand).
 pub const MAX_SAVE: usize = 64 * 1024;

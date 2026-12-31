@@ -42,7 +42,7 @@ pub fn script_time_limit() -> std::time::Duration {
 }
 
 fn sw_at(dir: &str, name: &str) -> bool {
-    std::fs::metadata(format!("{dir}/{name}")).is_ok()
+    crate::devcfg::marker_in(dir, &format!("{name}"))
 }
 
 /// Reads the switches from `dir` (the Wii: "sd:/wiiflash", after the SD card is mounted).
@@ -96,6 +96,12 @@ pub fn bitmapdata_line() -> String {
         format!(" (decode counts are totals; at the last check {} live, {} holding pixels, most held at once {} KiB; {} links ended by writes; Stage3D uploads handed over without a copy {}) | dead NewFunction+Pop removed: {}",
             d(4), d(7), d(6), d(0), ruffle_core::bitmap::bitmap_data::WIIFLASH_M118_TEXUP_DIRECT.load(Relaxed),
             ruffle_core::wiiflash_profile::M118_DEADFUNC_COUNT.load(Relaxed))
+    } + &format!(" | M122 JPEG row decodes {}", ruffle_core::bitmap::bitmap_data::WIIFLASH_M122_JPEG_ROW_DECODES.load(Relaxed))
+      + &{
+        // Mission 123 (N): row-band storage of never-written library pixels (totals since boot)
+        let b = |i: usize| ruffle_core::bitmap::bitmap_data::WIIFLASH_M123_BAND_STATS[i].load(Relaxed);
+        format!(" | M123 row bands: {} images ({} bands, {} KiB), {} made contiguous later, {} row reads, {} pixel reads, {} dropped, {} refused",
+            b(0), b(1), b(2), b(3), b(4), b(5), b(6), b(7))
     }
 }
 
@@ -107,7 +113,7 @@ pub fn auto_folders() -> bool {
 // (e.g. "sd:/wiiflash/games/plants vs zombies"); main = '/'-separated path inside the folder. Bounded.
 pub const PICKS_FILE: &str = "sd:/wiiflash/config/start-files.txt";
 pub const PICKS_MAX: usize = 500;
-static PICKS: Mutex<Option<BTreeMap<String, String>>> = Mutex::new(None);
+pub(crate) static PICKS: Mutex<Option<BTreeMap<String, String>>> = Mutex::new(None);
 
 pub fn parse_picks(text: &str) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();

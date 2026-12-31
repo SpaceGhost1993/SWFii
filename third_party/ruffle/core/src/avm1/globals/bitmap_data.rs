@@ -124,6 +124,7 @@ fn constructor<'gc>(
         transparency,
         fill_color,
     );
+    activation.context.library.wiiflash_m128_add(bitmap_data); // Mission 128 (J)
     this.set_native(
         activation.context.gc_context,
         NativeObject::BitmapData(bitmap_data),
@@ -600,6 +601,10 @@ fn draw<'gc>(
                 "Render backend does not support BitmapData.draw"
             );
         }
+        // WiiFlash Mission 139 (A): not done for want of memory; the target is unchanged (counted: AVM1 has no error)
+        Err(BitmapDataDrawError::OutOfMemory) => {
+            tracing::error!("Mission 139: BitmapData.draw not done (no memory for its textures)");
+        }
     }
 
     Ok(0.into())
@@ -657,7 +662,8 @@ fn apply_filter<'gc>(
     let filter = bitmap_filter::avm1_to_filter(filter_object, activation.context);
 
     if let Some(filter) = filter {
-        operations::apply_filter(
+        // WiiFlash Mission 139 (A): Flash's result code for a filter that was not applied: a negative number
+        if operations::apply_filter(
             activation.context,
             bitmap_data,
             source,
@@ -665,7 +671,11 @@ fn apply_filter<'gc>(
             (src_width, src_height),
             (dest_x, dest_y),
             filter,
-        );
+        )
+        .is_err()
+        {
+            return Ok((-1).into());
+        }
         return Ok(0.into());
     }
 
@@ -982,7 +992,8 @@ fn copy_pixels<'gc>(
             merge_alpha.unwrap_or(true),
         );
     } else {
-        operations::copy_pixels(
+        // Mission 139 (B2): false = not done for want of memory (target unchanged, counted; AVM1 has no error here)
+        let _ = operations::copy_pixels(
             activation.context,
             bitmap_data,
             src_bitmap,
@@ -1301,19 +1312,22 @@ fn compare<'gc>(
         return Ok(DIFFERENT_HEIGHTS.into());
     }
 
-    match operations::compare(
+    // WiiFlash Mission 149 (I3): not enough memory for a large result = undefined (AVM1 has no MemoryError; logged
+    // and counted), never a whole-buffer fallback
+    match operations::wiiflash_m149_compare(
         activation.context.gc_context,
         activation.context.renderer,
         this_bitmap_data,
         other_bitmap_data,
     ) {
-        Some(bitmap_data) => Ok(new_bitmap_data(
+        Ok(Some(bitmap_data)) => Ok(new_bitmap_data(
             this.get_local_stored(istr!("__proto__"), activation),
             bitmap_data,
             activation,
         )
         .into()),
-        None => Ok(EQUIVALENT.into()),
+        Ok(None) => Ok(EQUIVALENT.into()),
+        Err(()) => Ok(Value::Undefined),
     }
 }
 
@@ -1341,6 +1355,20 @@ fn load_bitmap<'gc>(
         return Ok(Value::Undefined);
     };
     let _tag = crate::memtag::scope(crate::memtag::BITMAPDATA);
+    // WiiFlash Mission 148 (A2): as AVM2 library symbols (M118): the library image is the source, decoded when its
+    // pixels are first used (a large one by row bands, M123), instead of one whole decode here (and no panic on a
+    // damaged image: m118_decode's transparent pixels, counted). M148 off = 1.47 (the whole decode).
+    let size = bitmap.compressed().size();
+    if crate::bitmap::bitmap_data::m148_on()
+        && crate::bitmap::bitmap_data::WIIFLASH_M118_SYMBOL_LAZY.load(std::sync::atomic::Ordering::Relaxed)
+        && size.width as u64 * size.height as u64 != 0
+    {
+        let mc = activation.context.gc_context;
+        let bmd = BitmapData::m118_new_from_source(mc, size.width, size.height, true, bitmap.compressed().clone());
+        activation.context.library.wiiflash_m118_add(mc, bmd.m118_weak());
+        crate::bitmap::bitmap_data::WIIFLASH_M148_STATS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(new_bitmap_data(this.get_local_stored(istr!("prototype"), activation), bmd, activation).into());
+    }
     let bitmap = bitmap.compressed().decode().unwrap();
 
     let transparency = true;

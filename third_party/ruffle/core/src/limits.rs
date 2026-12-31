@@ -76,7 +76,9 @@ impl ExecutionLimit {
             *oplimit = oplimit.saturating_sub(ops);
 
             if *oplimit == 0 {
-                if context.update_start.elapsed() >= self.time_limit {
+                let elapsed = context.update_start.elapsed();
+                crate::wiiflash_m121::progress(elapsed); // WiiFlash Mission 121 (I1): opt-in diagnostics only
+                if elapsed >= self.time_limit {
                     return true;
                 }
 

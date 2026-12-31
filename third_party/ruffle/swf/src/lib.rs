@@ -24,6 +24,8 @@ mod tag_code;
 mod types;
 pub mod write;
 pub mod wiiflash_spill; // WiiFlash Mission 118 (R4): media payloads on the SD card
+pub mod wiiflash_pack; // WiiFlash Mission 156 (E1): embedded data compressed in memory
+pub mod wiiflash_seg; // WiiFlash Mission 149 (A): segmented SWF bodies (out-of-line definition tags)
 
 #[cfg(test)]
 mod test_data;

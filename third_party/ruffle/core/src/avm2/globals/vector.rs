@@ -80,7 +80,7 @@ pub fn call_handler<'gc>(
         .coerce_to_i32(activation)?;
 
     let mut new_storage = VectorStorage::new(0, false, value_type);
-    new_storage.reserve_exact(length as usize);
+    new_storage.m1552_reserve(length as usize, activation)?;
 
     let value_type_for_coercion = new_storage.value_type_for_coercion(activation);
 
@@ -171,7 +171,7 @@ pub fn concat_helper<'gc>(
     let mut new_vector_storage = this
         .as_vector_storage()
         .expect("Receiver is of type Vector.<T>")
-        .clone();
+        .m1552_clone(activation)?;
 
     let original_length = new_vector_storage.length();
 
@@ -218,6 +218,7 @@ pub fn join<'gc>(
         // The vector may be modified by user code while joining, so only
         // borrow it to read the length and each element.
         let length = vector.storage().length();
+        crate::wiiflash_m1552::room_for(activation, &[length * size_of::<AvmString<'_>>()])?; // WiiFlash Mission 155.2 (H)
         let mut accum = Vec::with_capacity(length);
 
         for i in 0..length {
@@ -229,6 +230,7 @@ pub fn join<'gc>(
             }
         }
 
+        crate::wiiflash_m1552::room_for_text(activation, &accum, separator.len())?; // WiiFlash Mission 155.2 (H)
         return Ok(AvmString::new(activation.gc(), crate::string::join(&accum, &separator)).into());
     }
 
@@ -627,10 +629,17 @@ pub fn sort<'gc>(
             }
         };
 
-        let mut values: Vec<_> = vector.storage().iter().collect();
+        // Mission 155.2 (A): the owner's Run 3 crash was this copy as one infallible block
+        let n = vector.storage().length();
+        let mut values = crate::avm2::vector::m1552_temp(activation, n)?;
+        for v in vector.storage().iter() {
+            values.push(v);
+        }
 
         let mut unique_sort_satisfied = true;
-        super::array::qsort(&mut values, &mut |a, b| {
+        let (m156_t, mut m156_n) = (std::time::Instant::now(), 0u32);
+        crate::wiiflash_m1552::sort(&mut values, &mut |a, b| {
+            m156_n += 1;
             compare(activation, *a, *b).map(|cmp| {
                 if cmp == Ordering::Equal {
                     unique_sort_satisfied = false;
@@ -642,6 +651,7 @@ pub fn sort<'gc>(
                 }
             })
         })?;
+        crate::wiiflash_m156::sorted(n, m156_n, m156_t.elapsed().as_micros() as u64);
 
         //NOTE: RETURNINDEXEDARRAY does NOT actually return anything useful.
         //The actual sorting still happens, but the results are discarded.
@@ -650,7 +660,7 @@ pub fn sort<'gc>(
         }
 
         if !options.contains(SortOptions::UNIQUE_SORT) || unique_sort_satisfied {
-            vector.storage_mut(activation.gc()).replace_storage(values);
+            vector.storage_mut(activation.gc()).m1552_replace(&values, activation)?;
         }
 
         return Ok(this.into());
@@ -696,11 +706,8 @@ pub fn splice<'gc>(
     }
 
     if let Some(mut vs) = this.as_vector_storage_mut(activation.gc()) {
-        let new_vs = VectorStorage::from_values(
-            vs.splice(start..end, coerced_args)?,
-            false,
-            vs.value_type(),
-        );
+        // WiiFlash Mission 130 (D5): the removed elements become the new storage directly
+        let new_vs = vs.m130_splice_new(start..end, coerced_args, activation)?;
         let new_vector = VectorObject::from_vector(new_vs, activation);
 
         return Ok(new_vector.into());

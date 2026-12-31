@@ -35,7 +35,8 @@ mod edit_text;
 mod graphic;
 mod interactive;
 mod loader_display;
-mod morph_shape;
+pub(crate) mod m155_walk; // Mission 155 (A1)
+pub(crate) mod morph_shape;
 mod movie_clip;
 mod stage;
 mod text;
@@ -311,6 +312,11 @@ pub struct DisplayObjectBase<'gc> {
     /// Bit flags for various display object properties.
     flags: Cell<DisplayObjectFlags>,
 
+    /// WiiFlash Mission 155 (A1, m155_walk.rs): per frame phase, which children have something to do.
+    m155_only: [Cell<usize>; m155_walk::PHASES],
+    #[collect(require_static)]
+    m155_more: m155_walk::More,
+
     /// The 'internal' scroll rect used for rendering and methods like 'localToGlobal'.
     /// This is updated from 'pre_render'
     scroll_rect: Cell<Option<Rectangle<Twips>>>,
@@ -364,6 +370,8 @@ impl Default for DisplayObjectBase<'_> {
             blend_mode: Default::default(),
             opaque_background: Default::default(),
             flags: Cell::new(DisplayObjectFlags::VISIBLE),
+            m155_only: [const { Cell::new(m155_walk::MANY) }; m155_walk::PHASES],
+            m155_more: Default::default(),
             scroll_rect: Cell::new(None),
             next_scroll_rect: Default::default(),
             scaling_grid: Default::default(),
@@ -385,6 +393,7 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// Reset all properties that would be adjusted by a movie load.
     fn reset_for_movie_load(&self) {
         let flags_to_keep = self.flags.get() & DisplayObjectFlags::LOCK_ROOT;
+        m155_walk::roots::stale(); // Mission 155.1
         self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE);
     }
 
@@ -394,6 +403,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_depth(&self, depth: Depth) {
         wiiflash_m97_path::bump_by(0);
+        crate::wiiflash_m146::depth_changed(self.parent.get().is_some()); // Mission 146 (A)
         self.depth.set(depth);
     }
 
@@ -644,6 +654,13 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_name(this: &Write<Self>, name: AvmString<'gc>) {
         wiiflash_m97_path::bump_by(1);
+        // Mission 145 (D): sticky "some display object was ever given a name like a button handler" (the only name
+        // setter; objects are created unnamed). While false, no child can match a handler name.
+        #[cfg(feature = "wiiflash_handler_filter")]
+        if crate::avm1::may_be_button_handler_name(&name) {
+            crate::avm1::M145_HANDLER_NAMED.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::wiiflash_m146::handler_epoch_bump(); // Mission 146 (H)
+        }
         #[cfg(feature = "wiiflash_child_filter")]
         crate::display_object::container::name_filter::name_changed();
         unlock!(this, Self, name).set(Some(name));
@@ -694,7 +711,14 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// properly handles 'orphan' movie clips
     fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
         wiiflash_m97_path::bump_by(2);
-        unlock!(this, Self, parent).set(parent)
+        crate::wiiflash_m146::parent_changed(); // Mission 146 (A)
+        unlock!(this, Self, parent).set(parent);
+        if parent.is_some() {
+            this.m155_inserted(); // Mission 155 (A1)
+            m155_walk::roots::stale(); // Mission 155.1: perhaps an orphan until now
+        } else {
+            this.m1551_is_root();
+        }
     }
 
     fn avm1_removed(&self) -> bool {
@@ -707,10 +731,6 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     pub fn should_skip_next_enter_frame(&self) -> bool {
         self.contains_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME)
-    }
-
-    pub fn set_skip_next_enter_frame(&self, skip: bool) {
-        self.set_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME, skip);
     }
 
     fn set_avm1_removed(&self, value: bool) {
@@ -829,6 +849,8 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_placed_by_avm2_script(&self, value: bool) {
         self.set_flag(DisplayObjectFlags::PLACED_BY_AVM2_SCRIPT, value);
+        m155_walk::roots::stale(); // Mission 155.1: cleanup_dead_orphans reads it
+        self.m155_mark(m155_walk::Phase::Construct); // Mission 155 (A1)
     }
 
     fn being_removed_by_avm2(&self) -> bool {
@@ -858,6 +880,14 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn bitmap_cache_mut(&self) -> RefMut<'_, Option<BitmapCache>> {
         RefMut::map(self.cell.borrow_mut(), |c| &mut c.cache)
+    }
+
+    /// WiiFlash Mission 144 (I3, development diagnostics): the cache texture handle and whether the cache is dirty.
+    pub fn wiiflash_m144_cache_handle(&self) -> Option<(ruffle_render::bitmap::BitmapHandle, bool)> {
+        let c = self.cell.try_borrow().ok()?;
+        let cache = c.cache.as_ref()?;
+        let dirty = cache.matrix_a.is_nan();
+        cache.bitmap.as_ref().map(|b| (b.handle.clone(), dirty))
     }
 
     /// Mission 110 (O3): drop the cache texture (keep the cache entry, made dirty: rebuilt when next drawn).
@@ -1572,9 +1602,18 @@ pub trait TDisplayObject<'gc>:
         include_own_filters: bool,
         view_matrix: &Matrix,
     ) -> Rectangle<Twips> {
-        let mut bounds = *matrix * self.self_bounds(BoundsMode::Engine);
+        // WiiFlash Mission 144 (C18): an object with a scrollRect draws only inside (0, 0, w, h) of its own space
+        // (apply_standard_mask_and_scroll crops there; bounds_with_transform already answers this rectangle). Without
+        // this, a filtered/cached parent of a scrollRect window over a large bitmap was sized for the whole bitmap and
+        // went over the renderer's cache limit (Wii: drawn without its filters). Own filters still grow it below.
+        let scrolled = if crate::avm1::wiiflash_m143::m144_scroll_bounds_on() { self.scroll_rect() } else { None };
+        let mut bounds = if let Some(r) = scrolled {
+            *matrix * Rectangle { x_min: Twips::ZERO, y_min: Twips::ZERO, x_max: r.width(), y_max: r.height() }
+        } else {
+            *matrix * self.self_bounds(BoundsMode::Engine)
+        };
 
-        if let Some(ctr) = self.as_container() {
+        if let (None, Some(ctr)) = (scrolled, self.as_container()) {
             for child in ctr.iter_render_list() {
                 let matrix = *matrix * child.base().matrix();
                 bounds =
@@ -2005,6 +2044,7 @@ pub trait TDisplayObject<'gc>:
 
     #[no_dynamic]
     fn set_name(self, mc: &Mutation<'gc>, name: AvmString<'gc>) {
+        crate::wiiflash_m146::renamed(self.parent(), mc); // Mission 146 (A): the parent's lookups see the name
         DisplayObjectBase::set_name(Gc::write(mc, self.base()), name)
     }
 
@@ -2668,10 +2708,9 @@ pub trait TDisplayObject<'gc>:
 
     /// Run any frame scripts (if they exist and this object needs to run them).
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
-        if let Some(container) = self.as_container() {
-            for child in container.iter_render_list() {
-                child.run_frame_scripts(context);
-            }
+        // Mission 155 (A1): the children that have something to do
+        for child in m155_walk::pending(self.into(), m155_walk::Phase::Scripts, false).into_iter().flatten() {
+            m155_walk::scripts(child, context);
         }
     }
 
@@ -3294,6 +3333,11 @@ bitflags! {
         /// events before removing it. Removing it again with these methods in
         /// the meantime throws an error.
         const BEING_REMOVED_BY_AVM2   = 1 << 17;
+
+        /// WiiFlash Mission 155 (A1, m155_walk.rs): construct_frame / run_frame_scripts / enter_frame have nothing to do here or below.
+        const M155_CONSTRUCT_CLEAN    = 1 << 18;
+        const M155_SCRIPTS_CLEAN      = 1 << 19;
+        const M155_ENTER_CLEAN        = 1 << 20;
     }
 }
 
@@ -3547,7 +3591,8 @@ pub mod wiiflash_m97_path {
     pub static WALKED: AtomicU32 = AtomicU32::new(0);
     #[inline]
     pub fn bump() {
-        crate::wiiflash_m112::bump_dl(); // Mission 112: display-list epoch (lookup cache)
+        // Mission 146 (A): the M112 display-list epoch is no longer bumped here: each caller of `bump_by` reports its
+        // change to `crate::wiiflash_m146` (localized or global, see there).
         if LO.fetch_add(1, Relaxed) == u32::MAX {
             HI.fetch_add(1, Relaxed);
         }

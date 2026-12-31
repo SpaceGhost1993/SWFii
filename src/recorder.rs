@@ -27,7 +27,10 @@ pub const BUILD_ID: &str = env!("SWFII_BUILD_ID");
 /// Mission 54: short build tag shown on the out-of-memory screen (M47-M53 printed a fixed "M47" there, the mission that
 /// introduced the screen format, whatever the build).
 /// Mission 116.1 (H9): from VERSION.toml (was a fixed "M109" since Mission 109).
-pub const BUILD_TAG: &str = env!("SWFII_TAG");
+pub const BUILD_TAG: &str = concat!(env!("SWFII_TAG"), " #", env!("SWFII_STAMP"));
+/// Mission 133 (P0 build identity): build.py's stamp (UTC MMDD.HHMM; "pc" on the PC harness). BUILD_TAG above carries it
+/// on every FATAL/OOM line, and link.py looks for that exact string ("<tag> #<stamp>") in boot.dol (stale-staticlib check).
+pub const BUILD_STAMP: &str = env!("SWFII_STAMP");
 /// Mission 99: " LTO" in the codegen-units 1 + fat LTO comparison build (build.py WIIFLASH_VARIANT=lto), else empty.
 pub const VARIANT: &str = match option_env!("WIIFLASH_VARIANT_TAG") { Some(s) => s, None => "" };
 /// Mission 107: the real compiler settings of this build (build.py WIIFLASH_BUILD_PROFILE, from Cargo.toml + the
@@ -682,6 +685,17 @@ impl Recorder {
     pub fn set_extra(&mut self, text: String) {
         self.extra = text;
     }
+    /// Mission 144 (K): the capture so far, for the incremental checkpoint (no allocation; `w` is a fixed buffer).
+    pub fn m144_partial(&self, w: &mut dyn std::fmt::Write) {
+        let n = self.loops.max(1);
+        let ms = |s: u64| s as f64 / n as f64 / 1000.0;
+        let _ = write!(w, "capture so far: {} loops ({} dropped), {} Flash frames in {:.1} s | per loop ms: loop {:.2} tick {:.2} render {:.2} gpu {:.2} vsync {:.2} input {:.2} idle {:.2} | worst loop {:.1} ms at {:.1} s | loops over the slow mark {} | draws {:.0} tris {:.0} per loop | heap max {} KiB, live {}..{} KiB",
+            self.loops, self.dropped, self.flash_frames, self.start.elapsed().as_secs_f64(),
+            ms(self.sum_loop), ms(self.sum_tick), ms(self.sum_render), ms(self.sum_gpu), ms(self.sum_vsync), ms(self.sum_input), ms(self.sum_idle),
+            self.worst_loop as f64 / 1000.0, self.worst_loop_at as f64 / 1e6, self.over_slow,
+            self.sum_draws as f64 / n as f64, self.sum_tris as f64 / n as f64, self.heap_max >> 10, self.live_min >> 10, self.live_max >> 10);
+    }
+
     pub fn meta(&self) -> &Meta {
         &self.meta
     }
@@ -861,7 +875,7 @@ impl Recorder {
         writeln!(o, "  VM:              {}", if m.as3 { "AVM2 (ActionScript 3)" } else { "AVM1 (ActionScript 1/2)" })?;
         writeln!(o, "  Stage:           {} x {}", m.stage.0, m.stage.1)?;
         writeln!(o, "  Requested FPS:   {:.2}", m.fps)?;
-        writeln!(o, "  Build:           {BUILD_ID}{VARIANT} ({PROFILE})")?;
+        writeln!(o, "  Build:           {BUILD_ID}{VARIANT} #{BUILD_STAMP} ({PROFILE})")?;
         writeln!(o, "  AVM1 switches:   M67 property cache {}, M68 name-hash memo {}, M69 GetMember path {}",
             if ruffle_core::wiiflash_profile::m67_fast() { "on" } else { "OFF (m67-off.txt)" },
             if ruffle_core::wiiflash_profile::m68_fast() { "on" } else { "OFF (m68-off.txt)" },

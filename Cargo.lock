@@ -1116,8 +1116,6 @@ dependencies = [
 [[package]]
 name = "lyon_tessellation"
 version = "1.0.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "579d42360a4b09846eff2feef28f538696c7d6c7439bfa65874ff3cbe0951b2c"
 dependencies = [
  "float_next_after",
  "lyon_path",
@@ -1589,6 +1587,7 @@ dependencies = [
  "jpeg-decoder",
  "lyon",
  "lyon_geom",
+ "miniz_oxide",
  "naga-agal",
  "num-derive",
  "num-traits",
@@ -1811,6 +1810,7 @@ dependencies = [
  "flate2",
  "log",
  "lzma-rs",
+ "miniz_oxide",
  "num-derive",
  "num-traits",
  "simple_asn1",
@@ -1832,8 +1832,6 @@ dependencies = [
 [[package]]
 name = "symphonia-bundle-mp3"
 version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4872dd6bb56bf5eac799e3e957aa1981086c3e613b27e0ac23b176054f7c57ed"
 dependencies = [
  "lazy_static",
  "log",
@@ -2210,6 +2208,7 @@ dependencies = [
  "chrono",
  "dlmalloc-model",
  "encoding_rs",
+ "flate2",
  "gc-arena",
  "lzma-rs",
  "percent-encoding",

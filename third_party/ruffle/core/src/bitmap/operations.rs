@@ -56,6 +56,10 @@ pub fn fill_rect<'gc>(
         target.sync(renderer)
     };
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(rect.y_min, rect.y_max) {
+        return;
+    }
     let color = Color::from(color).to_premultiplied_alpha(write.transparency());
 
     if is_full {
@@ -81,6 +85,10 @@ pub fn set_pixel32<'gc>(
     }
     let target = target.sync(renderer);
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(y, y + 1) {
+        return;
+    }
     let transparency = write.transparency();
     write.set_pixel32_raw(
         x,
@@ -115,6 +123,10 @@ pub fn set_pixel<'gc>(
     }
     let target = target.sync(renderer);
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(y, y + 1) {
+        return;
+    }
 
     if write.transparency() {
         let current_alpha = write.get_pixel32_raw(x, y).alpha();
@@ -157,6 +169,20 @@ pub fn flood_fill<'gc>(
         return false;
     }
 
+    // Mission 148 (E): scanline fill: the same 4-connected pixels (and so the same dirty rectangle), one queue entry
+    // per run of pixels instead of up to four per pixel (the queue grew by doubling to millions of entries, one
+    // contiguous block, on a large bitmap); rows are written as runs (row bands, no contiguous buffer)
+    if crate::bitmap::bitmap_data::m148_on() {
+        // Mission 149 (E1): the scanline fill is BitmapRawData::m149_flood_fill (fallible, undone when refused)
+        return match write.m149_flood_fill(x, y, expected_color, replace_color) {
+            Some(dirty_region) => {
+                write.set_cpu_dirty(mc, dirty_region);
+                true
+            }
+            None => false,
+        };
+    }
+
     let mut pending = vec![(x, y)];
     let mut dirty_region = PixelRegion::for_pixel(x, y);
 
@@ -196,6 +222,10 @@ pub fn noise<'gc>(
 ) {
     let (target, _) = target.overwrite_cpu_pixels_from_gpu(mc);
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(0, u32::MAX) {
+        return;
+    }
     let transparency = write.transparency();
 
     let true_seed = if seed <= 0 {
@@ -267,6 +297,10 @@ pub fn perlin_noise<'gc>(
 ) {
     let (target, _) = target.overwrite_cpu_pixels_from_gpu(mc);
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(0, u32::MAX) {
+        return;
+    }
 
     let turb = Turbulence::from_seed(random_seed);
 
@@ -418,6 +452,10 @@ pub fn copy_channel<'gc>(
 
     let target = target.sync(renderer);
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(dest_region.y_min, dest_region.y_max) {
+        return;
+    }
 
     for y in 0..dest_region.height().min(source_region.height()) {
         for x in 0..dest_region.width().min(source_region.width()) {
@@ -508,19 +546,34 @@ pub fn color_transform<'gc>(
 
     let target = target.sync(renderer);
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(y_min, y_max) {
+        return;
+    }
     let transparency = write.transparency();
 
-    for y in y_min..y_max {
-        for x in x_min..x_max {
-            let color = write.get_pixel32_raw(x, y).to_un_multiplied_alpha();
+    // Mission 148: each pixel depends only on itself: transformed in place row by row (bands or buffer), the same
+    // values as reading and writing it pixel by pixel
+    if crate::bitmap::bitmap_data::m148_on() {
+        for y in y_min..y_max {
+            for c in write.m148_row_mut(y, x_min, x_max) {
+                let color = color_transform * swf::Color::from(c.to_un_multiplied_alpha());
+                *c = Color::from(color).to_premultiplied_alpha(transparency);
+            }
+        }
+    } else {
+        for y in y_min..y_max {
+            for x in x_min..x_max {
+                let color = write.get_pixel32_raw(x, y).to_un_multiplied_alpha();
 
-            let color = color_transform * swf::Color::from(color);
+                let color = color_transform * swf::Color::from(color);
 
-            write.set_pixel32_raw(
-                x,
-                y,
-                Color::from(color).to_premultiplied_alpha(transparency),
-            )
+                write.set_pixel32_raw(
+                    x,
+                    y,
+                    Color::from(color).to_premultiplied_alpha(transparency),
+                )
+            }
         }
     }
     write.set_cpu_dirty(
@@ -577,6 +630,10 @@ pub fn threshold<'gc>(
 
     let target = target.sync(renderer);
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(dest_region.y_min, dest_region.y_max) {
+        return 0;
+    }
 
     // Check each pixel
     for y in 0..dest_region.height() {
@@ -662,6 +719,10 @@ pub fn scroll<'gc>(
 
     let target = target.sync(renderer);
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(0, u32::MAX) {
+        return;
+    }
 
     let mut src_y = y_from;
     while src_y != y_to {
@@ -712,6 +773,10 @@ pub fn palette_map<'gc>(
 
     let target = target.sync(renderer);
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(dest_region.y_min, dest_region.y_max) {
+        return;
+    }
 
     for y in 0..dest_region.height() {
         for x in 0..dest_region.width() {
@@ -756,6 +821,47 @@ pub fn compare<'gc>(
     debug_assert_eq!(left.width(), right.width());
     debug_assert_eq!(left.height(), right.height());
 
+    match wiiflash_m149_compare(mc, renderer, left, right) {
+        Ok(r) => r,
+        // (only with the M149 switch on; the caller of this form gets "no result" as before)
+        Err(()) => None,
+    }
+}
+
+/// WiiFlash Mission 149 (I3): compare() whose large-bitmap refusal is a controlled failure: Err(()) = the result's
+/// rows could not be made (the rows made so far given back, counted). Before (M148): the contiguous fallback below
+/// built both sides and the result infallibly (whole buffers beside the bands: a FATAL on a fragmented Wii heap).
+/// Switch: WIIFLASH_M149_FILL (m149-fill-off.txt = M148's fallback).
+pub fn wiiflash_m149_compare<'gc>(
+    mc: &Mutation<'gc>,
+    renderer: &mut dyn RenderBackend,
+    left: BitmapData<'gc>,
+    right: BitmapData<'gc>,
+) -> Result<Option<BitmapData<'gc>>, ()> {
+    // Mission 148: large bitmaps are compared row by row (bands, never-written pixels as their fill colour) and the
+    // result is built in row bands only when there is a difference: no contiguous buffer for either side or the result
+    if crate::bitmap::bitmap_data::m148_on()
+        && (left.width() as usize) * (left.height() as usize) * 4 >= crate::bitmap::bitmap_data::WIIFLASH_M123_WBANDS_MIN
+    {
+        if let Some(r) = m148_compare(mc, renderer, left, right) {
+            return Ok(r);
+        }
+        if crate::bitmap::bitmap_data::WIIFLASH_M149_FILL.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::bitmap::bitmap_data::m149_fill_refused();
+            tracing::error!("M149 BitmapData.compare {}x{}: not enough memory for the result (refused)", left.width(), left.height());
+            return Err(());
+        }
+    }
+    Ok(wiiflash_compare_contiguous(mc, renderer, left, right))
+}
+
+fn wiiflash_compare_contiguous<'gc>(
+    mc: &Mutation<'gc>,
+    renderer: &mut dyn RenderBackend,
+    left: BitmapData<'gc>,
+    right: BitmapData<'gc>,
+) -> Option<BitmapData<'gc>> {
+
     let left = left.sync(renderer).borrow();
     let right = right.sync(renderer).borrow();
 
@@ -796,6 +902,64 @@ pub fn compare<'gc>(
     } else {
         None
     }
+}
+
+/// Mission 148: one pixel of `compare` (the same rules as below).
+#[inline]
+fn m148_compare_px(bitmap_pixel: Color, other_pixel: Color) -> Color {
+    let bitmap_pixel = bitmap_pixel.to_un_multiplied_alpha();
+    let other_pixel = other_pixel.to_un_multiplied_alpha();
+    if bitmap_pixel == other_pixel {
+        Color::rgba(0, 0, 0, 0)
+    } else if bitmap_pixel.with_alpha(0) != other_pixel.with_alpha(0) {
+        Color::rgba(
+            bitmap_pixel.red().wrapping_sub(other_pixel.red()),
+            bitmap_pixel.green().wrapping_sub(other_pixel.green()),
+            bitmap_pixel.blue().wrapping_sub(other_pixel.blue()),
+            0xff,
+        )
+    } else {
+        let alpha = bitmap_pixel.alpha().wrapping_sub(other_pixel.alpha());
+        Color::rgba(alpha, alpha, alpha, alpha)
+    }
+}
+
+/// Mission 148: `compare` of large bitmaps by rows. Some(result) when done; None = the result's rows were refused
+/// (the caller falls back to the contiguous path).
+fn m148_compare<'gc>(
+    mc: &Mutation<'gc>,
+    renderer: &mut dyn RenderBackend,
+    left: BitmapData<'gc>,
+    right: BitmapData<'gc>,
+) -> Option<Option<BitmapData<'gc>>> {
+    let (w, h) = (left.width(), left.height());
+    let different = {
+        let l = left.sync(renderer).borrow();
+        let r = right.sync(renderer).borrow();
+        (0..h).any(|y| l.m123_row(y).iter().zip(r.m123_row(y)).any(|(a, b)| m148_compare_px(*a, *b) != Color::rgba(0, 0, 0, 0)))
+    };
+    if !different {
+        return Some(None);
+    }
+    let result = BitmapData::new(mc, w, h, true, 0);
+    {
+        let l = left.sync(renderer).borrow();
+        let r = right.sync(renderer).borrow();
+        let out = result.sync(renderer);
+        let mut out = out.borrow_mut(mc);
+        if !out.m148_prepare_rows(0, h) {
+            out.m149_give_back_all(); // Mission 149 (I3): the rows made before the refusal
+            return None;
+        }
+        for y in 0..h {
+            let (lr, rr) = (l.m123_row(y), r.m123_row(y));
+            for ((o, a), b) in out.m148_row_mut(y, 0, w).iter_mut().zip(lr).zip(rr) {
+                *o = m148_compare_px(*a, *b);
+            }
+        }
+    }
+    crate::bitmap::bitmap_data::WIIFLASH_M148_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(Some(result))
 }
 
 pub fn hit_test_point(
@@ -990,6 +1154,10 @@ pub fn merge<'gc>(
 
     let target = target.sync(renderer);
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(dest_region.y_min, dest_region.y_max) {
+        return;
+    }
 
     for y in 0..dest_region.height() {
         for x in 0..dest_region.width() {
@@ -1048,7 +1216,7 @@ pub fn copy_pixels<'gc>(
     src_rect: (i32, i32, i32, i32),
     dest_point: (i32, i32),
     merge_alpha: bool,
-) {
+) -> bool {
     let (src_min_x, src_min_y, src_width, src_height) = src_rect;
     let (dest_min_x, dest_min_y) = dest_point;
     let transparency = target.transparency();
@@ -1065,10 +1233,11 @@ pub fn copy_pixels<'gc>(
     );
 
     if dest_region.width() == 0 || dest_region.height() == 0 {
-        return;
+        return true;
     }
 
-    copy_on_cpu(
+    // Mission 139 (B2): false = not done for want of memory (target unchanged, counted)
+    let done = copy_on_cpu(
         context.gc(),
         context.renderer,
         source_bitmap,
@@ -1077,6 +1246,10 @@ pub fn copy_pixels<'gc>(
         dest_region,
         (source_transparency && !transparency) || merge_alpha,
     );
+    if !done {
+        crate::wiiflash_m139::not_done(crate::wiiflash_m139::COPY);
+    }
+    done
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1094,7 +1267,7 @@ pub fn copy_pixels_with_alpha_source<'gc>(
         && alpha_point.0 == src_rect.0
         && alpha_point.1 == src_rect.1
     {
-        copy_pixels(
+        let _ = copy_pixels(
             context,
             target,
             source_bitmap,
@@ -1144,6 +1317,10 @@ pub fn copy_pixels_with_alpha_source<'gc>(
 
     let target = target.sync(context.renderer);
     let mut write = target.borrow_mut(context.gc());
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(dest_region.y_min, dest_region.y_max) {
+        return;
+    }
 
     for src_y in src_min_y..(src_min_y + src_height) {
         for src_x in src_min_x..(src_min_x + src_width) {
@@ -1239,7 +1416,7 @@ pub fn apply_filter<'gc>(
     source_size: (u32, u32),
     dest_point: (i32, i32),
     filter: Filter,
-) {
+) -> Result<(), BitmapDataDrawError> {
     // Prevent creating 0x0 textures.
     // FIXME: this is not correct.
     // Currently at minimum, applyFilter(blur) is bugged in that
@@ -1248,7 +1425,7 @@ pub fn apply_filter<'gc>(
     // Once it is fixed, this check should be removed or replaced by
     // "if after including size adjustment the size is still 0, return".
     if source_size.0 == 0 || source_size.1 == 0 {
-        return;
+        return Ok(());
     }
 
     if !context.renderer.is_filter_supported(&filter) {
@@ -1262,11 +1439,11 @@ pub fn apply_filter<'gc>(
         );
 
         if dest_region.width() == 0 || dest_region.height() == 0 {
-            return;
+            return Ok(());
         }
 
         // Until we support these filters, treat this like a copy
-        copy_on_cpu(
+        if !copy_on_cpu(
             context.gc(),
             context.renderer,
             source,
@@ -1274,14 +1451,56 @@ pub fn apply_filter<'gc>(
             source_region,
             dest_region,
             false,
-        );
-        return;
+        ) {
+            crate::wiiflash_m139::not_done(crate::wiiflash_m139::FILTER); // Mission 139 (B2)
+            return Err(BitmapDataDrawError::OutOfMemory);
+        }
+        return Ok(());
     }
 
-    let source_handle = source.bitmap_handle(context.gc(), context.renderer);
+    // WiiFlash Mission 144 (C20): bitmaps the renderer cannot filter (larger than a texture): the filter runs on the exact
+    // CPU pixels (one fallible region buffer); refused = a controlled error with the target unchanged (M139-M143: a
+    // silent no-op that also discarded the target's pending GPU result).
+    if WIIFLASH_M144_CPU_FILTER.load(std::sync::atomic::Ordering::Relaxed)
+        && context.renderer.wiiflash_filter_needs_cpu(source.width(), source.height(), target.width(), target.height())
+    {
+        return wiiflash_m144_filter_cpu(context, target, source, source_point, source_size, dest_point, &filter);
+    }
+
+    // WiiFlash Mission 138 (B): no texture for the source or the target = this applyFilter is skipped (counted)
+    let Some(source_handle) = source.wiiflash_try_handle(context.gc(), context.renderer) else {
+        if crate::wiiflash_m139::A_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::wiiflash_m139::not_done(crate::wiiflash_m139::FILTER);
+            return Err(BitmapDataDrawError::OutOfMemory);
+        }
+        return Ok(());
+    };
+    // Mission 139 (A): the target's texture first, BEFORE its pending GPU result is discarded below (M138 discarded it,
+    // then skipped the filter when the texture was refused: two changes lost).
+    if crate::wiiflash_m139::A_ON.load(std::sync::atomic::Ordering::Relaxed)
+        && target.wiiflash_try_handle(context.gc(), context.renderer).is_none()
+    {
+        crate::wiiflash_m139::not_done(crate::wiiflash_m139::FILTER);
+        return Err(BitmapDataDrawError::OutOfMemory);
+    }
+    // Mission 139 (B1): as in draw
+    if !target.m139_prepare_gpu_write(context.gc()) {
+        crate::wiiflash_m139::not_done(crate::wiiflash_m139::FILTER);
+        return Err(BitmapDataDrawError::OutOfMemory);
+    }
     let (target, _) = target.overwrite_cpu_pixels_from_gpu(context.gc());
     let mut write = target.borrow_mut(context.gc());
-    let dest = write.bitmap_handle(context.renderer);
+    let dest = if crate::wiiflash_m138::BMP_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        match write.try_bitmap_handle(context.renderer) {
+            Ok(h) => h,
+            Err(_) => {
+                crate::wiiflash_m138::BMP_OP_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+    } else {
+        write.bitmap_handle(context.renderer)
+    };
 
     let sync_handle = context.renderer.apply_filter(
         source_handle,
@@ -1298,6 +1517,85 @@ pub fn apply_filter<'gc>(
             tracing::warn!("BitmapData.apply_filter: Renderer not yet implemented")
         }
     }
+    Ok(())
+}
+
+/// WiiFlash Mission 144 (C20): applyFilter on the CPU (m144-cpufilter-off.txt = M143: no-op for large bitmaps).
+pub static WIIFLASH_M144_CPU_FILTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// [applied, refused for memory, refused by the filter]
+pub static WIIFLASH_M144_CPU_FILTER_STATS: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+pub fn wiiflash_m144_cpu_filter_line() -> String {
+    let v: Vec<u32> = WIIFLASH_M144_CPU_FILTER_STATS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    format!("applyFilter on the CPU for large bitmaps {} (applied {}, refused for memory {}, refused by the filter {})",
+        WIIFLASH_M144_CPU_FILTER.load(std::sync::atomic::Ordering::Relaxed) as u8, v[0], v[1], v[2])
+}
+
+/// WiiFlash Mission 144 (C20): the GX `apply_filter` arithmetic on CPU pixels: the source rectangle (clipped to the
+/// source) is filtered as one image and written at `dest_point` (clipped to the target), replacing those pixels.
+fn wiiflash_m144_filter_cpu<'gc>(
+    context: &mut UpdateContext<'gc>,
+    target: BitmapData<'gc>,
+    source: BitmapData<'gc>,
+    source_point: (u32, u32),
+    source_size: (u32, u32),
+    dest_point: (i32, i32),
+    filter: &Filter,
+) -> Result<(), BitmapDataDrawError> {
+    use std::sync::atomic::Ordering::Relaxed as R;
+    let refuse = |i: usize| {
+        WIIFLASH_M144_CPU_FILTER_STATS[i].fetch_add(1, R);
+        crate::wiiflash_m139::not_done(crate::wiiflash_m139::FILTER);
+        Err(BitmapDataDrawError::OutOfMemory)
+    };
+    let (sw, sh) = (source.width(), source.height());
+    let rw = source_size.0.min(sw.saturating_sub(source_point.0));
+    let rh = source_size.1.min(sh.saturating_sub(source_point.1));
+    if rw == 0 || rh == 0 {
+        return Ok(());
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    if buf.try_reserve_exact(rw as usize * rh as usize * 4).is_err() {
+        return refuse(1);
+    }
+    {
+        let region = PixelRegion::for_region(source_point.0, source_point.1, rw, rh);
+        let src = source.read_area(region, context.renderer);
+        let (a, b) = (source_point.0 as usize, (source_point.0 + rw) as usize);
+        for y in 0..rh {
+            buf.extend_from_slice(bytemuck::cast_slice::<Color, u8>(&src.m123_row(source_point.1 + y)[a..b]));
+        }
+    }
+    if context.renderer.wiiflash_filter_cpu(&mut buf, rw, rh, filter) != Some(true) {
+        return refuse(2);
+    }
+    let (dw, dh) = (target.width() as i64, target.height() as i64);
+    let (x0, y0) = ((dest_point.0 as i64).max(0), (dest_point.1 as i64).max(0));
+    let (x1, y1) = ((dest_point.0 as i64 + rw as i64).min(dw), (dest_point.1 as i64 + rh as i64).min(dh));
+    if x1 <= x0 || y1 <= y0 {
+        WIIFLASH_M144_CPU_FILTER_STATS[0].fetch_add(1, R);
+        return Ok(());
+    }
+    let dest_region = PixelRegion { x_min: x0 as u32, y_min: y0 as u32, x_max: x1 as u32, y_max: y1 as u32 };
+    let mut dest = target.sync(context.renderer).borrow_mut(context.gc());
+    if !dest.m139_prepare_write(dest_region.y_min, dest_region.y_max) {
+        return refuse(1);
+    }
+    let banded = dest.m123_rows_mut().is_some();
+    let opaque = !dest.transparency();
+    let width = (x1 - x0) as usize;
+    let sx = (x0 - dest_point.0 as i64) as usize;
+    for y in y0..y1 {
+        let sy = (y - dest_point.1 as i64) as usize;
+        let s = &buf[(sy * rw as usize + sx) * 4..][..width * 4];
+        let row = copy_on_cpu::m123_dest_row(&mut dest, banded, y as u32, x0 as u32, width);
+        for (d, p) in row.iter_mut().zip(s.chunks_exact(4)) {
+            let c = Color::rgba(p[0], p[1], p[2], p[3]);
+            *d = if opaque { c.to_un_multiplied_alpha().with_alpha(255) } else { c };
+        }
+    }
+    dest.set_cpu_dirty(context.gc(), dest_region);
+    WIIFLASH_M144_CPU_FILTER_STATS[0].fetch_add(1, R);
+    Ok(())
 }
 
 fn copy_on_cpu<'gc>(
@@ -1308,7 +1606,7 @@ fn copy_on_cpu<'gc>(
     source_region: PixelRegion,
     dest_region: PixelRegion,
     blend: bool,
-) {
+) -> bool {
     copy_on_cpu::copy_on_cpu(
         context,
         renderer,
@@ -1317,7 +1615,7 @@ fn copy_on_cpu<'gc>(
         source_region,
         dest_region,
         blend,
-    );
+    )
 }
 
 fn blend_and_transform<'gc>(
@@ -1330,6 +1628,10 @@ fn blend_and_transform<'gc>(
 ) {
     let dest_is_source = source.ptr_eq(dest);
     let mut dest = dest.sync(context.renderer).borrow_mut(context.gc());
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !dest.m148_prepare_rows(dest_region.y_min, dest_region.y_max) {
+        return;
+    }
 
     if dest_is_source {
         for y in 0..dest_region.height() {
@@ -1372,7 +1674,32 @@ fn blend_and_transform<'gc>(
 }
 
 #[expect(clippy::too_many_arguments)]
+/// WiiFlash Mission 150 (A1): BitmapData.draw timed as a whole (every path: CPU blit, render path, refusals) for the
+/// export/harness line; the work is `draw_m150`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw<'gc>(
+    context: &mut UpdateContext<'gc>,
+    target: BitmapData<'gc>,
+    source: IBitmapDrawable<'gc>,
+    transform: Transform,
+    smoothing: bool,
+    blend_mode: BlendMode,
+    clip_rect: Option<Rectangle<Twips>>,
+    quality: StageQuality,
+) -> Result<(), BitmapDataDrawError> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t0 = std::time::Instant::now();
+    let r = draw_m150(context, target, source, transform, smoothing, blend_mode, clip_rect, quality);
+    let us = t0.elapsed().as_micros() as u64;
+    let t = &crate::wiiflash_m150::DRAW_T;
+    t[0].fetch_add(1, Relaxed);
+    t[1].fetch_add(us, Relaxed);
+    t[2].fetch_max(us, Relaxed);
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_m150<'gc>(
     context: &mut UpdateContext<'gc>,
     target: BitmapData<'gc>,
     mut source: IBitmapDrawable<'gc>,
@@ -1389,6 +1716,11 @@ pub fn draw<'gc>(
     if dirty_region.width() == 0 || dirty_region.height() == 0 {
         return Ok(());
     }
+    use crate::wiiflash_m121::draw_census as m121c; // Mission 121 (C1): diagnostics only
+    let m121_px = dirty_region.width() as u64 * dirty_region.height() as u64;
+    if !matches!(source, IBitmapDrawable::BitmapData(_)) {
+        m121c::note(m121c::NOT_BITMAP, m121_px);
+    }
 
     // This can be a simple and efficient blit as long as:
     // - We are using a bitmapdata as a source
@@ -1400,6 +1732,13 @@ pub fn draw<'gc>(
         // with the same underlying 'BitmapData'
         if blend_mode == BlendMode::Alpha || blend_mode == BlendMode::Erase {
             return Ok(());
+        }
+        let m121_translate = transform.matrix.a == 1.0 && transform.matrix.b == 0.0 && transform.matrix.c == 0.0
+            && transform.matrix.d == 1.0;
+        if !(blend_mode == BlendMode::Normal || blend_mode == BlendMode::Layer) {
+            m121c::note(m121c::BLEND, m121_px);
+        } else if !m121_translate {
+            m121c::note(m121c::MATRIX, m121_px);
         }
 
         if (blend_mode == BlendMode::Normal || blend_mode == BlendMode::Layer)
@@ -1431,14 +1770,50 @@ pub fn draw<'gc>(
                 &mut source_region,
             );
 
-            let source_is_cpu = source.can_read(source_region);
-            let dest_is_cpu =
+            let mut source_is_cpu = source.can_read(source_region);
+            let mut dest_is_cpu =
                 target.can_read(PixelRegion::for_whole_size(target.width(), target.height()));
+            // WiiFlash Mission 150 (A3): a pending GPU result on either side is resolved first (exact pixels), then the
+            // exact CPU blit below (see wiiflash_m150::DRAW_SYNC). PvZ: ~2 translate draws per frame of ~107 kpx onto
+            // its screen bitmap went through the soft rasteriser (98 % of the drawn pixels, 1.49 PC census). Not for
+            // bitmaps larger than the GX texture (scaled/tiled: their CPU copy would take the downscaled pixels). A
+            // sync that cannot get memory leaves the GPU state as it was: the render path below, as in 1.49.
+            {
+                use crate::wiiflash_m150 as m150;
+                use std::sync::atomic::Ordering::Relaxed;
+                let small = |b: &BitmapData<'gc>| b.width() <= m150::DRAW_SYNC_MAX_SIDE && b.height() <= m150::DRAW_SYNC_MAX_SIDE;
+                // Only a whole-pixel translation: there the render path samples every source pixel at its centre (the
+                // same pixels as the blit); a fractional one is resampled by the render path (the blit floors it).
+                let whole = transform.matrix.tx.get() % 20 == 0 && transform.matrix.ty.get() % 20 == 0;
+                if (!source_is_cpu || !dest_is_cpu) && m150::DRAW_SYNC.load(Relaxed) && !whole {
+                    m150::DRAW_SYNC_N[5].fetch_add(1, Relaxed);
+                }
+                if (!source_is_cpu || !dest_is_cpu) && m150::DRAW_SYNC.load(Relaxed) && whole && small(&target) && small(source) {
+                    if !dest_is_cpu {
+                        drop(target.sync(context.renderer));
+                        m150::DRAW_SYNC_N[1].fetch_add(1, Relaxed);
+                        dest_is_cpu = target.can_read(PixelRegion::for_whole_size(target.width(), target.height()));
+                    }
+                    if !source_is_cpu {
+                        drop(source.sync(context.renderer));
+                        m150::DRAW_SYNC_N[2].fetch_add(1, Relaxed);
+                        source_is_cpu = source.can_read(source_region);
+                    }
+                    if source_is_cpu && dest_is_cpu {
+                        m150::DRAW_SYNC_N[0].fetch_add(1, Relaxed);
+                        m150::DRAW_SYNC_N[4].fetch_add(dest_region.width() as u64 * dest_region.height() as u64, Relaxed);
+                    } else {
+                        m150::DRAW_SYNC_N[3].fetch_add(1, Relaxed);
+                    }
+                }
+            }
 
             // Now that we know which area of pixels is going to change...
             // If that area exists on the CPU, perform the equivalent operation locally to avoid potential future readbacks
             // Otherwise, continue as normal and do a full GPU draw
             // (blend_and_transform and copy_on_cpu are 100% identical to a GPU draw under the conditions checked above)
+            m121c::note(if !source_is_cpu { m121c::SRC_GPU } else if !dest_is_cpu { m121c::DST_GPU } else { m121c::FAST },
+                        m121_px);
             if source_is_cpu && dest_is_cpu {
                 if transform.color_transform != ColorTransform::default() {
                     blend_and_transform(
@@ -1449,22 +1824,37 @@ pub fn draw<'gc>(
                         dest_region,
                         &transform.color_transform,
                     );
-                } else {
-                    copy_on_cpu(
-                        context.gc(),
-                        context.renderer,
-                        *source,
-                        target,
-                        source_region,
-                        dest_region,
-                        source.transparency(), // If transparent source, blend the pixels. Otherwise they'll be 0xFF alpha and nothing to blend.
-                    );
+                } else if !copy_on_cpu(
+                    context.gc(),
+                    context.renderer,
+                    *source,
+                    target,
+                    source_region,
+                    dest_region,
+                    source.transparency(), // If transparent source, blend the pixels. Otherwise they'll be 0xFF alpha and nothing to blend.
+                ) {
+                    crate::wiiflash_m139::not_done(crate::wiiflash_m139::DRAW); // Mission 139 (B2)
+                    return Err(BitmapDataDrawError::OutOfMemory);
                 }
                 return Ok(());
             }
         }
     }
 
+    {
+        // WiiFlash Mission 154 (A2): who draws (for the slow-draw table; diagnostics only)
+        let (kind, id) = match &source {
+            IBitmapDrawable::DisplayObject(o) => (1u32, o.id() as u32),
+            IBitmapDrawable::BitmapData(b) => (2, b.width() << 16 | b.height()),
+        };
+        let m = &transform.matrix;
+        let f = kind | (blend_mode as u32) << 8 | (clip_rect.is_some() as u32) << 16
+            | ((transform.color_transform != ColorTransform::default()) as u32) << 17 | (smoothing as u32) << 18;
+        for (a, v) in ruffle_render::backend::WIIFLASH_M154_SRC.iter().zip([f, id, m.a.to_bits(), m.b.to_bits(), m.c.to_bits(),
+            m.d.to_bits(), (m.tx.to_pixels() as f32).to_bits(), (m.ty.to_pixels() as f32).to_bits()]) {
+            a.store(v, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let mut transform_stack = ruffle_render::transform::TransformStack::new();
     transform_stack.push(&transform);
 
@@ -1506,6 +1896,10 @@ pub fn draw<'gc>(
         clip_mat
     });
 
+    // Mission 139 (A): a source bitmap that cannot get a texture is left out of the commands (render() defers it);
+    // for a persistent draw that would be a wrong result, so the draw is refused below (target unchanged).
+    let m139_deferred0 = crate::wiiflash_m138::BMP_DRAW_DEFERRED.load(std::sync::atomic::Ordering::Relaxed);
+    let m152_draw = ruffle_render::backend::WiiflashM152Draw::new(); // Mission 152 (B4): shapes must be complete now
     match &mut source {
         IBitmapDrawable::BitmapData(data) => {
             data.render(smoothing, &mut render_context, PixelSnapping::Never);
@@ -1518,6 +1912,7 @@ pub fn draw<'gc>(
             object.render_with_options(&mut render_context, options);
         }
     }
+    drop(m152_draw);
 
     if let Some(clip_mat) = clip_mat {
         // Draw the rectangle again after deactivating the mask,
@@ -1529,7 +1924,21 @@ pub fn draw<'gc>(
         render_context.commands.pop_mask();
     }
 
-    let handle = target.bitmap_handle(render_context.gc(), render_context.renderer);
+    let m139_on = crate::wiiflash_m139::A_ON.load(std::sync::atomic::Ordering::Relaxed);
+    if m139_on && crate::wiiflash_m138::BMP_DRAW_DEFERRED.load(std::sync::atomic::Ordering::Relaxed) != m139_deferred0 {
+        crate::wiiflash_m139::DRAW_SOURCE_MISSING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::wiiflash_m139::not_done(crate::wiiflash_m139::DRAW);
+        return Err(BitmapDataDrawError::OutOfMemory);
+    }
+    // WiiFlash Mission 138 (F3): no texture for the target even after the recovery = this draw is skipped (counted)
+    // Mission 139 (A): reported as not done (OutOfMemory) instead of "done".
+    let Some(handle) = target.wiiflash_try_handle(render_context.gc(), render_context.renderer) else {
+        if m139_on {
+            crate::wiiflash_m139::not_done(crate::wiiflash_m139::DRAW);
+            return Err(BitmapDataDrawError::OutOfMemory);
+        }
+        return Ok(());
+    };
 
     let commands = if blend_mode == BlendMode::Normal {
         render_context.commands
@@ -1542,6 +1951,13 @@ pub fn draw<'gc>(
         commands
     };
 
+    // Mission 139 (B1): the CPU pixel buffer set_gpu_dirty needs (library image or banded target), made fallibly before
+    // anything changes (M138: Canabalt 294,400 B FATAL inside set_gpu_dirty)
+    if !target.m139_prepare_gpu_write(context.gc()) {
+        crate::wiiflash_m139::not_done(crate::wiiflash_m139::DRAW);
+        return Err(BitmapDataDrawError::OutOfMemory);
+    }
+    let m121_own = dirty_region; // Mission 121 (C): this draw's own region, before the union below
     let (target, include_dirty_area) = target.overwrite_cpu_pixels_from_gpu(context.gc());
     let mut write = target.borrow_mut(context.gc());
     // If we have another dirty area to preserve, expand this to include it
@@ -1553,16 +1969,33 @@ pub fn draw<'gc>(
         cache_draws.is_empty(),
         "BitmapData.draw() should not use cacheAsBitmap"
     );
+    if crate::wiiflash_m121::DRAW_OWN.load(std::sync::atomic::Ordering::Relaxed) {
+        context.renderer.wiiflash_m121_draw_region(m121_own);
+    }
+    let m150_t = std::time::Instant::now();
     let image = context
         .renderer
         .render_offscreen(handle, commands, quality, dirty_region);
+    crate::wiiflash_m150::DRAW_T[3].fetch_add(m150_t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    crate::wiiflash_m150::DRAW_T[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     match image {
         Some(sync_handle) => {
             write.set_gpu_dirty(context.gc(), sync_handle, dirty_region);
+            // Mission 151R (C1): the renderer kept the target consistent but could not do this draw (memory, after
+            // its own synchronous recovery): reported as not done, never as a silent success
+            if context.renderer.wiiflash_offscreen_lost() {
+                crate::wiiflash_m139::not_done(crate::wiiflash_m139::DRAW);
+                crate::wiiflash_m151r::DRAW_LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(BitmapDataDrawError::OutOfMemory);
+            }
             Ok(())
         }
-        None => Err(BitmapDataDrawError::Unimplemented),
+        None => {
+            // WiiFlash Mission 152 (B2): counted (see wiiflash_m151r)
+            crate::wiiflash_m151r::DRAW_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(BitmapDataDrawError::Unimplemented)
+        }
     }
 }
 
@@ -1573,11 +2006,10 @@ pub fn get_vector<'gc>(
     y: i32,
     width: i32,
     height: i32,
-) -> Vec<Avm2Value<'gc>> {
+    result: &mut Vec<Avm2Value<'gc>>, // Mission 155.2 (H): room made by the caller
+) {
     let mut region = PixelRegion::for_region_i32(x, y, width, height);
     region.clamp(target.width(), target.height());
-
-    let mut result = Vec::with_capacity((region.width() * region.height()) as usize);
 
     let read = target.read_area(region, renderer);
 
@@ -1588,8 +2020,6 @@ pub fn get_vector<'gc>(
             result.push(color.into());
         }
     }
-
-    result
 }
 
 pub fn set_vector<'gc>(
@@ -1612,6 +2042,10 @@ pub fn set_vector<'gc>(
 
     let bitmap_data = target.sync(activation.context.renderer);
     let mut bitmap_data = bitmap_data.borrow_mut(activation.gc());
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !bitmap_data.m148_prepare_rows(region.y_min, region.y_max) {
+        return Ok(());
+    }
     let transparency = bitmap_data.transparency();
     let mut iter = vector.iter();
     bitmap_data.set_cpu_dirty(activation.gc(), region);
@@ -1680,6 +2114,10 @@ pub fn set_pixels_from_byte_array<'gc>(
         target.sync(renderer)
     };
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the written rows' memory (row bands of a large bitmap) made fallibly first; refused = nothing written
+    if !write.m148_prepare_rows(region.y_min, region.y_max) {
+        return Ok(());
+    }
 
     if region.width() > 0 && region.height() > 0 {
         for y in region.y_min..region.y_max {
@@ -1855,6 +2293,10 @@ pub fn pixel_dissolve<'gc>(
 
     let target = target.sync(renderer);
     let mut write = target.borrow_mut(mc);
+    // Mission 148: the rows written are prepared fallibly first (refused = nothing written)
+    if !write.m148_prepare_rows(dest_region.y_min, dest_region.y_max) {
+        return 0;
+    }
 
     // For compliance with the official Flash Player, we always write the pixel at (0, 0).
     write_pixel(

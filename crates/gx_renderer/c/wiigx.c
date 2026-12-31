@@ -102,6 +102,28 @@ volatile u32 wgx_m1161_probe[8];        /* restart mode+gxreset, probe tries, re
 static int m1161_restart_mode;          /* this process was started by a Mission 116 clean restart */
 static int m1161_gxreset = 1;          /* m1161-gxreset-off.txt (carried in the hand-off) = no start-up GP reset */
 static int m1161_frame_failed;          /* a GPU wait of the current frame timed out */
+/* Mission 137 (D): GX FIFO flow control on the Wii (physical beta 1.36 evidence: 8 GPU timeouts whose CP read/write
+ * distance was 306-977 KB with a 256 KiB FIFO, i.e. the CPU had written over commands the GPU had not read yet, and
+ * byte-shifted index words at the read cursor).
+ * libogc protects the immediate-mode FIFO with the CP high/low watermark interrupts: at the high watermark its handler
+ * suspends "the GX thread" (_gxcurrentlwp) until the GPU has read down to the low watermark. The GX thread is the thread
+ * that called GX_Init, here host.c's main thread, but every GX command is written by the "ruffle" thread (src/wii.rs):
+ * the handler suspended main (blocked in join) and the writer kept writing, wrapping over unread commands.
+ *  D1 (switch m137-gxthread-off.txt): the ruffle thread becomes the GX thread (GX_SetCurrentGXThread) when it starts,
+ *     and main again when it has ended (restart hand-off, shutdown).
+ *  D2 (m137-gxresume-off.txt): GX_AbortFrame (the GPU recovery) resets the FIFO and re-enables the overflow interrupt
+ *     with the underflow interrupt OFF, but leaves libogc's "suspended by overflow" state set: the suspended GX thread
+ *     was never resumed (with 1.36's main as GX thread: SWFii could not leave the game any more after such a timeout).
+ *     After an abort that happened in that state, the underflow interrupt is enabled again: the FIFO is empty, so
+ *     libogc's own handler resumes the thread and restores the normal interrupt state at once.
+ *  D3 (m137-gxwatch-off.txt): the GX thread suspended by overflow while the GPU read cursor does not move for 1 s (a
+ *     GPU that stopped mid-frame, no frame in flight to time out) is recovered by the flip thread (abort + D2); the rest
+ *     of that frame's draws are skipped and the frame is not shown (as a timed-out frame). Also samples the CP FIFO
+ *     read/write distance (max, samples above the FIFO size) for the diagnostics export. */
+static volatile int m137_gxthread_on = 1, m137_resume_on = 1, m137_watch_on = 1;
+static volatile int m137_skip;           /* D3: the rest of this frame's draws are skipped */
+static volatile u32 m137_gx_sets, m137_resumes, m137_hangs, m137_dist_max, m137_overruns, m137_samples;
+static u32 m137_rp; static u64 m137_since;
 /* host.c, before wgx_init: started by a clean restart? GP reset allowed? */
 void wgx_m1161_set_restart(int restart, int gxreset) { m1161_restart_mode = restart ? 1 : 0; m1161_gxreset = gxreset ? 1 : 0; }
 static void m1161_crumb(u32 id) {
@@ -154,9 +176,94 @@ static void m1161_wgp_off(void) {
 }
 /* After a GPU finish wait timed out: stop the GPU so nothing it reads can be freed under it, then let the next frame
  * try again (libogc's own reset handler does GX_Flush + GX_AbortFrame). */
+/* Mission 134 (D2): bounded history of GPU finish timeouts (the last M134_EV; physical-Wii diagnosis of freezes with
+ * flashing green, which Dolphin does not reproduce). Recorded before the abort resets the FIFO. Entry words:
+ * [0] event number, [1] frames done, [2] ms since this process started, [3] GX stage, [4] diag frame, [5] draws, [6] indices, [7] op,
+ * [8] CP status, [9] CP control, [10] FIFO read, [11] FIFO write, [12] FIFO bytes, [13] PI cause, [14] PE control,
+ * [15] PE token, [16] finish IRQs, [17] last draw texture, [18] its w<<16|h, [19] its vertices, [20] its indices,
+ * [21] its op, [22..23] FIFO words at the read cursor. */
+#define M134_EV 8
+static u32 m134_ev[M134_EV][24];
+static volatile u32 m134_ev_n;
+volatile u32 wgx_m134_held;            /* D1: failed frames kept off the TV (the last good picture stayed) */
+static volatile int m134_hold_on = 1;  /* D1 switch (m134-holdfb-off.txt) */
+static volatile int ov_unflipped;      /* D1: the flip thread did not show the frame it finished (timeout) */
+void wgx_debug_snapshot(u32 out[98]);
+static void m134_record(void) {
+    static u32 d[98];
+    wgx_debug_snapshot(d);
+    u32 n = m134_ev_n;
+    u32 *e = m134_ev[n % M134_EV];
+    u32 last = d[1] ? (d[1] - 1) % TRACE_N : 0;
+    e[0] = n + 1; e[1] = wgx_frames_done; e[2] = wgx_m1161_crumb[0] ? (u32)ticks_to_millisecs(gettime() - wgx_m1161_crumb[0]) : 0; /* since process start */ e[3] = wgx_stage;
+    e[4] = d[0]; e[5] = d[1]; e[6] = d[2]; e[7] = d[4];
+    e[8] = d[16]; e[9] = d[17]; e[10] = d[18]; e[11] = d[19]; e[12] = d[20]; e[13] = d[21]; e[14] = d[23]; e[15] = d[24];
+    e[16] = d[25];
+    e[17] = d[26 + last * 8 + 4]; e[18] = d[26 + last * 8 + 5]; e[19] = d[26 + last * 8 + 2]; e[20] = d[26 + last * 8 + 3];
+    e[21] = d[26 + last * 8 + 1]; e[22] = d[90]; e[23] = d[91];
+    m134_ev_n = n + 1;
+}
+/* Events recorded so far (all time) and the last min(n, M134_EV) of them, oldest first, 24 words each. */
+u32 wgx_m134_events(u32 out[M134_EV * 24]) {
+    u32 n = m134_ev_n, k = n < M134_EV ? n : M134_EV;
+    for (u32 i = 0; i < k; i++) {
+        u32 *e = m134_ev[(n - k + i) % M134_EV];
+        for (u32 j = 0; j < 24; j++) out[i * 24 + j] = e[j];
+    }
+    return n;
+}
+void wgx_m134_set_hold(int on) { m134_hold_on = on ? 1 : 0; }
+/* D1 test hook (dev builds only: not in tester/release builds; m134-test-timeout.txt): every Nth finish wait is treated as timed out although the
+ * GPU finished (abort of an idle GPU), to exercise the abort + hold path in Dolphin. 0 = off. */
+static volatile u32 m134_test_every, m134_test_n;
+void wgx_m134_set_test_timeouts(u32 every) { m134_test_every = every; }
+static int m134_test_fail(void) { return m134_test_every && (++m134_test_n % m134_test_every) == 0; }
+u32 wgx_m134_held_frames(void) { return wgx_m134_held; }
+/* Mission 136 (E, switch m136-gpu-off.txt):
+ * (a) wgx_flush while a frame is in flight (M110 overlap: the CPU runs the next input + tick, registering new shapes and
+ *     textures, while the GPU still draws the previous frame) no longer writes its GX_InvVtxCache/GX_InvalidateTexAll
+ *     into the FIFO: the next wgx_begin_frame / wgx_rtt_begin issues both invalidations before any draw anyway (after
+ *     wgx_sync), so they were redundant there. That removes every FIFO write made from the tick while a frame is in
+ *     flight: if that frame's 1 s finish wait times out, the flip thread's GX_AbortFrame resets the FIFO, and a command
+ *     half-written by the render thread at that moment would leave the GPU parsing garbage (garbage triangles and
+ *     further timeouts); with a stalled GPU and a full FIFO such a write could also block the render thread.
+ * (b) after any GP recovery (GX_AbortFrame: PI GP reset + FIFO reset, libogc drops pending dirty state) the persistent
+ *     state set once by wgx_init (vertex format 0, colour channel, TEV stage count, alpha compare, culling, current
+ *     matrix, line width) is issued again at the next wgx_sync on the render thread, before anything is drawn. */
+static volatile int m136_gpu_on = 1;
+static volatile int m136_need_reinit;
+static volatile u32 m136_inv_skipped, m136_reinits;
+void wgx_m136_set_gpu(int on) { m136_gpu_on = on ? 1 : 0; }
+void wgx_m136_stats(u32 out[4]) { out[0] = m136_inv_skipped; out[1] = m136_reinits; out[2] = m136_gpu_on; out[3] = m136_need_reinit; }
+static void m136_reinit(void) {
+    m136_need_reinit = 0;
+    m136_reinits++;
+    GX_SetCullMode(GX_CULL_NONE);
+    GX_ClearVtxDesc();
+    GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XY, GX_F32, 0);
+    GX_SetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+    GX_SetNumChans(1);
+    GX_SetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, 0, GX_DF_NONE, GX_AF_NONE);
+    GX_SetNumTevStages(1);
+    GX_SetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
+    GX_SetCurrentMtx(GX_PNMTX0);
+    GX_SetLineWidth(6, GX_TO_ZERO);
+    GX_InvVtxCache();
+    GX_InvalidateTexAll();
+}
 static void m1161_gp_recover(void) {
     wgx_m1161_recovers++;
+    m136_need_reinit = 1; /* Mission 136 (b) */
+    m134_record(); /* Mission 134 (D2) */
+    volatile u16 *cp = (volatile u16 *)0xCC000000;
+    int ovf = (cp[1] & 0xC) == 0x8; /* Mission 137 (D2): libogc suspended the GX thread (overflow) and awaits underflow */
     GX_AbortFrame();
+    if (ovf && m137_resume_on) {
+        /* empty FIFO: underflow -> libogc resumes it. The writer was suspended inside its frame (whose start the abort
+         * discarded): the rest of that frame's draws are skipped and the frame is not shown (D3 skip). */
+        m137_skip = 1;
+        cp[1] = cp[1] | 0x8; m137_resumes++;
+    }
 }
 static void m1161_gp_recover_fwd(void) { m1161_gp_recover(); }
 static int m1161_bounded_fwd(void) { return m1161_bounded && m1161_tick_ok; }
@@ -195,6 +302,7 @@ static void *ov_fb;
 static volatile u32 ov_snap; /* Mission 116.1: finish count before the queued DrawDone */
 static void m1161_gp_recover_fwd(void);
 static int m1161_bounded_fwd(void);
+static int m137_check(void);
 static lwpq_t ov_qjob, ov_qdone;
 static lwp_t ov_thread = LWP_THREAD_NULL;
 static u8 ov_stack[16384] __attribute__((aligned(32)));
@@ -204,18 +312,37 @@ static void *ov_main(void *arg) {
     (void)arg;
     for (;;) {
         u32 level = IRQ_Disable();
-        while (!ov_job) LWP_ThreadSleep(ov_qjob);
+        int m137_hang = 0;
+        /* Mission 137 (D3): with the watch on, sleep on m1161_q (woken by every retrace and the 20 ms tick, and by the
+         * frame submit) and look at the FIFO in between; else as before on ov_qjob. */
+        while (!ov_job) {
+            LWP_ThreadSleep(m137_watch_on && m1161_bounded_fwd() ? m1161_q : ov_qjob);
+            if (!ov_job && m137_watch_on && m137_check()) { m137_hang = 1; break; }
+        }
         IRQ_Restore(level);
+        if (m137_hang) {
+            m137_hangs++; m137_skip = 1;
+            wgx_m1161_timeouts++; m1161_gp_recover_fwd(); /* abort + D2 resume of the GX thread */
+            m137_since = 0;
+            continue;
+        }
         /* Mission 116.1: bounded (1 s); after a timeout the GPU is stopped (abort) before the frame is released */
         if (!m1161_bounded_fwd()) { GX_WaitDrawDone(); wgx_m1161_ok_frames++; }
-        else if (!m1161_wait(&finish_irqs, ov_snap, 1000, 1)) { wgx_m1161_timeouts++; m1161_gp_recover_fwd(); }
+        else if (!m1161_wait(&finish_irqs, ov_snap, 1000, 1) || m134_test_fail()) {
+            wgx_m1161_timeouts++; m1161_gp_recover_fwd();
+            /* Mission 134 (D1): the display copy of this frame may never have run: keep the last good picture on the
+             * TV; the render thread copies the next frame into this same framebuffer again (see wgx_sync) */
+            if (m134_hold_on) { wgx_m134_held++; ov_unflipped = 1; }
+        }
         else wgx_m1161_ok_frames++;
+        if (!ov_unflipped) {
         VIDEO_SetNextFramebuffer(ov_fb);
         VIDEO_Flush();
         m1162_hold = 0; /* Mission 116.2: a GX frame is on the TV */
         m1161_crumb_fwd(4);
         flip_retrace = retraces; /* after VIDEO_Flush, as in wgx_end_frame */
         flip_pending = 1;
+        }
         u32 us = (u32)ticks_to_microsecs(gettime() - ov_issue_tb);
         ov_gpu_us_last = us; ov_gpu_us_total += us; if (us > ov_gpu_us_max) ov_gpu_us_max = us;
         level = IRQ_Disable();
@@ -235,8 +362,14 @@ int wgx_set_overlap(int on) {
     return 1;
 }
 int wgx_gpu_busy(void) { return ov_job; }
+/* Mission 134 (D1): after an unshown in-flight frame the framebuffer on the TV is still xfb[cur_fb] (cur_fb was
+ * toggled when the frame was queued): toggle back so the next frame is copied into the unshown one again. */
+static void m134_after_flight(void) {
+    if (ov_unflipped) { ov_unflipped = 0; cur_fb ^= 1; }
+}
+static void m136_sync_tail(void) { if (m136_need_reinit && m136_gpu_on) m136_reinit(); }
 void wgx_sync(void) {
-    if (!ov_job) return;
+    if (!ov_job) { m134_after_flight(); m136_sync_tail(); return; }
     u64 s = gettime();
     u32 stage = wgx_stage;
     wgx_stage = 12; /* waiting for the in-flight frame (watchdog breadcrumb) */
@@ -245,6 +378,8 @@ void wgx_sync(void) {
     IRQ_Restore(level);
     if (wgx_m1161_frozen) { for (;;) { u32 l = IRQ_Disable(); LWP_ThreadSleep(ov_qdone); IRQ_Restore(l); } }
     wgx_stage = stage;
+    m134_after_flight();
+    m136_sync_tail();
     u32 us = (u32)ticks_to_microsecs(gettime() - s);
     ov_waits++; ov_wait_us_total += us; if (us > ov_wait_us_max) ov_wait_us_max = us;
 }
@@ -259,6 +394,37 @@ static u32 read_cp32(unsigned int lo) {
     u32 hi = cp[lo+1], low = cp[lo], again = cp[lo+1];
     if (hi != again) { hi = again; low = cp[lo]; }
     return (hi << 16) | low;
+}
+/* Mission 137 (D3), flip thread: samples the FIFO distance; 1 = the GX thread has been suspended by overflow for 1 s
+ * while the GPU read cursor did not move (a stopped GPU with no frame in flight). */
+static int m137_check(void) {
+    volatile u16 *cp = (volatile u16 *)0xCC000000;
+    u32 dist = read_cp32(24);
+    m137_samples++;
+    if (dist > m137_dist_max) m137_dist_max = dist;
+    if (dist > FIFO_SIZE) m137_overruns++;
+    if ((cp[1] & 0xC) != 0x8) { m137_since = 0; return 0; }
+    u32 rp = read_cp32(28);
+    u64 now = gettime();
+    if (!m137_since || rp != m137_rp) { m137_rp = rp; m137_since = now; return 0; }
+    return ticks_to_millisecs(now - m137_since) >= 1000;
+}
+void wgx_m137_set(int gxthread, int resume, int watch) {
+    m137_gxthread_on = gxthread != 0; m137_resume_on = resume != 0; m137_watch_on = watch != 0;
+}
+/* D1: the calling thread becomes the GX thread (libogc suspends it at the FIFO high watermark). Called by the ruffle
+ * thread at its start and by main after it ended; never while the current GX thread is suspended (both are quiet). */
+void wgx_m137_gx_thread(void) {
+    if (!m137_gxthread_on) return;
+    GX_SetCurrentGXThread();
+    m137_gx_sets++;
+}
+/* out: GX thread changes, D2 resumes, D3 hang recoveries, max CP FIFO distance seen, samples above the FIFO size,
+ * libogc high-watermark interrupts (GX_GetOverflowCount), distance samples, switches (gxthread | resume<<1 | watch<<2). */
+void wgx_m137_stats(u32 out[8]) {
+    out[0] = m137_gx_sets; out[1] = m137_resumes; out[2] = m137_hangs; out[3] = m137_dist_max; out[4] = m137_overruns;
+    out[5] = GX_GetOverflowCount(); out[6] = m137_samples;
+    out[7] = (u32)m137_gxthread_on | ((u32)m137_resume_on << 1) | ((u32)m137_watch_on << 2);
 }
 /* out[0..15]: frame,draws,vertices,maxbatch,lastop,completed,request,issued,
  * returned,finishIRQbaseline,token,invalid,maxindex,lastprim,laststate,flushes.
@@ -320,7 +486,7 @@ static void completion(u32 which) {
     diag[7]=which; diag[4]=9;
     if (!m1161_bounded_fwd()) {
         GX_WaitDrawDone(); /* M116 behaviour (m1161-gxwait-off.txt) */
-    } else if (!m1161_wait(&finish_irqs, snap, 1000, 0)) {
+    } else if (!m1161_wait(&finish_irqs, snap, 1000, 0) || (which == 2 && m134_test_fail())) {
         /* Mission 116.1: the GPU did not finish within 1 s (normal frames take < 0.1 s). Never pretend completion while
          * it may still read memory: stop it first (abort), count it, and let the next frame try again. */
         wgx_m1161_timeouts++;
@@ -387,8 +553,10 @@ static u8 *aa_preset_filter(void) {
 static void *aa_copy_dest(void) {
     return aa_on ? (void *)((u8 *)xfb[cur_fb] + efb_width() * VI_DISPLAY_PIX_SZ * WGX_AA_HALF) : xfb[cur_fb];
 }
+static int aa_cur_pass; /* Mission 144 (I1): the AA half being drawn (0 top, 1 bottom) */
 static void aa_load_pass(int pass) {
     unsigned int w = efb_width();
+    aa_cur_pass = pass;
     GX_SetScissorBoxOffset(0, pass ? WGX_AA_OFFSET : 0);
     GX_SetScissor(0, pass ? WGX_AA_HALF - 2 : 0, w, WGX_AA_EFB_LINES);
     GX_SetDispCopySrc(0, pass ? WGX_AA_HALF - WGX_AA_OFFSET : 0, w, WGX_AA_HALF);
@@ -654,6 +822,7 @@ void wgx_flush(const void *p, unsigned int len) {
      * invalidations are FIFO commands, so they are ordered with the draws. */
     diag[4]=4; diag[15]++;
     DCFlushRange((void *)p, len);
+    if (m136_gpu_on && ov_job) { m136_inv_skipped++; return; } /* Mission 136 (a): see m136_reinit */
     GX_InvVtxCache();
     GX_InvalidateTexAll();
 }
@@ -745,6 +914,123 @@ static void rtt_premultiply_stage(void) {
     GX_SetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
 }
 
+/* Mission 143 (E1): Flash Invert = dst*(1-a) + (1-dst)*a: a last TEV stage outputs the alpha as the colour, blended
+ * INVDSTCLR / INVSRCALPHA ((1-dst)*a + dst*(1-a)); the destination alpha is kept in a render-to-texture target (the
+ * same factors would also be applied to it). */
+static void invert_stage(void) {
+    u8 st = tev_stages;
+    GX_SetTevOrder(st, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLORNULL);
+    GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_APREV);
+    GX_SetTevColorOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+    tev_pass_alpha(st);
+    GX_SetNumTevStages(st + 1);
+    tev_stages = st + 1;
+    if (rtt_active) GX_SetAlphaUpdate(GX_FALSE);
+}
+
+/* Mission 144 (I1): Flash Difference over the opaque main framebuffer (Da = 1). Ruffle's difference blend reduces to
+ *   out = |Cp - a*D| + (1 - a)*D     (Cp premultiplied source colour, a source alpha, D destination colour)
+ * The PE adds (1 - a)*D (blend ONE / INVSRCALPHA); TEV computes |Cp - a*D| = clamp(Cp - a*D) + clamp(a*D - Cp) with D
+ * read from a copy of the EFB (wgx_m144_diff_backdrop, taken when a Difference group starts) through a second texgen
+ * from the vertex position (texture matrix = EFB mapping of the projection x the position matrix). Device blend 10 =
+ * straight-alpha colour (shapes: Cp = C*a first), 11 = premultiplied (bitmaps). Not in hardware-AA or render-to-texture
+ * targets (the Rust side then falls back to Normal, counted). */
+static void *diff_tex;
+static u16 diff_w, diff_h, diff_off;
+/* backdrops copied, refused (all reasons), Difference draws, refused: render-to-texture, buffer, of the copies: AA */
+static u32 wgx_m144_diff_counts[6];
+void wgx_m144_diff_stats(u32 out[6]) { for (int i = 0; i < 6; i++) out[i] = wgx_m144_diff_counts[i]; }
+/* Hardware AA (Wii default since M41): the frame is drawn twice, top and bottom half, each in an RGB565 multisampled
+ * EFB of WGX_AA_EFB_LINES lines whose row 0 is screen line 0 (pass 0) or WGX_AA_OFFSET (pass 1, scissor box offset);
+ * Ruffle's commands run once per pass, so a Difference group copies the CURRENT half: 244 EFB lines (>= the 242 drawn,
+ * a multiple of 4), the 3 samples of each pixel averaged (AA sample pattern, vertical filter = the current line's taps
+ * only: 21+22+21 = 64, as the RTT identity copy), and the backdrop lookup is offset by the pass's first screen line. */
+#define WGX_M144_AA_COPY_LINES 244
+int wgx_m144_diff_backdrop(void *buf, unsigned int cap) {
+    static u8 ident[7] = {0, 0, 21, 22, 21, 0, 0};
+    unsigned int w = efb_width(), h = aa_on ? WGX_M144_AA_COPY_LINES : rmode->efbHeight;
+    u32 len = GX_GetTexBufferSize(w, h, GX_TF_RGBA8, GX_FALSE, 0);
+    if (rtt_active || !buf || ((u32)buf & 31) || cap < len || (w & 3) || (h & 3)) {
+        wgx_m144_diff_counts[1]++;
+        wgx_m144_diff_counts[rtt_active ? 3 : 4]++;
+        diff_tex = NULL;
+        return 0;
+    }
+    DCInvalidateRange(buf, len); /* no CPU cache line may be written back over the GPU's texels later */
+    if (aa_on) GX_SetCopyFilter(GX_TRUE, TVNtsc480ProgAa.sample_pattern, GX_TRUE, ident);
+    else GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
+    GX_SetTexCopySrc(0, 0, w, h);
+    GX_SetTexCopyDst(w, h, GX_TF_RGBA8, GX_FALSE);
+    GX_CopyTex(buf, GX_FALSE);
+    GX_PixModeSync();
+    GX_InvalidateTexAll();
+    /* the display copy's filter as wgx_set_aa / wgx_set_aa_preset leave it */
+    if (aa_on) GX_SetCopyFilter(GX_TRUE, TVNtsc480ProgAa.sample_pattern, GX_TRUE, aa_preset_filter());
+    else GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_TRUE, rmode->vfilter);
+    diff_tex = buf;
+    diff_w = w;
+    diff_h = h;
+    diff_off = (aa_on && aa_cur_pass) ? WGX_AA_OFFSET : 0;
+    wgx_m144_diff_counts[0]++;
+    if (aa_on) wgx_m144_diff_counts[5]++;
+    return 1;
+}
+unsigned int wgx_m144_diff_bytes(void) {
+    return GX_GetTexBufferSize(efb_width(), rmode->efbHeight, GX_TF_RGBA8, GX_FALSE, 0);
+}
+static void difference_stages(const wgx_draw_params *p) {
+    u8 st = tev_stages;
+    static GXTexObj bd;
+    GX_InitTexObj(&bd, diff_tex, diff_w, diff_h, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    GX_InitTexObjFilterMode(&bd, GX_NEAR, GX_NEAR);
+    GX_LoadTexObj(&bd, GX_TEXMAP7);
+    /* backdrop texgen: u = (X - view_left) / view_w, v = (Y - first screen line of the copy) / copy lines, (X, Y) =
+     * position matrix x vertex (screen space) */
+    Mtx tm = {
+        {p->m[0] / view_w, p->m[2] / view_w, 0.0f, (p->m[4] - view_left) / view_w},
+        {p->m[1] / diff_h, p->m[3] / diff_h, 0.0f, (p->m[5] - (f32)diff_off) / diff_h},
+        {0.0f, 0.0f, 1.0f, 0.0f},
+    };
+    GX_LoadTexMtxImm(tm, GX_TEXMTX1, GX_MTX2x4);
+    GX_SetNumTexGens(p->tex ? 2 : 1);
+    u8 tc = p->tex ? GX_TEXCOORD1 : GX_TEXCOORD0;
+    GX_SetTexCoordGen(tc, GX_TG_MTX2x4, GX_TG_POS, GX_TEXMTX1);
+    if (p->blend == 10) { /* straight colour: Cp = C * a */
+        GX_SetTevOrder(st, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLORNULL);
+        GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_CPREV, GX_CC_APREV, GX_CC_ZERO);
+        GX_SetTevColorOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+        tev_pass_alpha(st);
+        st++;
+    }
+    /* REG0 = clamp(Cp - a*D) */
+    GX_SetTevOrder(st, tc, GX_TEXMAP7, GX_COLORNULL);
+    GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_TEXC, GX_CC_APREV, GX_CC_CPREV);
+    GX_SetTevColorOp(st, GX_TEV_SUB, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG0);
+    tev_pass_alpha(st);
+    st++;
+    /* REG1 = a*D */
+    GX_SetTevOrder(st, tc, GX_TEXMAP7, GX_COLORNULL);
+    GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_TEXC, GX_CC_APREV, GX_CC_ZERO);
+    GX_SetTevColorOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG1);
+    tev_pass_alpha(st);
+    st++;
+    /* PREV = clamp(a*D - Cp) */
+    GX_SetTevOrder(st, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLORNULL);
+    GX_SetTevColorIn(st, GX_CC_ZERO, GX_CC_CPREV, GX_CC_ONE, GX_CC_C1);
+    GX_SetTevColorOp(st, GX_TEV_SUB, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+    tev_pass_alpha(st);
+    st++;
+    /* PREV = PREV + REG0 = |Cp - a*D| */
+    GX_SetTevOrder(st, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLORNULL);
+    GX_SetTevColorIn(st, GX_CC_CPREV, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C0);
+    GX_SetTevColorOp(st, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+    tev_pass_alpha(st);
+    st++;
+    GX_SetNumTevStages(st);
+    tev_stages = st;
+    wgx_m144_diff_counts[2]++;
+}
+
 static void set_state(const wgx_draw_params *p) {
     float z = zlevel_to_z(p->zlevel);
     load_pos(p->m, z);
@@ -757,13 +1043,18 @@ static void set_state(const wgx_draw_params *p) {
     GX_SetColorUpdate(p->color_write ? GX_TRUE : GX_FALSE);
     if (rtt_active) GX_SetAlphaUpdate((p->color_write || !mask_alpha_fix) ? GX_TRUE : GX_FALSE);
 
-    switch (p->blend) {
+    /* Mission 144 (I1): no backdrop (refused): Difference draws as Normal / Premultiplied */
+    u8 blend = p->blend;
+    if ((blend == 10 || blend == 11) && !diff_tex) blend = blend == 11 ? 1 : 0;
+    switch (blend) {
     case 1: GX_SetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_INVSRCALPHA, GX_LO_CLEAR); break;
     case 2: GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_ONE, GX_LO_CLEAR); break;
     case 3: GX_SetBlendMode(GX_BM_BLEND, GX_BL_DSTCLR, GX_BL_INVSRCALPHA, GX_LO_CLEAR); break;
     case 4: GX_SetBlendMode(GX_BM_BLEND, GX_BL_INVDSTCLR, GX_BL_ONE, GX_LO_CLEAR); break;
     case 5: GX_SetBlendMode(GX_BM_SUBTRACT, GX_BL_ONE, GX_BL_ONE, GX_LO_CLEAR); break;
     case 6: GX_SetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_ONE, GX_LO_CLEAR); break;
+    case 9: GX_SetBlendMode(GX_BM_BLEND, GX_BL_INVDSTCLR, GX_BL_INVSRCALPHA, GX_LO_CLEAR); break; /* M143 Invert (device.rs blend::INVERT; 7 = internal "no mode") */
+    case 10: case 11: GX_SetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_INVSRCALPHA, GX_LO_CLEAR); break; /* M144 Difference */
     default: GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR); break;
     }
 
@@ -799,6 +1090,8 @@ static void set_state(const wgx_draw_params *p) {
     if (p->tex && p->pad == 3) premul_ct_stages(p);
     else { GX_SetNumTevStages(1); tev_stages = 1; }
     if (rtt_active && p->blend == 0) rtt_premultiply_stage();
+    if (p->blend == 9) invert_stage();
+    if (blend == 10 || blend == 11) difference_stages(p);
 }
 
 static u8 gx_prim(unsigned char prim) {
@@ -812,11 +1105,14 @@ static int m111_fifo32 = 1;
 void wgx_set_m111(int fifo32) { m111_fifo32 = fifo32 != 0; }
 int wgx_m111_fifo32(void) { return m111_fifo32; }
 
-void wgx_draw_indexed(const wgx_draw_params *p, const wgx_vertex *verts, const unsigned short *idx, unsigned int nidx, unsigned int nverts) {
+/* Mission 144 (F2): one indexed draw body for both vertex layouts: positions at `pos` (stride `ps`), colours at `clr`
+ * (stride `cs`; 0 = one colour for every vertex: the CP reads the same 4 bytes for each index). Same FIFO words. */
+static void draw_indexed_arrays(const wgx_draw_params *p, const void *pos, u8 ps, const void *clr, u8 cs, const unsigned short *idx, unsigned int nidx, unsigned int nverts) {
+    if (m137_skip) return; /* Mission 137 (D3) */
     wgx_stage = 1;
     record_draw(p, nverts, nidx, 1);
     if (!valid_params(p)) { diag[11]++; return; }
-    if (nverts>65536 || ((u32)verts&31) ||
+    if (nverts>65536 || ((u32)pos&31) ||
         (p->prim==0 && nidx%3) || (p->prim==1 && nidx%2)) { reject_kind[4]++; diag[11]++; return; }
     /* Validate before emitting a primitive header: an early exit inside a GX
      * primitive would desynchronise the FIFO. Indices remain CPU reads. */
@@ -828,8 +1124,8 @@ void wgx_draw_indexed(const wgx_draw_params *p, const wgx_vertex *verts, const u
     GX_ClearVtxDesc();
     GX_SetVtxDesc(GX_VA_POS, GX_INDEX16);
     GX_SetVtxDesc(GX_VA_CLR0, GX_INDEX16);
-    GX_SetArray(GX_VA_POS, (void *)verts, sizeof(wgx_vertex));
-    GX_SetArray(GX_VA_CLR0, (void *)((const u8 *)verts + 8), sizeof(wgx_vertex));
+    GX_SetArray(GX_VA_POS, (void *)pos, ps);
+    GX_SetArray(GX_VA_CLR0, (void *)clr, cs);
     u8 prim = gx_prim(p->prim);
     /* GX_Begin takes a u16 count: submit in chunks that keep whole primitives. */
     const unsigned int max = (prim == GX_TRIANGLES) ? 65532 : (prim == GX_LINES ? 65534 : 65535);
@@ -860,7 +1156,48 @@ void wgx_draw_indexed(const wgx_draw_params *p, const wgx_vertex *verts, const u
     diag[5]=diag[1];
 }
 
+void wgx_draw_indexed(const wgx_draw_params *p, const wgx_vertex *verts, const unsigned short *idx, unsigned int nidx, unsigned int nverts) {
+    draw_indexed_arrays(p, verts, sizeof(wgx_vertex), (const u8 *)verts + 8, sizeof(wgx_vertex), idx, nidx, nverts);
+}
+
+/* Mission 146 (G): the same draw through a display list holding exactly the index words and primitive headers
+ * draw_indexed_arrays would write (device.rs dl::build, validated there: indices < nverts, whole primitives). The state,
+ * vertex descriptor and arrays are set exactly as there; GX_CallDispList (which also flushes libogc's dirty state, as
+ * GX_Begin does) makes the command processor read the list from memory. */
+void wgx_draw_indexed_dl(const wgx_draw_params *p, const unsigned char *verts, int uni, const unsigned char *list, unsigned int bytes, unsigned int nidx, unsigned int nverts) {
+    if (m137_skip) return; /* Mission 137 (D3) */
+    wgx_stage = 1;
+    record_draw(p, nverts, nidx, 1);
+    if (!valid_params(p)) { diag[11]++; return; }
+    if (nverts>65536 || ((u32)verts&31) || ((u32)list&31) || (bytes&31) || bytes == 0) { reject_kind[4]++; diag[11]++; return; }
+    set_state(p);
+    GX_ClearVtxDesc();
+    GX_SetVtxDesc(GX_VA_POS, GX_INDEX16);
+    GX_SetVtxDesc(GX_VA_CLR0, GX_INDEX16);
+    if (uni) {
+        GX_SetArray(GX_VA_POS, (void *)verts, 8);
+        GX_SetArray(GX_VA_CLR0, (void *)(verts + nverts * 8), 0);
+    } else {
+        GX_SetArray(GX_VA_POS, (void *)verts, sizeof(wgx_vertex));
+        GX_SetArray(GX_VA_CLR0, (void *)(verts + 8), sizeof(wgx_vertex));
+    }
+    trace[(diag[1]-1)%TRACE_N][7]++;
+    diag[4]=5;
+    GX_CallDispList((void *)list, bytes);
+    diag[5]=diag[1];
+}
+
+void wgx_dl_flush(const void *p, unsigned int len) {
+    DCFlushRange((void *)p, len);
+}
+
+/* Mission 144 (F2): compact layout: nverts positions (2 x f32 = 8 B), then the one RGBA8 colour of every vertex. */
+void wgx_draw_indexed_uni(const wgx_draw_params *p, const unsigned char *verts, const unsigned short *idx, unsigned int nidx, unsigned int nverts) {
+    draw_indexed_arrays(p, verts, 8, verts + (u32)nverts * 8, 0, idx, nidx, nverts);
+}
+
 void wgx_draw_direct(const wgx_draw_params *p, const wgx_vertex *v, unsigned int n) {
+    if (m137_skip) return; /* Mission 137 (D3) */
     wgx_stage = 1;
     record_draw(p,n,n,2);
     if (n == 0) return;
@@ -914,7 +1251,9 @@ static void s3d_pass_color(u8 st) {
 static void s3d_tev(const wgx_p3d *p) {
     if (p->recipe == 0) { s3d_color_stage(); return; }
     static GXTexObj tex;
-    GX_InitTexObj(&tex, (void *)p->tex, p->tex_w, p->tex_h, GX_TF_RGBA8, p->wrap_s ? GX_REPEAT : GX_CLAMP, p->wrap_t ? GX_REPEAT : GX_CLAMP, GX_FALSE);
+    /* Mission 119 (G3): the texture's own GX format */
+    static const u8 s3d_fmts[4] = { GX_TF_RGBA8, GX_TF_CMPR, GX_TF_IA8, GX_TF_RGB5A3 };
+    GX_InitTexObj(&tex, (void *)p->tex, p->tex_w, p->tex_h, s3d_fmts[p->tex_fmt & 3], p->wrap_s ? GX_REPEAT : GX_CLAMP, p->wrap_t ? GX_REPEAT : GX_CLAMP, GX_FALSE);
     GX_InitTexObjFilterMode(&tex, p->linear ? GX_LINEAR : GX_NEAR, p->linear ? GX_LINEAR : GX_NEAR);
     GX_LoadTexObj(&tex, GX_TEXMAP0);
     GX_SetNumTexGens(1);
@@ -999,12 +1338,13 @@ void wgx_s3d_clear(const unsigned char rgba[4], int color, int depth_on, float z
 }
 
 void wgx_s3d_draw(const wgx_p3d *p, const wgx_v3d *v, unsigned int n) {
+    if (m137_skip) return; /* Mission 137 (D3) */
     if (!s3d_on) { s3d_counts[3]++; return; }
     if (!n) return;
     if (n % 3 || ((u32)v & 3)) { s3d_counts[2]++; return; }
     for (int i = 0; i < 6; i++) if (!isfinite(p->m[i])) { s3d_counts[2]++; return; }
     if (p->recipe == 1 && !(p->tex && ((u32)p->tex & 31) == 0 && p->tex_w > 0 && p->tex_w <= 1024 && p->tex_h > 0 && p->tex_h <= 1024)) { s3d_counts[2]++; return; }
-    if (p->recipe > 1 || p->kil > 2 || p->zfunc > 7 || p->bsrc > 7 || p->bdst > 7) { s3d_counts[2]++; return; }
+    if (p->recipe > 1 || p->kil > 2 || p->zfunc > 7 || p->bsrc > 7 || p->bdst > 7 || p->tex_fmt > 3) { s3d_counts[2]++; return; }
     /* Validate everything before the first GX_Begin: an early exit inside a primitive would desynchronise the FIFO. */
     for (u32 i = 0; i < n; i++) {
         const wgx_v3d *a = &v[i];
@@ -1214,8 +1554,160 @@ void wgx_rtt_end(void *dst, unsigned int tex_w, unsigned int tex_h, unsigned int
 }
 void wgx_rtt_counts(unsigned int out[2]) { out[0] = rtt_renders; out[1] = rtt_refused; }
 
+/* Mission 126 (B): Stage3D render-to-texture on the GPU. Between frames only (as wgx_rtt_begin; the Stage3D commands
+ * run in the Flash tick, before the frame's begin). The EFB is GX_PF_RGB8_Z24, the frame's own format: 8 bits per
+ * colour channel and no destination alpha. The Rust side (s3d.rs, M126 gxrtt) only starts a session when the target is
+ * provably opaque afterwards (cleared to alpha 1, every draw keeps alpha 1), so the copy's alpha 255 is exact.
+ * begin: view = the target's w x h pixels at the EFB origin (y down, as the back-buffer pixels of wgx_s3d_draw), the
+ * Stage3D vertex formats, the clear colour as one unblended quad. Draws: wgx_s3d_draw with the identity matrix.
+ * end: one GX_CopyTex of the whole target into its RGBA8 tiles (w, h multiples of 4: every tile byte is a texel), GPU
+ * completion, caches invalidated, the frame state restored (as wgx_rtt_end). */
+static u32 s3drtt_counts[4]; /* sessions, refused begins, copies, refused copies */
+/* Mission 126 (B5 diagnostics): EFB pixels read by the CPU just before the last copy (GXColor RGBA) at (0,0), (w/4,h/4),
+ * (w/2,h/2), (3w/4,3h/4), and the clear colour the last session started with; peeks only while s3drtt_diag is set. */
+static u32 s3drtt_peek[8]; /* [5], [6]: (1,1) and (w/2,h/2) right after the clear; [7] = 1 when the M60-style clear ran */
+static int s3drtt_diag; /* bit 0: peeks; bit 1: M60-style clear (set_state quad) instead of the Stage3D clear quad */
+void wgx_s3drtt_set_diag(int on) { s3drtt_diag = on; }
+void wgx_s3drtt_peek(unsigned int out[8]) { for (int i = 0; i < 8; i++) out[i] = s3drtt_peek[i]; }
+int wgx_s3drtt_begin(unsigned int w, unsigned int h, const unsigned char clear[4]) {
+    if (!w || !h || (w & 3) || (h & 3) || w > WGX_RTT_MAX_W || h > WGX_RTT_MAX_H || rtt_active || s3d_on || wgx_stage != 0 || !clear) {
+        s3drtt_counts[1]++;
+        return 0;
+    }
+    wgx_sync(); /* Mission 110: no frame in flight while the EFB holds the target */
+    rtt_active = 1;
+    GX_SetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+    GX_SetCopyFilter(GX_FALSE, NULL, GX_FALSE, NULL);
+    GX_SetViewport(0, 0, w, h, 0, 1);
+    GX_SetScissorBoxOffset(0, 0);
+    GX_SetScissor(0, 0, w, h);
+    Mtx44 proj;
+    guOrtho(proj, 0, h, 0, w, 0, 1024);
+    GX_LoadProjectionMtx(proj, GX_ORTHOGRAPHIC);
+    GX_InvVtxCache();
+    GX_InvalidateTexAll();
+    /* the Stage3D vertex formats and channels (wgx_s3d_begin), identity position matrix */
+    static const float id[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    memcpy(s3d_m, id, sizeof(s3d_m));
+    s3d_w = w;
+    s3d_h = h;
+    GX_SetVtxAttrFmt(GX_VTXFMT1, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    GX_SetVtxAttrFmt(GX_VTXFMT1, GX_VA_NRM, GX_NRM_XYZ, GX_F32, 0);
+    GX_SetVtxAttrFmt(GX_VTXFMT1, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+    GX_SetVtxAttrFmt(GX_VTXFMT1, GX_VA_CLR1, GX_CLR_RGBA, GX_RGBA8, 0);
+    GX_SetNumChans(2);
+    GX_SetChanCtrl(GX_COLOR1A1, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, 0, GX_DF_NONE, GX_AF_NONE);
+    s3d_on = 1;
+    if (s3drtt_diag & 2) {
+        /* diagnostic: the Mission 60 clear (2D state and vertex format), then the Stage3D channels again */
+        wgx_draw_params q;
+        memset(&q, 0, sizeof(q));
+        q.m[0] = 1.0f;
+        q.m[3] = 1.0f;
+        q.mul[0] = q.mul[1] = q.mul[2] = q.mul[3] = 255;
+        q.blend = 7;
+        q.zmode = 1;
+        q.color_write = 1;
+        set_state(&q);
+        GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+        float qx[6] = {0, (float)w, (float)w, 0, (float)w, 0}, qy[6] = {0, 0, (float)h, 0, (float)h, (float)h};
+        GX_ClearVtxDesc();
+        GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+        GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+        GX_Begin(GX_TRIANGLES, GX_VTXFMT0, 6);
+        for (int i = 0; i < 6; i++) {
+            GX_Position2f32(qx[i], qy[i]);
+            GX_Color4u8(clear[0], clear[1], clear[2], 255);
+        }
+        GX_End();
+        GX_SetNumChans(2);
+        GX_SetChanCtrl(GX_COLOR1A1, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, 0, GX_DF_NONE, GX_AF_NONE);
+        s3drtt_peek[7] = 1;
+        s3drtt_peek[4] = (u32)clear[0] << 24 | (u32)clear[1] << 16 | (u32)clear[2] << 8 | 255;
+        s3drtt_counts[0]++;
+        if (s3drtt_diag & 1) {
+            GX_DrawDone();
+            GX_PeekARGB(1, 1, (GXColor *)&s3drtt_peek[5]);
+            GX_PeekARGB(w / 2, h / 2, (GXColor *)&s3drtt_peek[6]);
+        }
+        return 1;
+    }
+    s3drtt_peek[7] = 0;
+    /* the clear: colour, depth far (unused: the session's draws have no depth test) */
+    load_pos(s3d_m, 0.0f);
+    GX_SetZMode(GX_TRUE, GX_ALWAYS, GX_TRUE);
+    GX_SetColorUpdate(GX_TRUE);
+    GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+    s3d_color_stage();
+    float fw = (float)w, fh = (float)h, z = -1023.5f;
+    float xs[6] = {0, fw, fw, 0, fw, 0}, ys[6] = {0, 0, fh, 0, fh, fh};
+    GX_ClearVtxDesc();
+    GX_SetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GX_SetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+    GX_Begin(GX_TRIANGLES, GX_VTXFMT1, 6);
+    for (int i = 0; i < 6; i++) {
+        GX_Position3f32(xs[i], ys[i], z);
+        GX_Color4u8(clear[0], clear[1], clear[2], 255);
+    }
+    GX_End();
+    s3drtt_peek[4] = (u32)clear[0] << 24 | (u32)clear[1] << 16 | (u32)clear[2] << 8 | 255;
+    s3drtt_counts[0]++;
+    if (s3drtt_diag & 1) {
+        GX_DrawDone();
+        GX_PeekARGB(1, 1, (GXColor *)&s3drtt_peek[5]);
+        GX_PeekARGB(w / 2, h / 2, (GXColor *)&s3drtt_peek[6]);
+    }
+    return 1;
+}
+
+void wgx_s3drtt_end(void *dst, unsigned int w, unsigned int h) {
+    if (!rtt_active || !s3d_on) return;
+    s3d_on = 0;
+    u32 len = (w / 4) * (h / 4) * 64;
+    int ok = dst && !((u32)dst & 31) && w == s3d_w && h == s3d_h;
+    if (ok && (s3drtt_diag & 1)) {
+        GX_DrawDone();
+        u16 px[4][2] = {{0, 0}, {w / 4, h / 4}, {w / 2, h / 2}, {3 * w / 4, 3 * h / 4}};
+        for (int i = 0; i < 4; i++) GX_PeekARGB(px[i][0], px[i][1], (GXColor *)&s3drtt_peek[i]);
+    }
+    if (ok) {
+        DCInvalidateRange(dst, len); /* no CPU cache line may be written back over the GPU's texels later */
+        GX_SetTexCopySrc(0, 0, w, h);
+        GX_SetTexCopyDst(w, h, GX_TF_RGBA8, GX_FALSE);
+        GX_CopyTex(dst, GX_FALSE);
+        GX_PixModeSync();
+        s3drtt_counts[2]++;
+    } else {
+        s3drtt_counts[3]++;
+    }
+    completion(3);
+    if (ok) DCInvalidateRange(dst, len);
+    GX_InvalidateTexAll();
+    rtt_active = 0;
+    /* the 2D frame state (wgx_s3d_end's channel/compare reset, wgx_rtt_end's EFB format and view) */
+    GX_SetNumChans(1);
+    GX_SetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
+    GX_SetZCompLoc(GX_TRUE);
+    GX_SetColorUpdate(GX_TRUE);
+    unsigned int ew = efb_width();
+    if (aa_on) {
+        GX_SetPixelFmt(GX_PF_RGB565_Z16, GX_ZC_LINEAR);
+        GX_SetCopyFilter(GX_TRUE, TVNtsc480ProgAa.sample_pattern, GX_TRUE, aa_preset_filter());
+    } else {
+        GX_SetPixelFmt(GX_PF_RGB8_Z24, GX_ZC_LINEAR);
+        GX_SetCopyFilter(rmode->aa, rmode->sample_pattern, GX_TRUE, rmode->vfilter);
+    }
+    GX_SetViewport(0, 0, ew, rmode->efbHeight, 0, 1);
+    GX_SetScissorBoxOffset(0, 0);
+    GX_SetScissor(0, 0, ew, rmode->efbHeight);
+    load_view();
+}
+void wgx_s3drtt_counts(unsigned int out[4]) { for (int i = 0; i < 4; i++) out[i] = s3drtt_counts[i]; }
+
 void wgx_begin_frame(const unsigned char clear[4]) {
+    diff_tex = NULL; /* Mission 144 (I1): a backdrop belongs to one frame */
     wgx_sync(); /* Mission 110 */
+    m137_skip = 0; /* Mission 137 (D3): a new frame draws again */
     wgx_stage = 2;
     diag[0]++; diag[1]=diag[2]=diag[3]=diag[5]=diag[12]=diag[15]=0;
     diag[4]=3; diag[6]=diag[7]=diag[8]=0;
@@ -1254,14 +1746,14 @@ void wgx_present_times(u32 *out) { out[0]=present_gpu_us; out[1]=present_wait_us
 
 void wgx_end_frame(void) {
     m1161_crumb(2); /* Mission 116.1: first frame submitted */
-    m1161_frame_failed = 0;
+    m1161_frame_failed = m137_skip ? 1 : 0; /* Mission 137 (D3): a frame recovered mid-way is not shown */
     if (wgx_m1161_test_stall) m1161_park(); /* H7 (m1161-test-stall.txt after a restart): the frame never completes */
     wgx_sync(); /* Mission 110 (nothing is in flight here: begin_frame synced) */
     wait_flip(); /* Mission 69: this frame copies into xfb[cur_fb] */
     u64 start = gettime();
     /* Mission 110: leave the frame in flight (see ov_main). Only when this frame would not wait for the refresh
      * anyway, a game frame is shown (no console) and no VI reconfiguration is pending (that path stays synchronous). */
-    if (ov_enabled && ov_thread != LWP_THREAD_NULL && async_present && !console_shown && !vi_stale) {
+    if (ov_enabled && ov_thread != LWP_THREAD_NULL && async_present && !console_shown && !vi_stale && !m1161_frame_failed) {
         wgx_stage = 3;
         diag[10]=diag[0]&65535;
         diag[4]=7;
@@ -1283,6 +1775,7 @@ void wgx_end_frame(void) {
         ov_job = 1;
         IRQ_Restore(level);
         LWP_ThreadSignal(ov_qjob);
+        LWP_ThreadBroadcast(m1161_q); /* Mission 137 (D3): the flip thread may sleep on m1161_q */
         present_gpu_us = (u32)ticks_to_microsecs(gettime() - start) + aa_pass_us;
         aa_pass_us = 0;
         present_wait_us = flip_wait_us;
@@ -1305,7 +1798,10 @@ void wgx_end_frame(void) {
     completion(2);
     gx_frames_shown++;
     xfb_stride = efb_width();
-    if (!console_shown) {
+    /* Mission 134 (D1): a frame whose GPU wait timed out (aborted; its display copy may not have run) is not shown */
+    int m134_skip = m134_hold_on && m1161_frame_failed && !console_shown;
+    if (m134_skip) wgx_m134_held++;
+    if (!console_shown && !m134_skip) {
         /* VIDEO_Configure only fills shadow registers; VIDEO_Flush hands them to the next retrace
          * together with the framebuffer, so stride, window and image change at once. */
         if (vi_stale) {
@@ -1323,7 +1819,9 @@ void wgx_end_frame(void) {
     aa_pass_us = 0;
     start = gettime();
     wgx_stage = 6; diag[4]=11;
-    if (async_present && !console_shown) {
+    if (m134_skip) {
+        flip_pending = 0; /* nothing was flipped: the TV keeps xfb[cur_fb ^ 1]; this framebuffer is used again */
+    } else if (async_present && !console_shown) {
         flip_retrace = retraces; /* after VIDEO_Flush above */
         flip_pending = 1;
     } else {
@@ -1333,7 +1831,7 @@ void wgx_end_frame(void) {
     }
     present_wait_us = (u32)ticks_to_microsecs(gettime() - start) + flip_wait_us;
     flip_wait_us = 0;
-    cur_fb ^= 1;
+    if (!m134_skip) cur_fb ^= 1;
     wgx_stage = 0;
     wgx_frames_done++;
 }
@@ -1371,9 +1869,18 @@ void wgx_show_console(int show) {
  * again. Only valid while no game frame is rendered (selector); xfb[0] holds
  * no needed data then and is fully rewritten by GX_CopyDisp before display. */
 static int con_redraw_active;
+/* Mission 144 (B, Dolphin w2 restart_jfc_on): every caller of redraw_begin is an interactive text screen waiting for
+ * the player (game list, controls prompts, key mapping, reports). After a silent restart that launches a game directly
+ * (no game list, so no GX frame ends the hold), the "no saved controls" prompt waited behind the black stand-in
+ * framebuffer: a visible freeze. Such a screen now reveals the console first (m144-menureveal-off.txt = M143). */
+static volatile int m144_menu_reveal = 1;
+void wgx_m144_set_menu_reveal(int on) { m144_menu_reveal = on ? 1 : 0; }
+volatile u32 wgx_m144_menu_reveals;
+void wgx_m1162_reveal(void);
 void wgx_console_redraw_begin(void) {
     wgx_sync(); /* Mission 110 */
     wait_flip();
+    if (m1162_hold && m144_menu_reveal) { wgx_m1162_reveal(); wgx_m144_menu_reveals++; }
     if (!console_shown || !xfb[0] || !con_xfb || m1162_hold) return; /* Mission 116.2: no console copy on the TV */
     u32 size = (u32)rmode->fbWidth * rmode->xfbHeight * VI_DISPLAY_PIX_SZ;
     void *src = MEM_K1_TO_K0(con_xfb), *dst = MEM_K1_TO_K0(xfb[0]);
@@ -1441,6 +1948,8 @@ u32 wgx_capture_frame(u8 *dst, u32 capacity) {
  * interrupts off with stale status cleared, VI black with two bounded retraces, GX and VI callbacks removed,
  * write-gather pipe off. out: [0] no frame left in flight, [1] drain ok, [2] total us, [3] CP status before,
  * [4] CP control before, [5] FIFO distance before, [6] retrace timeouts so far, [7] GPU timeouts so far. */
+/* Mission 138 (C): set by host.c in restart-trace mode: the quiesce leaves the picture on (the TV keeps the last trace line). */
+unsigned int wgx_m138_keep_video = 0;
 void wgx_m1161_quiesce(u32 out[8], int freeze) {
     if (freeze) wgx_m1161_frozen = 1;
     u64 t0 = gettime();
@@ -1460,8 +1969,10 @@ void wgx_m1161_quiesce(u32 out[8], int freeze) {
     m1161_cp_off();
     GX_SetDrawDoneCallback(NULL);
     GX_SetDrawSyncCallback(NULL);
-    VIDEO_SetBlack(TRUE);
-    VIDEO_Flush();
+    if (!wgx_m138_keep_video) {
+        VIDEO_SetBlack(TRUE);
+        VIDEO_Flush();
+    }
     m1161_vsync(2);
     m1161_vsync(2);
     if (retrace_ok) { VIDEO_SetPostRetraceCallback(NULL); retrace_ok = 0; }
@@ -1469,6 +1980,33 @@ void wgx_m1161_quiesce(u32 out[8], int freeze) {
     m1161_wgp_off();
     out[2] = (u32)ticks_to_microsecs(gettime() - t0);
     out[6] = wgx_m1161_vtimeouts; out[7] = wgx_m1161_timeouts;
+}
+
+/* Mission 155.1 (D2, the owner's black bar outside SWFii): what decides where the picture lies on the TV. Read only:
+ * the console's display offset (SYSCONF), aspect, progressive setting, then the VI registers VTR/DCR, HTR0, HTR1, VTO, VTE,
+ * HSW/HSR and the picture width SWFii asked for. */
+void wgx_m1551_vi(u32 out[10]) {
+    s8 off = 0;
+    volatile u32 *vi = (volatile u32 *)0xCC002000;
+    out[0] = CONF_GetDisplayOffsetH(&off) < 0 ? 0xffffu : (u32)(s32)off;
+    out[1] = ((u32)CONF_GetAspectRatio() << 8) | ((u32)CONF_GetProgressiveScan() & 0xff);
+    out[2] = vi[0]; out[3] = vi[1]; out[4] = vi[2]; out[5] = vi[3]; out[6] = vi[4];
+    out[7] = vi[0x48 / 4];
+    out[8] = rmode ? ((u32)rmode->viXOrigin << 16) | rmode->viWidth : 0;
+    out[9] = rmode ? ((u32)rmode->viYOrigin << 16) | rmode->viHeight : 0;
+}
+
+/* Mission 155.1 (A2): a text screen when the start-up stopped before wgx_init had made any picture (host.c wf_boot_watch).
+ * The main thread is stuck for good; nothing here waits for IOS (CONF_* answer at once when SYSCONF was not read). */
+void wgx_m1551_bare_console(void) {
+    VIDEO_Init();
+    GXRModeObj *m = VIDEO_GetPreferredMode(NULL);
+    void *fb = MEM_K0_TO_K1(SYS_AllocateFramebuffer(m));
+    console_init(fb, 16, 16, m->fbWidth, m->xfbHeight, m->fbWidth * VI_DISPLAY_PIX_SZ);
+    VIDEO_Configure(m);
+    VIDEO_SetNextFramebuffer(fb);
+    VIDEO_SetBlack(FALSE);
+    VIDEO_Flush();
 }
 
 /* Mission 116.1 (H5): the watchdog's text screen. No GX, no waits, any thread: the console framebuffer goes to the VI

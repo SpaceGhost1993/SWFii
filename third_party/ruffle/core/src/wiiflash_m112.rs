@@ -21,10 +21,23 @@
 //! Switches (set once at startup): m112-off.txt / m112-ic-off.txt (PC env WIIFLASH_M112_OFF / WIIFLASH_M112_IC_OFF);
 //! verify mode (PC WIIFLASH_M112_VERIFY): every hit is recomputed by the uncached lookup and compared.
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
-pub const N_BITS: u32 = 10;
-pub const N: usize = 1 << N_BITS;
+/// Mission 145 (C): table size in bits. M112-M145 default: 10 (1,024 slots, 56 KiB). Switch m145-lookup-big-on.txt = 12
+/// (4,096 slots, 224 KiB on the Wii): SM63's lookup working set is ~3,000 (object, name) pairs (PC owner replay: misses
+/// 1.22 M -> 0.72 M of 7.25 M; Dolphin -0.2 ms/loop). OPT-IN because Dolphin does not model Broadway's 256 KiB L2: a
+/// 224 KiB randomly read table may evict other hot data on a real Wii (owner A/B pending).
+/// `WANT_BITS` is applied when the table is (re)allocated.
+pub const N_BITS_DEFAULT: u32 = 10;
+pub const N_BITS_BIG: u32 = 12;
+pub static WANT_BITS: AtomicU32 = AtomicU32::new(N_BITS_DEFAULT);
+/// 32 - bits of the allocated table (index shift); bits of the allocated table.
+static SHIFT: AtomicU32 = AtomicU32::new(32 - N_BITS_DEFAULT);
+static BITS: AtomicU32 = AtomicU32::new(N_BITS_DEFAULT);
+#[inline(always)]
+pub fn n() -> usize {
+    1 << BITS.load(Relaxed)
+}
 
 pub const NONE: u8 = 0;
 pub const CHILD: u8 = 1;
@@ -49,14 +62,14 @@ pub static VERIFY: AtomicBool = AtomicBool::new(false);
 #[inline(always)]
 pub fn ic_on() -> bool { IC.load(Relaxed) }
 #[inline(always)]
-pub fn verify() -> bool { VERIFY.load(Relaxed) }
+pub fn verify() -> bool { cfg!(not(target_os = "rvl-ios")) && VERIFY.load(Relaxed) } // M140 (B): PC-only mode, constant false on the Wii
 
 /// Test only (PC env WIIFLASH_M112_STRESS): the cache key ignores the name's address (only object, length and mode), so
 /// different names of the same length share slots and every hit depends on the name-text checks.
 pub static STRESS: AtomicBool = AtomicBool::new(false);
 #[inline(always)]
 pub fn stress() -> bool {
-    STRESS.load(Relaxed)
+    cfg!(not(target_os = "rvl-ios")) && STRESS.load(Relaxed) // M140 (B): test-only, constant false on the Wii
 }
 
 #[derive(Clone, Copy)]
@@ -108,12 +121,12 @@ impl Drop for State {
 }
 
 fn layout() -> std::alloc::Layout {
-    std::alloc::Layout::array::<Slot>(N).expect("slot table layout")
+    std::alloc::Layout::array::<Slot>(n()).expect("slot table layout")
 }
 
 /// Bytes of the slot table when allocated.
 pub fn table_bytes() -> usize {
-    std::mem::size_of::<Slot>() * N
+    std::mem::size_of::<Slot>() * n()
 }
 
 fn free_table(s: &mut State) {
@@ -132,6 +145,10 @@ pub fn ensure_table() -> *mut Slot {
         let s = &mut *st();
         if s.slots.is_null() && !s.hold {
             // SAFETY: non-zero size; an all-zero Slot is EMPTY (kind NONE never hits).
+            // Mission 145 (C): the wanted size applies to a new table only (the index shift changes with it)
+            let b = WANT_BITS.load(Relaxed).clamp(8, 14);
+            BITS.store(b, Relaxed);
+            SHIFT.store(32 - b, Relaxed);
             s.slots = std::alloc::alloc_zeroed(layout()) as *mut Slot;
         }
         s.slots
@@ -207,6 +224,15 @@ pub fn count(i: usize) {
 static NEXT_VERSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 #[inline(always)]
 pub fn next_version() -> u32 {
+    // Mission 140 (B): on the Wii a plain load + store (AVM1 objects are only made on the player thread): the atomic
+    // fetch_add is a lwarx/stwcx. loop there, run for every new AVM1 object (twice) and every new property.
+    #[cfg(target_os = "rvl-ios")]
+    let v = {
+        let v = NEXT_VERSION.load(Relaxed);
+        NEXT_VERSION.store(v.wrapping_add(1), Relaxed);
+        v
+    };
+    #[cfg(not(target_os = "rvl-ios"))]
     let v = NEXT_VERSION.fetch_add(1, Relaxed);
     if v == u32::MAX {
         wrapped();
@@ -230,7 +256,7 @@ pub fn bump_gc() {
             // Wrapped: slots from 2^32 epochs ago would look current again; clear them.
             if !s.slots.is_null() {
                 // SAFETY: the table holds N slots; all-zero = EMPTY.
-                unsafe { std::ptr::write_bytes(s.slots, 0, N) };
+                unsafe { std::ptr::write_bytes(s.slots, 0, n()) };
             }
             s.gc = 1;
         }
@@ -241,6 +267,7 @@ pub fn bump_gc() {
 /// A GC step freed objects (strings among them): ABSENT slots of earlier free epochs no longer hit.
 #[inline]
 pub fn freed() {
+    crate::display_object::m155_walk::roots::stale(); // Mission 155.1: orphans may be among the freed objects
     unsafe {
         let s = &mut *st();
         s.fe = s.fe.wrapping_add(1);
@@ -275,7 +302,7 @@ pub fn mode(case_sensitive: bool, swf_version: u8) -> u16 {
 #[inline(always)]
 pub fn index(obj: usize, name: usize) -> usize {
     let h = ((obj >> 3) as u32 ^ ((name >> 1) as u32).rotate_left(13)).wrapping_mul(0x9E37_79B1);
-    (h >> (32 - N_BITS)) as usize
+    (h >> SHIFT.load(Relaxed)) as usize
 }
 
 /// Recording of one uncached lookup (filled by the M69 walk when `REC`).

@@ -19,6 +19,33 @@ pub struct SdStorage {
     pub writes_ok: u32,
     pub writes_failed: u32,
     pub last_error: Option<String>,
+    /// Mission 124 (E3): per SharedObject name, a 128-bit fingerprint (two FNV-1a 64 hashes with different seeds) and
+    /// the length of what is known to be on the card (written by this session, or read back equal at the first flush).
+    /// A flush of identical data writes nothing. At most SAME_MAX names (then no new entries: those names always write).
+    same: Vec<(u64, [u64; 2], usize)>,
+}
+
+/// Mission 124 (E3): flushes (put calls), flushes that wrote nothing because the card already held the same data,
+/// microseconds spent in put (all), and bytes written. Cumulative since boot (wrapping).
+pub mod m124c {
+    use std::sync::atomic::AtomicU32;
+    pub static PUTS: AtomicU32 = AtomicU32::new(0);
+    pub static SAME: AtomicU32 = AtomicU32::new(0);
+    pub static US: AtomicU32 = AtomicU32::new(0);
+    pub static BYTES: AtomicU32 = AtomicU32::new(0);
+    /// false = every flush writes (m124-saves-off.txt / m124-off.txt = Mission 123).
+    pub static SKIP_SAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+}
+const SAME_MAX: usize = 64;
+
+fn fp(v: &[u8]) -> [u64; 2] {
+    let mut a: u64 = 0xcbf29ce484222325;
+    let mut b: u64 = 0x84222325cbf29ce4;
+    for &x in v {
+        a = (a ^ x as u64).wrapping_mul(0x100000001b3);
+        b = (b ^ x as u64).wrapping_mul(0x1000193_0000_01b3 | 1);
+    }
+    [a, b ^ (v.len() as u64).rotate_left(17)]
 }
 
 const MAGIC: &[u8; 4] = b"WFSO";
@@ -100,7 +127,7 @@ pub fn ensure_dir(p: &Path) -> std::io::Result<()> {
 
 impl SdStorage {
     pub fn new(dir: impl AsRef<Path>) -> Self {
-        Self { dir: dir.as_ref().to_path_buf(), writes_ok: 0, writes_failed: 0, last_error: None }
+        Self { dir: dir.as_ref().to_path_buf(), writes_ok: 0, writes_failed: 0, last_error: None, same: Vec::new() }
     }
     fn paths(&self, name: &str) -> (PathBuf, PathBuf) {
         let stem = file_stem_for(name);
@@ -132,17 +159,71 @@ impl SdStorage {
     }
 }
 
+impl SdStorage {
+    /// What `get` reads, without the Mission 107 input-recording note.
+    fn read_card(&self, name: &str) -> Option<Vec<u8>> {
+        let (main, new) = self.paths(name);
+        std::fs::read(&main).ok().and_then(|b| decode(&b)).or_else(|| std::fs::read(&new).ok().and_then(|b| decode(&b)))
+    }
+}
+
 impl StorageBackend for SdStorage {
     fn get(&self, name: &str) -> Option<Vec<u8>> {
-        let (main, new) = self.paths(name);
-        let v = std::fs::read(&main).ok().and_then(|b| decode(&b)).or_else(|| std::fs::read(&new).ok().and_then(|b| decode(&b)));
+        let v = self.read_card(name);
         crate::inputrec::note_save_read(name, v.as_deref()); // Mission 107: recorded while an input recording runs
         v
     }
     fn put(&mut self, name: &str, value: &[u8]) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t0 = std::time::Instant::now();
+        m124c::PUTS.fetch_add(1, Relaxed);
+        let r = self.put_m124(name, value);
+        m124c::US.fetch_add(t0.elapsed().as_micros().min(u32::MAX as u128) as u32, Relaxed);
+        r
+    }
+    fn remove_key(&mut self, name: &str) {
+        let (main, new) = self.paths(name);
+        let key = fnv1a64(name);
+        self.same.retain(|e| e.0 != key);
+        let _ = std::fs::remove_file(main);
+        let _ = std::fs::remove_file(new);
+    }
+}
+
+impl SdStorage {
+    /// Mission 124 (E3): a flush whose data the card already holds writes nothing (Run 3 flushes its saves while
+    /// playing; on a real SD card each write is create + write + fsync + read-back + remove + rename). The first flush
+    /// of a name in a session compares with the file on the card (a read, much cheaper than the write).
+    fn put_m124(&mut self, name: &str, value: &[u8]) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let skip = m124c::SKIP_SAME.load(Relaxed);
+        let key = fnv1a64(name);
+        let f = fp(value);
+        if skip {
+            let known = self.same.iter().find(|e| e.0 == key).map(|e| (e.1, e.2));
+            let same = match known {
+                Some((kf, kl)) => kf == f && kl == value.len(),
+                None if self.same.len() < SAME_MAX => self.read_card(name).is_some_and(|old| old.len() == value.len() && old == value),
+                None => false,
+            };
+            if same {
+                if known.is_none() && self.same.len() < SAME_MAX {
+                    self.same.push((key, f, value.len()));
+                }
+                m124c::SAME.fetch_add(1, Relaxed);
+                self.writes_ok += 1;
+                return true;
+            }
+        }
+        // the card's copy is about to change: forget it until the write succeeded
+        self.same.retain(|e| e.0 != key);
         match self.try_put(name, value) {
             Ok(()) => {
                 self.writes_ok += 1;
+                m124c::BYTES.fetch_add(value.len() as u32, Relaxed);
+                if skip && self.same.len() < SAME_MAX {
+                    self.same.push((key, f, value.len()));
+                }
                 true
             }
             Err(e) => {
@@ -151,11 +232,6 @@ impl StorageBackend for SdStorage {
                 false
             }
         }
-    }
-    fn remove_key(&mut self, name: &str) {
-        let (main, new) = self.paths(name);
-        let _ = std::fs::remove_file(main);
-        let _ = std::fs::remove_file(new);
     }
 }
 
@@ -191,5 +267,44 @@ mod tests {
         let a = file_stem_for("../../etc/passwd");
         assert!(!a.contains('/') && !a.starts_with('.'), "{a}");
         assert_ne!(file_stem_for("a/b"), file_stem_for("a_b"));
+    }
+
+    #[test]
+    fn m124_same_data_is_not_written_again() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("wiiflash-so-m124-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = SdStorage::new(&dir);
+        let name = "localhost/sd/wiiflash/games/run.swf/save";
+        let (main, _) = s.paths(name);
+        assert!(s.put(name, b"abc"));
+        let t1 = std::fs::metadata(&main).unwrap().modified().unwrap();
+        let same0 = m124c::SAME.load(Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(s.put(name, b"abc")); // identical: nothing written
+        assert_eq!(std::fs::metadata(&main).unwrap().modified().unwrap(), t1);
+        assert!(m124c::SAME.load(Relaxed) > same0);
+        assert!(s.put(name, b"abd")); // changed: written
+        assert_eq!(s.get(name).as_deref(), Some(&b"abd"[..]));
+        // a new session: the first flush compares with the card
+        let mut s2 = SdStorage::new(&dir);
+        let t2 = std::fs::metadata(&main).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(s2.put(name, b"abd"));
+        assert_eq!(std::fs::metadata(&main).unwrap().modified().unwrap(), t2);
+        assert!(s2.put(name, b"xyz"));
+        assert_eq!(s2.get(name).as_deref(), Some(&b"xyz"[..]));
+        // removed key: the next flush writes again
+        s2.remove_key(name);
+        assert!(s2.put(name, b"xyz"));
+        assert_eq!(s2.get(name).as_deref(), Some(&b"xyz"[..]));
+        // switch off: identical data is written again
+        m124c::SKIP_SAME.store(false, Relaxed);
+        let t3 = std::fs::metadata(&main).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(s2.put(name, b"xyz"));
+        m124c::SKIP_SAME.store(true, Relaxed);
+        assert_ne!(std::fs::metadata(&main).unwrap().modified().unwrap(), t3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

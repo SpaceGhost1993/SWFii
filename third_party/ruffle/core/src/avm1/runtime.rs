@@ -108,6 +108,10 @@ pub struct Avm1<'gc> {
     /// A hit also needs equal content (see `Activation::wiiflash_m100_push_str`). Fixed size, traced like the stack.
     wiiflash_m100_strs: Box<[Option<(usize, AvmString<'gc>)>]>,
 
+    /// WiiFlash Mission 143 (A2): predecoded action streams of this player (no GC pointers inside).
+    #[collect(require_static)]
+    wiiflash_m143: crate::avm1::wiiflash_m143::Cache,
+
     #[cfg(feature = "avm_debug")]
     pub debug_output: bool,
 }
@@ -139,6 +143,7 @@ impl<'gc> Avm1<'gc> {
             debug_output: false,
             use_new_invalid_bounds_value: false,
             wiiflash_m100_strs: vec![None; WIIFLASH_M100_STR_SLOTS].into_boxed_slice(),
+            wiiflash_m143: crate::avm1::wiiflash_m143::Cache::new(),
         }
     }
 
@@ -146,6 +151,12 @@ impl<'gc> Avm1<'gc> {
     #[inline]
     pub(crate) fn wiiflash_m100_str_slot(&mut self, key: usize) -> &mut Option<(usize, AvmString<'gc>)> {
         &mut self.wiiflash_m100_strs[(key ^ (key >> 8)) & (WIIFLASH_M100_STR_SLOTS - 1)]
+    }
+
+    /// WiiFlash Mission 143 (A2): the predecoded stream for `code`, if it has one (or gets one now).
+    #[inline]
+    pub(crate) fn wiiflash_m143_lookup(&mut self, code: &crate::tag_utils::SwfSlice) -> Option<std::rc::Rc<crate::avm1::wiiflash_m143::Stream>> {
+        self.wiiflash_m143.lookup(code, crate::wiiflash_push::CAP)
     }
 
     pub fn load_player_globals(context: &mut UpdateContext<'gc>) {
@@ -366,6 +377,22 @@ impl<'gc> Avm1<'gc> {
             self.halted = true;
             tracing::error!("No more actions will be executed in this movie.")
         }
+    }
+
+    /// WiiFlash Mission 145 (B): the stack's storage (base, length, capacity) and the global registers, for native
+    /// code that reads and writes values in place.
+    pub(crate) fn wiiflash_m145_raw(&mut self) -> (*mut Value<'gc>, usize, usize, *mut Value<'gc>) {
+        (self.stack.as_mut_ptr(), self.stack.len(), self.stack.capacity(), self.registers.as_mut_ptr())
+    }
+    /// WiiFlash Mission 145 (B): makes room for `extra` more values.
+    pub(crate) fn wiiflash_m145_reserve(&mut self, extra: usize) {
+        self.stack.reserve(extra);
+    }
+    /// WiiFlash Mission 145 (B): the length native code left.
+    /// SAFETY: `len <= capacity` and every value below `len` is initialized (native code writes whole values).
+    pub(crate) unsafe fn wiiflash_m145_set_len(&mut self, len: usize) {
+        debug_assert!(len <= self.stack.capacity());
+        unsafe { self.stack.set_len(len) };
     }
 
     pub fn stack_len(&self) -> usize {

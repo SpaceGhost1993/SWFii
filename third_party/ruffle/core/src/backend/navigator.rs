@@ -308,6 +308,13 @@ pub trait NavigatorBackend: Any {
     /// Fetch data and return it some time in the future.
     fn fetch(&self, request: Request) -> OwnedFuture<Box<dyn SuccessResponse>, ErrorResponse>;
 
+    /// WiiFlash Mission 119 (S2): the local file `fetch` would serve for this request (path and length), when it can
+    /// be read in place instead of fetched whole (external MP3 streaming). None: use `fetch`.
+    fn wiiflash_local_file(&self, request: &Request) -> Option<(std::path::PathBuf, u64)> {
+        let _ = request;
+        None
+    }
+
     /// Take a URL string and resolve it to the actual URL from which a file
     /// can be fetched. This includes handling of relative links and pre-processing.
     ///

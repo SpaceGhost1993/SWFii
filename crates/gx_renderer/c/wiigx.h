@@ -32,6 +32,10 @@ int wgx_widescreen(void);
 void wgx_flush(const void *p, unsigned int len);
 void wgx_begin_frame(const unsigned char clear[4]);
 void wgx_draw_indexed(const wgx_draw_params *p, const wgx_vertex *verts, const unsigned short *idx, unsigned int nidx, unsigned int nverts);
+/* Mission 144 (F2): nverts positions (8 B each) followed by one RGBA8 colour; colour array stride 0. */
+void wgx_draw_indexed_uni(const wgx_draw_params *p, const unsigned char *verts, const unsigned short *idx, unsigned int nidx, unsigned int nverts);
+void wgx_draw_indexed_dl(const wgx_draw_params *p, const unsigned char *verts, int uni, const unsigned char *list, unsigned int bytes, unsigned int nidx, unsigned int nverts);
+void wgx_dl_flush(const void *p, unsigned int len);
 void wgx_draw_direct(const wgx_draw_params *p, const wgx_vertex *verts, unsigned int n);
 void wgx_end_frame(void);
 void wgx_debug_snapshot(unsigned int out[98]);
@@ -60,6 +64,7 @@ void wgx_m1161_mark(unsigned int id);
 void wgx_vsync_bounded(void);
 void wgx_m1161_quiesce(unsigned int out[8], int freeze);
 void wgx_m1161_force_console(void);
+void wgx_m1551_bare_console(void); /* Mission 155.1 */
 void wgx_m1161_freeze(void);
 void wgx_m1161_stats(unsigned int out[8]);
 void wgx_m1161_crumbs(unsigned int us[12], unsigned int probe[8]);
@@ -83,16 +88,23 @@ typedef struct {
 } wgx_v3d;                  /* 32 bytes */
 typedef struct {
     float m[6];
-    const void *tex;        /* GX_TF_RGBA8 tiled, 32-byte aligned, flushed */
+    const void *tex;        /* tiled in tex_fmt, 32-byte aligned, flushed */
     unsigned short tex_w, tex_h;
     unsigned char wrap_s, wrap_t, linear, recipe; /* recipe 0: c0 ; 1: tex * c0 + c1 */
     unsigned char kil, kref;                      /* kil 1: keep texA >= kref ; 2: keep texA <= kref */
     unsigned char ztest, zfunc, zwrite, cmask, bsrc, bdst;
+    unsigned char tex_fmt;                        /* Mission 119: 0 RGBA8, 1 CMPR, 2 IA8, 3 RGB5A3 */
 } wgx_p3d;
 void wgx_s3d_begin(const float m[6], unsigned int w, unsigned int h);
 void wgx_s3d_clear(const unsigned char rgba[4], int color, int depth_on, float z);
 void wgx_s3d_draw(const wgx_p3d *p, const wgx_v3d *v, unsigned int n);
 void wgx_s3d_end(void);
 void wgx_s3d_counts(unsigned int out[4]);
+/* Mission 126 (B): Stage3D render-to-texture on the GPU (RGB8 EFB, between frames; see wiigx.c). */
+int wgx_s3drtt_begin(unsigned int w, unsigned int h, const unsigned char clear[4]);
+void wgx_s3drtt_end(void *dst, unsigned int w, unsigned int h);
+void wgx_s3drtt_counts(unsigned int out[4]);
+void wgx_s3drtt_set_diag(int on);
+void wgx_s3drtt_peek(unsigned int out[8]);
 
 #endif

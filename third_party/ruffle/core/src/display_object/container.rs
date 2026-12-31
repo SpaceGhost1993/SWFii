@@ -217,6 +217,7 @@ pub trait TDisplayObjectContainer<'gc>:
         child.set_parent(context, Some(self.into()));
         child.set_place_frame(0);
         child.set_depth(depth);
+        child.base().m155_inserted(); // Mission 155 (A1)
 
         if let Some(removed_child) = removed_child
             && !self.raw_container().is_action_script_3()
@@ -257,6 +258,7 @@ pub trait TDisplayObjectContainer<'gc>:
 
         self.raw_container_mut(context.gc())
             .swap_at_depth(context, this, child, depth);
+        child.base().m155_inserted(); // Mission 155 (A1)
 
         this.invalidate_cached_bitmap();
     }
@@ -299,6 +301,7 @@ pub trait TDisplayObjectContainer<'gc>:
 
         self.raw_container_mut(context.gc())
             .insert_at_id(child, index);
+        child.base().m155_inserted(); // Mission 155 (A1)
 
         if parent_changed {
             dispatch_added_event(this, child, child_was_on_stage, context);
@@ -423,6 +426,7 @@ pub trait TDisplayObjectContainer<'gc>:
         child.set_parent(context, Some(this));
         self.raw_container_mut(context.gc())
             .insert_child_into_depth_list(depth, child);
+        child.base().m155_inserted(); // Mission 155 (A1)
 
         this.invalidate_cached_bitmap();
     }
@@ -1198,6 +1202,11 @@ impl<'gc> ChildContainer<'gc> {
     }
 
     /// Yield children in the order they are rendered.
+    /// WiiFlash Mission 155 (A1): a snapshot of the render list.
+    pub(super) fn m155_list(&self) -> Rc<Vec<DisplayObject<'gc>>> {
+        self.render_list.clone()
+    }
+
     pub fn iter_render_list<'a>(&'a self) -> impl 'a + Iterator<Item = DisplayObject<'gc>> {
         self.render_list.iter().copied()
     }

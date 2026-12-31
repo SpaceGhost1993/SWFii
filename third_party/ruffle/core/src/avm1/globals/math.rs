@@ -109,7 +109,7 @@ pub fn method<'gc>(
         SQRT => x.sqrt(),
         // Note that Flash Math.round always rounds toward infinity,
         // unlike Rust's f64::round which rounds away from zero.
-        ROUND => (x + 0.5).floor(),
+        ROUND => crate::ecma_conversions::wiiflash_floor(x + 0.5),
         // See https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/MathUtils.cpp#L1731C24-L1731C44
         // This generated a restricted set of 'f64' values, which some SWFs implicitly rely on.
         RANDOM => {
@@ -120,7 +120,7 @@ pub fn method<'gc>(
                 .generate_random_number(activation.context.locale);
             (rand as f64) / (MAX_VAL as f64 + 1f64)
         }
-        FLOOR => x.floor(),
+        FLOOR => crate::ecma_conversions::wiiflash_floor(x),
         CEIL => x.ceil(),
         ATAN => x.atan(),
         ASIN => x.asin(),

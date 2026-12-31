@@ -40,6 +40,16 @@ cpu-profile = ["ruffle_core/wiiflash_profile"]
 opcode-profile = ["cpu-profile", "ruffle_core/wiiflash_opcode_profile"]
 # PC harness only: per-subsystem allocation attribution (adds a header per block)
 memprof = []
+# Mission 130 (A1/A2): DIAGNOSTIC census (object walk + Wii allocation sites); no per-block header. Never a release.
+census = ["ruffle_core/wiiflash_census"]
+# Mission 130 (B3): packed 8-byte AS3 object slots (opt-in since Mission 131: build.py --compact-slots)
+compact-slots = ["ruffle_core/wiiflash_compact_slots"]
+# Mission 156 (F1): AS3 object slots with the type bytes apart (9 instead of 16 bytes, nothing decoded)
+split-slots = ["ruffle_core/wiiflash_split_slots"]
+# Mission 130 (C1): compact AS3 objects (default in build.py; --no-compact-objects = the 40-byte layout)
+compact-objects = ["ruffle_core/wiiflash_compact_objects"]
+# Mission 130 (B3b): packed 8-byte Vector elements (opt-in since Mission 131: build.py --compact-vectors)
+compact-vectors = ["ruffle_core/wiiflash_compact_vectors"]
 # PC: check every lazily re-parseable shape against its first parse
 verify-shapes = ["ruffle_core/wiiflash_verify_shapes"]
 # PC (Mission 32): compare the faster shape hit test with the original code at every node
@@ -62,6 +72,8 @@ wiiflash_gx = { path = "crates/gx_renderer" }  # Mission 6 copy (offscreen rende
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
 # Same version Ruffle's swf crate uses (vendored): bounded ZWS (LZMA) decompression.
 lzma-rs = "=0.3.0"
+# Mission 132 (B1): streamed zlib reading of game-folder SWFs (same crate and features Ruffle already uses).
+flate2 = "=1.1.9"
 # Mission #6 navigator (sandboxed local loading): same versions as Ruffle's lockfile.
 url = "=2.5.8"
 percent-encoding = "=2.3.2"
@@ -122,12 +134,15 @@ path = "src/bin/audio-bench-m39.rs"
 gc-arena = { path = "third_party/gc-arena" }
 jpeg-decoder = { path = "third_party/jpeg-decoder" }  # Mission 47: immediate worker only (see tools/make_jpeg_patch_m47.py)
 symphonia-core = { path = "third_party/symphonia-core" }  # Mission 102: FFT twiddle tables on the heap at first use (-512 KiB .data)
+symphonia-bundle-mp3 = { path = "third_party/symphonia-bundle-mp3" }  # Mission 139: MP3 decoder reset in place (no 22 KB state per loop)
+lyon_tessellation = { path = "third_party/lyon_tessellation" }  # Mission 142 (E1): fallible event-queue growth (no FATAL on a refused 64 KiB growth)
 
 [patch."https://github.com/ruffle-rs/regras3"]
 regress = { path = "third_party/regress" }  # Mission 118: big-endian fix in ByteBitmap::unsafe_find_in_slice (regex class search)
 
 [dev-dependencies]
 gc-arena = "=0.7.0"
+flate2 = "=1.1.9"  # Mission 123: zlib test images (lossless row bands)
 
 [[bin]]
 name = "audio-bench-m40"
@@ -152,3 +167,8 @@ path = "src/bin/lifecycle-m49.rs"
 [[bin]]
 name = "lifecycle-m96"
 path = "src/bin/lifecycle-m96.rs"
+
+[[bin]]
+name = "shape-census-m147"
+path = "src/bin/shape-census-m147.rs"
+

@@ -22,6 +22,11 @@ env.update(CARGO_TARGET_DIR=str(here / ('target-' + os.environ['WIIFLASH_VARIANT
            DEVKITPRO=dkp.as_posix(), DEVKITPPC=(dkp / 'devkitPPC').as_posix(),
            __CARGO_TESTS_ONLY_SRC_ROOT=str(std_src))
 env['RUSTFLAGS'] = '--cfg getrandom_backend="unsupported" ' + buildenv.remap_flags(tc)
+# Mission 128 (N): isolated codegen experiment, OFF unless WIIFLASH_PPC_JT=<n> is set: LLVM's PowerPC backend builds a
+# jump table only for switches with >= 64 cases (ppc-min-jump-table-entries); smaller matches become compare trees.
+if os.environ.get('WIIFLASH_PPC_JT'):
+    env['RUSTFLAGS'] += f" -C llvm-args=-ppc-min-jump-table-entries={int(os.environ['WIIFLASH_PPC_JT'])}"
+    print('M128 N: isolated variant, RUSTFLAGS', env['RUSTFLAGS'])
 # Mission 99: WIIFLASH_VARIANT=lto = comparison build with codegen-units 1 + fat LTO (target-lto, out/lto, app folder
 # SWFii-avm1-m100-lto; build tag "M99 LTO"). Unset = the normal build, unchanged.
 if os.environ.get('WIIFLASH_VARIANT') == 'lto':
@@ -41,10 +46,20 @@ elif os.environ.get('WIIFLASH_VARIANT') == 'memprof':
     # Mission 116 (R2): DIAGNOSTIC build = the standard settings + feature memprof (per-subsystem live bytes, 16-byte
     # header per block; target-memprof, out/memprof, app folder SWFii-avm1-m116-memprof). Never a release build.
     env.update(CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1', CARGO_PROFILE_RELEASE_LTO='false', WIIFLASH_VARIANT_TAG=' memprof')
+elif os.environ.get('WIIFLASH_VARIANT') == 'census':
+    # Mission 130 (A1/A2): DIAGNOSTIC census build (target-census, out/census, app folder SWFii-avm1-m131-census).
+    env.update(CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1', CARGO_PROFILE_RELEASE_LTO='false', WIIFLASH_VARIANT_TAG=' census')
 elif os.environ.get('WIIFLASH_VARIANT') == 'tester':
     # Mission 116 (P1): the tester build = the standard settings and code; only WIIFLASH_TESTER (compile time) changes the
     # build id ("SWFii v1.16 (tester build)") and the fallback app folder (SD:/apps/SWFii). target-tester, out/tester.
     env.update(CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1', CARGO_PROFILE_RELEASE_LTO='false', WIIFLASH_TESTER='1', WIIFLASH_VARIANT_TAG=' tester')
+elif os.environ.get('WIIFLASH_VARIANT') == 'compact':
+    # Mission 156 (F1): the tester build with packed 8-byte object slots (target-compact, out/compact): EXPERIMENTAL package.
+    env.update(CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1', CARGO_PROFILE_RELEASE_LTO='false', WIIFLASH_TESTER='1', WIIFLASH_VARIANT_TAG=' compact')
+elif os.environ.get('WIIFLASH_VARIANT') == 'public':
+    # Mission 145 (I): a public release build = the tester build + public defaults (no automatic diagnostic files
+    # until the user turns "Automatic diagnostics" on). target-public, out/public. Same version strings as the tester.
+    env.update(CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1', CARGO_PROFILE_RELEASE_LTO='false', WIIFLASH_TESTER='1', WIIFLASH_PUBLIC='1', WIIFLASH_VARIANT_TAG=' public')
 elif os.environ.get('WIIFLASH_VARIANT') == 'order':
     sys.exit('WIIFLASH_VARIANT=order is link-only (link.py with the standard target/ staticlib); nothing to build')
 elif os.environ.get('WIIFLASH_VARIANT'):
@@ -67,7 +82,9 @@ print('build profile:', env['WIIFLASH_BUILD_PROFILE'], flush=True)
 # Mission 116.1 (H9): every version string comes from VERSION.toml (tools/swfii_version.py).
 sys.path.insert(0, str(here / 'tools'))
 import swfii_version
-env.update(swfii_version.env(os.environ.get('WIIFLASH_VARIANT', '')))
+# Mission 133 (P0): a new build stamp for every Wii build (tools/swfii_version.py new_stamp).
+_var = os.environ.get('WIIFLASH_VARIANT', '')
+env.update(swfii_version.env(_var, swfii_version.new_stamp(_var)))
 print('version:', env['SWFII_BUILD_ID'], flush=True)
 # Host build tools need windows-sys raw-dylib import libraries: buildenv.rust_env() sets up tools/dlltool-shim
 # (host build tools only, never Wii target code), rust-lld and the toolchain's own mingw linker.
@@ -99,8 +116,18 @@ if '--no-single-lookup' not in sys.argv: features.append('single-lookup')
 for m19 in ['clip-ref-reuse', 'handler-filter', 'fast-shift', 'clip-eq', 'proto-first', 'fast-dispatch', 'child-filter', 'm44-resolve']:
     if '--no-' + m19 not in sys.argv: features.append(m19)
 if os.environ.get('WIIFLASH_VARIANT') == 'memprof': features.append('memprof')  # Mission 116 (R2)
+if os.environ.get('WIIFLASH_VARIANT') == 'census': features.append('census')  # Mission 130 (A1/A2)
+# Mission 131: packed 8-byte slots are OPT-IN (--compact-slots): -2.2 MB on Run 3 but +7 % JIT time (every slot read
+# unpacks; notes/M131_PERFORMANCE_LEDGER.md). --no-compact-slots kept as a no-op for old scripts.
+# Mission 156 (F1): type bytes apart from the values (m156_slots.rs); --no-split-slots = the 16-byte slots
+if '--no-split-slots' not in sys.argv and '--compact-slots' not in sys.argv and os.environ.get('WIIFLASH_VARIANT') != 'compact': features.append('split-slots')
+if '--compact-slots' in sys.argv or os.environ.get('WIIFLASH_VARIANT') == 'compact': features.append('compact-slots')  # Mission 130 (B3)
+if '--no-compact-objects' not in sys.argv: features.append('compact-objects')  # Mission 130 (C1)
+# Mission 131: packed Vector.<*> elements are OPT-IN too (--compact-vectors): -0.6 MB on Run 3, but slower with and
+# without the JIT (window 23.96 vs 25.05 M with the JIT, 37.75 vs 38.24 M without; ledger).
+if '--compact-vectors' in sys.argv: features.append('compact-vectors')  # Mission 130 (B3b)
 if features: cmd += ['--features', ','.join(features)]
-cmd += [a for a in sys.argv[2:] if not a.startswith('--no-') and a not in ('--no-borrowed-indices', '--no-bitmap-backing', '--no-offscreen-fast', '--no-profile', '--no-fast-push', '--no-single-lookup', '--no-button-atoms', '--no-lazy-clip-paths')]
+cmd += [a for a in sys.argv[2:] if not a.startswith('--no-') and a not in ('--compact-slots', '--compact-vectors') and a not in ('--no-borrowed-indices', '--no-bitmap-backing', '--no-offscreen-fast', '--no-profile', '--no-fast-push', '--no-single-lookup', '--no-button-atoms', '--no-lazy-clip-paths')]
 (here / 'logs').mkdir(exist_ok=True)
 log_path = here / 'logs' / f'{tag}.txt'
 with log_path.open('w', encoding='utf-8') as log:

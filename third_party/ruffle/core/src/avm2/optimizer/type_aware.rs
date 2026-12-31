@@ -598,6 +598,14 @@ struct Types<'gc> {
     pub namespace: Class<'gc>,
 }
 
+/// WiiFlash Mission 155 (D3): branches with a known outcome.
+struct Fold {
+    /// one was seen
+    seen: Cell<bool>,
+    /// the states are computed (and the code is optimized) without the ways that are never taken
+    prune: bool,
+}
+
 /// Run the type-aware optimizer pass on the ops. This optimizer pass also
 /// performs type verification, so it must be run regardless of whether the
 /// "disable AVM2 optimizer" player option is on or not. If the "disable AVM2
@@ -680,6 +688,9 @@ pub fn type_aware_optimize<'gc>(
     // A Vec holding lists of possible abstract states, indexed by block index
     let mut abstract_states: Vec<Option<AbstractState<'gc>>> = vec![None; block_list.len()];
 
+    let mut fold = (activation.avm2().optimizer_enabled() && crate::wiiflash_m155::fold())
+        .then(|| Fold { seen: Cell::new(false), prune: false });
+    let entry_copy = fold.is_some().then(|| entry_state.clone());
     abstract_states[0] = Some(entry_state);
 
     // Block #0 is the entry block
@@ -703,14 +714,58 @@ pub fn type_aware_optimize<'gc>(
             sets_local_0,
             &mut worklist,
             false,
+            fold.as_ref(),
         )?;
+    }
+
+    // WiiFlash Mission 155 (D3): some branch has a known outcome: compute the states again without the ways that are
+    // never taken. The code was verified as a whole above, so this cannot fail; if it does, the first result is used.
+    if let Some(f) = fold.as_mut()
+        && f.seen.get()
+    {
+        f.prune = true;
+        let mut pruned: Vec<Option<AbstractState<'gc>>> = vec![None; block_list.len()];
+        pruned[0] = entry_copy;
+        let mut worklist = vec![0];
+        while let Some(block_idx) = worklist.pop() {
+            let block = &block_list[block_idx];
+            let state = pruned[block_idx].clone().expect("Entry state not found");
+            if abstract_interpret_ops(
+                activation,
+                block.start_index,
+                block.ops,
+                state,
+                &mut pruned,
+                &types,
+                &op_index_to_block_index_table,
+                method_exceptions,
+                sets_local_0,
+                &mut worklist,
+                false,
+                Some(f),
+            )
+            .is_err()
+            {
+                f.prune = false;
+                break;
+            }
+        }
+        if f.prune {
+            abstract_states = pruned;
+            crate::wiiflash_m155::FOLD_METHODS.add(1);
+        }
     }
 
     if activation.avm2().optimizer_enabled() {
         // Now run through the ops and actually optimize them
         for (i, block) in block_list.iter().enumerate() {
             // todo: don't need to clone here
-            let block_entry_state = abstract_states[i].clone().expect("Entry state not found");
+            let Some(block_entry_state) = abstract_states[i].clone() else {
+                // WiiFlash Mission 155 (D3): cannot be reached (only without the ways that are never taken)
+                assert!(fold.as_ref().is_some_and(|f| f.prune), "Entry state not found");
+                block.ops.iter().for_each(|op| op.set(Op::Nop));
+                continue;
+            };
             abstract_interpret_ops(
                 activation,
                 block.start_index,
@@ -723,6 +778,7 @@ pub fn type_aware_optimize<'gc>(
                 sets_local_0,
                 &mut worklist,
                 true,
+                fold.as_ref(),
             )?;
         }
     }
@@ -784,7 +840,9 @@ fn abstract_interpret_ops<'gc>(
     sets_local_0: bool,
     worklist: &mut Vec<usize>,
     do_optimize: bool,
+    fold: Option<&Fold>,
 ) -> Result<(), Error<'gc>> {
+    let prune = fold.is_some_and(|f| f.prune);
     let mut locals = initial_state.locals;
     let mut stack = initial_state.stack;
     let mut scope_stack = initial_state.scope_stack;
@@ -910,8 +968,17 @@ fn abstract_interpret_ops<'gc>(
                 stack.push_class(activation, types.boolean)?;
             }
             Op::Not => {
-                stack.pop(activation)?;
-                stack.push_class(activation, types.boolean)?;
+                // WiiFlash Mission 155 (D3): `!constant` is a constant
+                let stack_value = stack.pop(activation)?;
+                let mut value = OptValue::of_type(types.boolean);
+                if fold.is_some() {
+                    if stack_value.known_truthy() {
+                        value.constant_value = Some(ConstantValue::False);
+                    } else if stack_value.known_falsey() {
+                        value.constant_value = Some(ConstantValue::True);
+                    }
+                }
+                stack.push(activation, value)?;
             }
             Op::PushTrue => {
                 let mut new_value = OptValue::of_type(types.boolean);
@@ -1079,6 +1146,28 @@ fn abstract_interpret_ops<'gc>(
                 stack.pop(activation)?;
                 stack.push_class(activation, types.int)?;
             }
+            // WiiFlash Mission 125 (E2): fused ops are made after this pass (wiiflash_m125_fuse)
+            Op::M125LocalSlot { .. }
+            | Op::M125LocalLocal { .. }
+            | Op::M125SetLocalGetLocal { .. }
+            | Op::M125SlotSlot { .. }
+            | Op::M125IfLocalTrue { .. }
+            | Op::M125IfLocalFalse { .. }
+            | Op::M125IfPopTrue { .. }
+            | Op::M125IfPopFalse { .. }
+            | Op::M155IfLocal { .. }
+            | Op::M155IfSlot { .. }
+            | Op::M155ScopeSlot { .. }
+            | Op::M155DupIf { .. }
+            | Op::M155HasNextIf { .. }
+            | Op::M1551LocalGetter { .. }
+            | Op::M1551VecGet { .. }
+            | Op::M1551NotIf { .. }
+            | Op::M155NextValue { .. }
+            | Op::M155LocalLocalSlot { .. }
+            | Op::M155GlobalSlot { .. }
+            | Op::M127CmpIf { .. }
+            | Op::M127NullIf { .. } => unreachable!("fused ops are made after the type-aware pass"),
             Op::URShift => {
                 stack.pop(activation)?;
                 stack.pop(activation)?;
@@ -1298,6 +1387,15 @@ fn abstract_interpret_ops<'gc>(
                 locals.set(index as usize, stack_value);
             }
             Op::GetLocal { index } => {
+                // WiiFlash Mission 155 (D3): a constant local is pushed as the constant, so its store can go
+                if prune {
+                    match locals.at(index as usize).constant_value {
+                        Some(ConstantValue::True) => optimize_op_to!(Op::PushTrue),
+                        Some(ConstantValue::False) => optimize_op_to!(Op::PushFalse),
+                        Some(ConstantValue::Null) => optimize_op_to!(Op::PushNull),
+                        _ => (),
+                    }
+                }
                 let local_type = locals.at(index as usize);
                 stack.push(activation, local_type)?;
             }
@@ -2092,13 +2190,23 @@ fn abstract_interpret_ops<'gc>(
             }
             Op::IfTrue { offset } => {
                 let stack_value = stack.pop(activation)?;
+                let (never, always) = (stack_value.known_falsey(), stack_value.known_truthy());
 
-                if stack_value.known_falsey() {
+                if never {
                     // We know the branch will never be taken
                     optimize_op_to!(Op::Pop);
-                } else if stack_value.known_truthy() {
+                } else if always {
                     // We know the branch will always be taken
                     optimize_op_to!(Op::PopJump { offset });
+                }
+                // WiiFlash Mission 155 (D3): the way that is never taken contributes no types
+                if (never || always)
+                    && let Some(f) = fold
+                {
+                    f.seen.set(true);
+                }
+                if prune && never {
+                    continue;
                 }
 
                 let current_state = AbstractStateRef {
@@ -2115,16 +2223,33 @@ fn abstract_interpret_ops<'gc>(
                     worklist,
                     do_optimize,
                 )?;
+                if prune && always {
+                    if do_optimize {
+                        // the rest of the block cannot run
+                        ops[i + 1..].iter().for_each(|op| op.set(Op::Nop));
+                    }
+                    return Ok(());
+                }
             }
             Op::IfFalse { offset } => {
                 let stack_value = stack.pop(activation)?;
+                let (never, always) = (stack_value.known_truthy(), stack_value.known_falsey());
 
-                if stack_value.known_truthy() {
+                if never {
                     // We know the branch will never be taken
                     optimize_op_to!(Op::Pop);
-                } else if stack_value.known_falsey() {
+                } else if always {
                     // We know the branch will always be taken
                     optimize_op_to!(Op::PopJump { offset });
+                }
+                // WiiFlash Mission 155 (D3): the way that is never taken contributes no types
+                if (never || always)
+                    && let Some(f) = fold
+                {
+                    f.seen.set(true);
+                }
+                if prune && never {
+                    continue;
                 }
 
                 let current_state = AbstractStateRef {
@@ -2141,6 +2266,13 @@ fn abstract_interpret_ops<'gc>(
                     worklist,
                     do_optimize,
                 )?;
+                if prune && always {
+                    if do_optimize {
+                        // the rest of the block cannot run
+                        ops[i + 1..].iter().for_each(|op| op.set(Op::Nop));
+                    }
+                    return Ok(());
+                }
             }
             Op::LookupSwitch(lookup_switch) => {
                 let value = stack.pop(activation)?;
@@ -2238,6 +2370,8 @@ fn maybe_optimize_static_call<'gc>(
         && let MethodKind::Native {
             native_method,
             fast_call: true,
+            ..
+
         } = speculated_method.method_kind()
         && declared_params.len() == passed_args.len()
     {
@@ -2393,7 +2527,7 @@ fn optimize_call_property<'gc>(
     Ok(None)
 }
 
-fn recalculate_jump_targets<'gc>(
+pub(super) fn recalculate_jump_targets<'gc>(
     ops: &[Cell<Op<'gc>>],
     exceptions: &[Exception<'gc>],
     jump_targets: &mut HashSet<usize>,

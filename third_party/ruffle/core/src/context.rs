@@ -561,16 +561,76 @@ pub enum ActionPriority {
 #[collect(no_drop)]
 pub struct ActionQueue<'gc> {
     /// Each priority is kept in a separate bucket.
-    action_queue: EnumMap<ActionPriority, VecDeque<QueuedAction<'gc>>>,
+    action_queue: EnumMap<ActionPriority, WiiflashQueue<QueuedAction<'gc>>>,
+}
+
+/// WiiFlash Mission 153 (C1): a first-in first-out queue in chunks of `WIIFLASH_CHUNK` entries (about 3 KiB on the Wii).
+/// One `VecDeque` doubled into a single block of 45 KB while FPAW2 enters a bonus room, and a refusal ended the program.
+/// Same order as a `VecDeque`. A refused chunk is asked for again with fewer entries.
+#[derive(Collect)]
+#[collect(no_drop)]
+pub struct WiiflashQueue<T> {
+    /// only the last chunk is filled; no chunk is empty unless it is the only one
+    chunks: VecDeque<VecDeque<T>>,
+}
+const WIIFLASH_CHUNK: usize = 64;
+impl<T> WiiflashQueue<T> {
+    fn new() -> Self {
+        Self { chunks: VecDeque::new() }
+    }
+    fn push_back(&mut self, v: T) {
+        if self.chunks.back().is_none_or(|c| c.len() == c.capacity()) {
+            let mut c = VecDeque::new();
+            for n in [WIIFLASH_CHUNK, WIIFLASH_CHUNK / 4, WIIFLASH_CHUNK / 16] {
+                if c.try_reserve_exact(n).is_ok() {
+                    break;
+                }
+            }
+            self.chunks.push_back(c);
+        }
+        if let Some(c) = self.chunks.back_mut() {
+            c.push_back(v);
+        }
+    }
+    fn pop_front(&mut self) -> Option<T> {
+        let v = self.chunks.front_mut()?.pop_front();
+        // the last chunk is kept for the next actions
+        if self.chunks.len() > 1 && self.chunks[0].is_empty() {
+            self.chunks.pop_front();
+        }
+        v
+    }
+}
+
+#[cfg(test)]
+mod wiiflash_queue_tests {
+    use super::*;
+    #[test]
+    fn chunked_queue_keeps_the_order_of_a_vecdeque() {
+        let (mut a, mut b) = (WiiflashQueue::new(), VecDeque::new());
+        let mut x = 11u32;
+        for i in 0..20_000u32 {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            if (x >> 16) % 100 < if i / 2_000 % 2 == 0 { 75 } else { 25 } {
+                a.push_back(i);
+                b.push_back(i);
+            } else {
+                assert_eq!(a.pop_front(), b.pop_front());
+            }
+        }
+        while let Some(v) = b.pop_front() {
+            assert_eq!(a.pop_front(), Some(v));
+        }
+        assert_eq!(a.pop_front(), None);
+        assert!(a.chunks.len() <= 1);
+    }
 }
 
 impl<'gc> ActionQueue<'gc> {
-    const DEFAULT_CAPACITY: usize = 32;
-
     /// Crates a new `ActionQueue` with an empty queue.
     pub fn new() -> Self {
         Self {
-            action_queue: EnumMap::from_fn(|_| VecDeque::with_capacity(Self::DEFAULT_CAPACITY)),
+            action_queue: EnumMap::from_fn(|_| WiiflashQueue::new()),
         }
     }
 

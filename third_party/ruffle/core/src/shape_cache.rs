@@ -27,7 +27,60 @@ thread_local! {
 }
 
 /// Approximate heap bytes owned by a parsed shape.
+/// WiiFlash Mission 133 (M1, switch: ruffle_core::shape_cache::M133_EXACT_ESTIMATE): every heap block is counted as the
+/// allocator holds it (newlib: 8-byte header, 8-byte granularity, 16-byte minimum), plus the Rc block and each
+/// gradient's record vector. The 1.32 estimate (element bytes only) undercounted about 1.8x on the Wii (M132 memory
+/// profile of Snail Bob 2: 7.3 MB of parsed shapes under a 4 MiB budget), so the cache held far more than its budget.
 pub fn estimate_bytes(s: &swf::Shape) -> usize {
+    use std::mem::size_of;
+    if !M133_EXACT_ESTIMATE.load(std::sync::atomic::Ordering::Relaxed) {
+        return estimate_bytes_m132(s);
+    }
+    fn blk(bytes: usize) -> usize {
+        if bytes == 0 { 0 } else { ((bytes + 8 + 7) & !7).max(16) }
+    }
+    fn fills(v: &[swf::FillStyle], cap: usize) -> usize {
+        let mut n = blk(cap * size_of::<swf::FillStyle>());
+        for f in v {
+            n += grad(f);
+        }
+        n
+    }
+    fn grad(f: &swf::FillStyle) -> usize {
+        match f {
+            swf::FillStyle::LinearGradient(g) | swf::FillStyle::RadialGradient(g) | swf::FillStyle::FocalGradient { gradient: g, .. } => {
+                blk(g.records.capacity() * size_of::<swf::GradientRecord>())
+            }
+            _ => 0,
+        }
+    }
+    fn lines(v: &[swf::LineStyle], cap: usize) -> usize {
+        let mut n = blk(cap * size_of::<swf::LineStyle>());
+        for l in v {
+            n += grad(l.fill_style());
+        }
+        n
+    }
+    let mut n = blk(2 * size_of::<usize>() + size_of::<swf::Shape>()) // the Rc block
+        + blk(s.shape.capacity() * size_of::<swf::ShapeRecord>())
+        + fills(&s.styles.fill_styles, s.styles.fill_styles.capacity())
+        + lines(&s.styles.line_styles, s.styles.line_styles.capacity());
+    for r in &s.shape {
+        if let swf::ShapeRecord::StyleChange(c) = r {
+            n += blk(size_of::<swf::StyleChangeData>());
+            if let Some(st) = &c.new_styles {
+                n += fills(&st.fill_styles, st.fill_styles.capacity()) + lines(&st.line_styles, st.line_styles.capacity());
+            }
+        }
+    }
+    n
+}
+
+/// WiiFlash Mission 133 (M1): true = the allocator-exact estimate above; false = the 1.32 estimate (rollback switch
+/// m133-shapeest-off.txt, set by the frontend).
+pub static M133_EXACT_ESTIMATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn estimate_bytes_m132(s: &swf::Shape) -> usize {
     use std::mem::size_of;
     let mut n = s.shape.capacity() * size_of::<swf::ShapeRecord>()
         + s.styles.fill_styles.capacity() * size_of::<swf::FillStyle>()
@@ -130,7 +183,22 @@ pub enum LazyShape {
     Swf { tag: SwfSlice, version: u8, parsed: RefCell<Weak<swf::Shape>> },
 }
 
+/// WiiFlash Mission 148 (E2): a large DefineShape (tag body >= swf::read::M115_COUNT_MIN) is registered at preload from
+/// its header only: no record list (FPAW2: one 9,860 KiB block per preload), and a record list refused at preload no
+/// longer loses the shape for the whole session (the tag error dropped its character). The first draw converts it from
+/// the tag (Mission 147 A3c, fallible, retried). Needs WIIFLASH_M147_SHAPE. Switch m148-off.txt; PC
+/// WIIFLASH_M148_SHAPEHEAD_OFF.
+pub static WIIFLASH_M148_SHAPE_HEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// [0] large shapes registered from the header, [1] shapes registered from the header after a refused parse,
+/// [2] KiB of tag bodies registered this way
+pub static WIIFLASH_M148_HEAD_STATS: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
 impl LazyShape {
+    /// WiiFlash Mission 148 (E2): a shape known only from its tag (nothing parsed or cached).
+    pub fn wiiflash_from_tag_head(tag: SwfSlice, version: u8) -> Self {
+        LazyShape::Swf { tag, version, parsed: RefCell::new(Weak::new()) }
+    }
+
     pub fn owned(mut s: swf::Shape) -> Self {
         compact(&mut s);
         LazyShape::Owned(Rc::new(s))
@@ -168,11 +236,53 @@ impl LazyShape {
     }
 
     pub fn get(&self) -> Rc<swf::Shape> {
+        self.get_m138().0
+    }
+
+    /// WiiFlash Mission 138 (B): `get`, plus false when the re-parse was refused for lack of memory (the shape returned
+    /// is then empty and must not be kept: tessellations of it are not cached, the next draw tries again).
+    /// WiiFlash Mission 147 (A3b/A3c): the shape converted for the renderer, fallibly: from the cached parsed records
+    /// when they are alive, otherwise straight from the tag (no parsed record list is made or cached: the list of a large
+    /// shape is one contiguous block). `f` gets the paths, or Err(bytes) when memory was refused (the caller registers
+    /// the shape incomplete; it is retried later). With M147 off: Ruffle/M138 parse + infallible conversion, where a
+    /// refused re-parse gives Err.
+    pub fn wiiflash_convert<R>(&self, f: impl FnOnce(Result<ruffle_render::shape_utils::DistilledShape<'_>, usize>) -> R) -> R {
+        use ruffle_render::shape_utils::{DistilledShape, WiiflashShapeSource, WIIFLASH_M147_SHAPE};
+        let on = WIIFLASH_M147_SHAPE.load(std::sync::atomic::Ordering::Relaxed);
         match self {
-            LazyShape::Owned(rc) => rc.clone(),
+            LazyShape::Owned(rc) => f(if on { DistilledShape::wiiflash_try_from(rc) } else { Ok((&**rc).into()) }),
+            LazyShape::Swf { tag, version, parsed } => {
+                let cached = parsed.borrow().upgrade();
+                if let Some(rc) = cached {
+                    return f(if on { DistilledShape::wiiflash_try_from(&rc) } else { Ok((&*rc).into()) });
+                }
+                if !on {
+                    let (rc, ok) = self.get_m138();
+                    return f(if ok { Ok((&*rc).into()) } else { Err(64 << 10) });
+                }
+                let _tag = crate::memtag::scope(crate::memtag::SHAPE_DEFS);
+                let _s = crate::wiiflash_profile::scope(crate::wiiflash_profile::SHAPE);
+                let mut reader = tag.read_from(0);
+                match reader.wiiflash_read_define_shape_head(*version) {
+                    Ok((head, cursor)) => match WiiflashShapeSource::new(head, cursor) {
+                        Ok(src) => f(DistilledShape::wiiflash_try_from_source(&src)),
+                        Err(b) => f(Err(b)),
+                    },
+                    Err(e) => {
+                        tracing::error!("WiiFlash lazy shape: header read failed ({e})");
+                        f(Err(1))
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn get_m138(&self) -> (Rc<swf::Shape>, bool) {
+        match self {
+            LazyShape::Owned(rc) => (rc.clone(), true),
             LazyShape::Swf { tag, version, parsed } => {
                 if let Some(rc) = parsed.borrow().upgrade() {
-                    return rc;
+                    return (rc, true);
                 }
                 let _tag = crate::memtag::scope(crate::memtag::SHAPE_DEFS);
                 let _s = crate::wiiflash_profile::scope(crate::wiiflash_profile::SHAPE);
@@ -182,6 +292,20 @@ impl LazyShape {
                     Ok(mut s) => {
                         compact(&mut s);
                         s
+                    }
+                    Err(e) if swf::read::wiiflash_m138_is_memory(&e) => {
+                        // WiiFlash Mission 138 (B): memory refused: nothing this time, NOT kept (the next draw parses
+                        // again) instead of the FATAL of an infallible record list.
+                        tracing::error!("WiiFlash lazy shape: re-parse refused for lack of memory; drawing nothing this time");
+                        return (Rc::new(swf::Shape {
+                            version: *version,
+                            id: 0,
+                            shape_bounds: Default::default(),
+                            edge_bounds: Default::default(),
+                            flags: swf::ShapeFlag::empty(),
+                            styles: swf::ShapeStyles { fill_styles: Vec::new(), line_styles: Vec::new() },
+                            shape: Vec::new(),
+                        }), false);
                     }
                     Err(e) => {
                         // Cannot happen for bytes that parsed at definition time.
@@ -202,7 +326,7 @@ impl LazyShape {
                 insert(rc.clone());
                 M94_REPARSE_US.fetch_add(m94_t0.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
                 M94_REPARSE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                rc
+                (rc, true)
             }
         }
     }

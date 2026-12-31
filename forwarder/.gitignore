@@ -1,0 +1,24 @@
+# the channel ships only in the release zips
+*.wad
+
+# build output and scratch
+build/out/
+build/.venv/
+__pycache__/
+*.pyc
+
+# third-party inputs the build needs; see BUILDING.md for where to get them
+donor/
+build/tools/benzin/
+
+# notes and working data
+project-notes/
+project-data/
+
+# the Flash games and source art the textures were made from (the build reads banner/, icon/, splash/, audio/)
+swf/
+media/
+
+*.bak
+*.zip
+build/keys/common-key.bin

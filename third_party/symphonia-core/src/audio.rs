@@ -308,6 +308,15 @@ impl<S: Sample> AudioBuffer<S> {
         AudioBuffer { buf, spec, n_frames: 0, n_capacity: duration as usize }
     }
 
+    /// WiiFlash (SWFii) Mission 153: `new`, but `None` when the memory is refused.
+    pub fn wiiflash_try_new(duration: Duration, spec: SignalSpec) -> Option<Self> {
+        let n: usize = std::convert::TryInto::try_into(duration.checked_mul(spec.channels.count() as u64)?).ok()?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(n).ok()?;
+        buf.resize(n, S::MID);
+        Some(AudioBuffer { buf, spec, n_frames: 0, n_capacity: duration as usize })
+    }
+
     /// Instantiates an unused `AudioBuffer`. An unused `AudioBuffer` will not allocate any memory,
     /// has a sample rate of 0, and no audio channels.
     pub fn unused() -> Self {
